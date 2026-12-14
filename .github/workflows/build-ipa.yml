@@ -10,7 +10,7 @@ permissions:
 jobs:
   build-discord-ipa:
     name: Compilar DiscordPC-Lander.ipa (v8.0 Nativo Rust + WebRTC)
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - name: Clonar repositorio Discord PC
@@ -18,14 +18,26 @@ jobs:
 
       - name: Configurar Rust para iOS (aarch64-apple-ios)
         run: |
+          which cargo >/dev/null 2>&1 || export PATH="$HOME/.cargo/bin:$PATH"
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          export PATH="$HOME/.cargo/bin:$PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup target add aarch64-apple-ios
           rustc --version
           cargo --version
+
+      - name: Caché de dependencias Cargo y compilación RustCore
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            RustCore/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('RustCore/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
 
       - name: Compilar motor nativo Rust (libdiscord_pc_core.a)
         env:
@@ -55,11 +67,23 @@ jobs:
           ls -lh Frameworks/WebRTC.xcframework/ios-arm64/WebRTC.framework/WebRTC
           lipo -info Frameworks/WebRTC.xcframework/ios-arm64/WebRTC.framework/WebRTC
 
-      - name: Instalar XcodeGen
-        run: brew install xcodegen
+      - name: Descargar XcodeGen 2.49.1 (binario universal directo)
+        run: |
+          rm -rf /tmp/xcodegen-bin
+          mkdir -p /tmp/xcodegen-bin
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o /tmp/xcodegen-bin/xcodegen.zip
+          unzip -q -o /tmp/xcodegen-bin/xcodegen.zip -d /tmp/xcodegen-bin
+          XCODEGEN_BIN="$(find /tmp/xcodegen-bin -name xcodegen -type f | head -n 1)"
+          test -n "$XCODEGEN_BIN"
+          chmod +x "$XCODEGEN_BIN"
+          XCODEGEN_DIR="$(dirname "$XCODEGEN_BIN")"
+          echo "$XCODEGEN_DIR" >> "$GITHUB_PATH"
+          "$XCODEGEN_BIN" --version
 
       - name: Generar proyecto DiscordPC.xcodeproj (v8.0)
-        run: xcodegen generate
+        run: |
+          xcodegen --version
+          xcodegen generate
 
       - name: Compilar aplicación iOS nativa sin firma (.xcarchive)
         run: |
