@@ -35,8 +35,8 @@ final class DiscordUtilsModule: NSObject, ObservableObject {
                 id: "discord_utils",
                 displayName: "Discord Utils",
                 windowsBinary: "discord_utils.node",
-                iosFramework: "Mach Kernel + UserNotifications",
-                version: DPCClientConstants.desktopVersion,
+                iosFramework: "Darwin / UserNotifications / UIKit",
+                version: DesktopIdentityScripts.discordDesktopVersion,
                 status: .active,
                 detail: "Telemetría Mach (\(formattedMem), \(cores) núcleos), notificaciones y háptica"
             )

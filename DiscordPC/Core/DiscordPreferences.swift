@@ -5,6 +5,7 @@ import UIKit
 extension Notification.Name {
     static let discordDeepLinkReceived = Notification.Name("DiscordPC.deepLinkReceived")
     static let discordRPCDidChange = Notification.Name("DiscordPC.rpcDidChange")
+    static let discordDeviceDidShake = Notification.Name("DiscordPC.deviceDidShake")
 }
 
 enum DiscordReleaseChannel: String, CaseIterable, Identifiable {
@@ -13,6 +14,17 @@ enum DiscordReleaseChannel: String, CaseIterable, Identifiable {
     case canary
 
     var id: String { rawValue }
+
+    var appURL: URL {
+        switch self {
+        case .stable:
+            return URL(string: "https://discord.com/app")!
+        case .ptb:
+            return URL(string: "https://ptb.discord.com/app")!
+        case .canary:
+            return URL(string: "https://canary.discord.com/app")!
+        }
+    }
 
     var title: String {
         switch self {
@@ -26,7 +38,75 @@ enum DiscordReleaseChannel: String, CaseIterable, Identifiable {
     }
 
     var releaseChannelName: String {
-        rawValue
+        switch self {
+        case .stable:
+            return "stable"
+        case .ptb:
+            return "ptb"
+        case .canary:
+            return "canary"
+        }
+    }
+}
+
+enum ScaleMode: String, CaseIterable, Identifiable {
+    case auto
+    case compact
+    case desktop1280
+    case custom
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto:
+            return "Automática"
+        case .compact:
+            return "Compacta"
+        case .desktop1280:
+            return "1280px"
+        case .custom:
+            return "Manual"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .auto:
+            return "820px vertical / 1180px horizontal"
+        case .compact:
+            return "740px vertical / 1020px horizontal"
+        case .desktop1280:
+            return "Escritorio completo 1280px siempre"
+        case .custom:
+            return "Zoom libre 1% – 500% controlado por Rust"
+        }
+    }
+
+    var rustModeCode: Int32 {
+        switch self {
+        case .auto:
+            return 0
+        case .compact:
+            return 1
+        case .desktop1280:
+            return 2
+        case .custom:
+            return 3
+        }
+    }
+
+    func targetDesktopWidth(isLandscape: Bool) -> CGFloat {
+        switch self {
+        case .auto:
+            return isLandscape ? 1180 : 820
+        case .compact:
+            return isLandscape ? 1020 : 740
+        case .desktop1280:
+            return 1280
+        case .custom:
+            return 1280
+        }
     }
 }
 
@@ -67,7 +147,7 @@ enum CallAudioMode: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .voiceChat:
-            return "Cancelación de eco y ruido nativa de iOS"
+            return "WebRTC M159 + Cancelación de eco y ruido nativa de iOS"
         case .rawMeasurement:
             return "Modo Measurement sin compresión agresiva de voz"
         }
@@ -103,54 +183,53 @@ enum RPCActivityType: Int, CaseIterable, Identifiable {
 final class DiscordPreferences: ObservableObject {
     static let shared = DiscordPreferences()
 
-    static let minZoomPercent: Double = 1.0
-    static let maxZoomPercent: Double = 500.0
-    static let defaultZoomPercent: Double = 75.0
-    static let zoomPresets: [Double] = [25, 50, 75, 100, 150, 250, 500]
-
     private let defaults = UserDefaults.standard
 
     private enum Keys {
-        static let zoomPercent = "v8.zoomPercent"
-        static let releaseChannel = "v8.releaseChannel"
-        static let orientationMode = "v8.orientationMode"
-        static let showDesktopTitlebar = "v8.showDesktopTitlebar"
-        static let showMemberList = "v8.showMemberList"
-        static let showOverlayHUD = "v8.showOverlayHUD"
-        static let showFloatingControlPill = "v8.showFloatingControlPill"
-        static let callAudioMode = "v8.callAudioMode"
-        static let krispEnabled = "v8.krispEnabled"
-        static let krispNoiseGateDB = "v8.krispNoiseGateDB"
-        static let micInputGain = "v8.micInputGain"
-        static let soundEffectsEnabled = "v8.soundEffectsEnabled"
-        static let speakerRoutePreferred = "v8.speakerRoutePreferred"
-        static let keepScreenAwake = "v8.keepScreenAwake"
-        static let rpcEnabled = "v8.rpcEnabled"
-        static let rpcAppName = "v8.rpcAppName"
-        static let rpcDetails = "v8.rpcDetails"
-        static let rpcState = "v8.rpcState"
-        static let rpcActivityType = "v8.rpcActivityType"
-        static let compactMessages = "v8.compactMessages"
-    }
-
-    @Published var zoomPercent: Double {
-        didSet {
-            let clamped = Self.clampZoomPercent(zoomPercent)
-            if abs(clamped - zoomPercent) > 0.0001 {
-                zoomPercent = clamped
-                return
-            }
-            defaults.set(clamped, forKey: Keys.zoomPercent)
-        }
-    }
-
-    var zoomScale: CGFloat {
-        CGFloat(Self.clampZoomPercent(zoomPercent) / 100.0)
+        static let releaseChannel = "v7.releaseChannel"
+        static let scaleMode = "v7.scaleMode"
+        static let customZoom = "v7.customZoom"
+        static let orientationMode = "v7.orientationMode"
+        static let fullDesktopNativeShim = "v7.fullDesktopNativeShim"
+        static let equicordEnabled = "v7.equicordEnabled"
+        static let showDesktopTitlebar = "v7.showDesktopTitlebar"
+        static let showOverlayHUD = "v7.showOverlayHUD"
+        static let showFloatingControlPill = "v7.showFloatingControlPill"
+        static let callAudioMode = "v7.callAudioMode"
+        static let krispEnabled = "v7.krispEnabled"
+        static let krispNoiseGateDB = "v7.krispNoiseGateDB"
+        static let micInputGain = "v7.micInputGain"
+        static let soundEffectsEnabled = "v7.soundEffectsEnabled"
+        static let speakerRoutePreferred = "v7.speakerRoutePreferred"
+        static let keepScreenAwake = "v7.keepScreenAwake"
+        static let rpcEnabled = "v7.rpcEnabled"
+        static let rpcAppName = "v7.rpcAppName"
+        static let rpcDetails = "v7.rpcDetails"
+        static let rpcState = "v7.rpcState"
+        static let rpcActivityType = "v7.rpcActivityType"
+        static let migratedV90Equibop = "v90.migratedEquibopPort"
     }
 
     @Published var releaseChannel: DiscordReleaseChannel {
         didSet {
             defaults.set(releaseChannel.rawValue, forKey: Keys.releaseChannel)
+        }
+    }
+
+    @Published var scaleMode: ScaleMode {
+        didSet {
+            defaults.set(scaleMode.rawValue, forKey: Keys.scaleMode)
+        }
+    }
+
+    @Published var customZoom: Double {
+        didSet {
+            let clamped = min(max(customZoom, 0.01), 5.00)
+            if abs(clamped - customZoom) > 0.0001 {
+                customZoom = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.customZoom)
         }
     }
 
@@ -161,15 +240,21 @@ final class DiscordPreferences: ObservableObject {
         }
     }
 
-    @Published var showDesktopTitlebar: Bool {
+    @Published var fullDesktopNativeShim: Bool {
         didSet {
-            defaults.set(showDesktopTitlebar, forKey: Keys.showDesktopTitlebar)
+            defaults.set(fullDesktopNativeShim, forKey: Keys.fullDesktopNativeShim)
         }
     }
 
-    @Published var showMemberList: Bool {
+    @Published var equicordEnabled: Bool {
         didSet {
-            defaults.set(showMemberList, forKey: Keys.showMemberList)
+            defaults.set(equicordEnabled, forKey: Keys.equicordEnabled)
+        }
+    }
+
+    @Published var showDesktopTitlebar: Bool {
+        didSet {
+            defaults.set(showDesktopTitlebar, forKey: Keys.showDesktopTitlebar)
         }
     }
 
@@ -235,10 +320,6 @@ final class DiscordPreferences: ObservableObject {
                 return
             }
             defaults.set(clamped, forKey: Keys.micInputGain)
-            DiscordVoiceModule.shared.updateDSPParameters(
-                gain: Float(clamped),
-                gateDB: krispEnabled ? Float(krispNoiseGateDB) : -80.0
-            )
         }
     }
 
@@ -297,26 +378,39 @@ final class DiscordPreferences: ObservableObject {
         }
     }
 
-    @Published var compactMessages: Bool {
-        didSet {
-            defaults.set(compactMessages, forKey: Keys.compactMessages)
-        }
-    }
-
     private init() {
-        let savedZoom = defaults.object(forKey: Keys.zoomPercent) as? Double ?? Self.defaultZoomPercent
-        self.zoomPercent = Self.clampZoomPercent(savedZoom)
-
         let savedChannel = defaults.string(forKey: Keys.releaseChannel) ?? DiscordReleaseChannel.stable.rawValue
         self.releaseChannel = DiscordReleaseChannel(rawValue: savedChannel) ?? .stable
+
+        let savedScale = defaults.string(forKey: Keys.scaleMode) ?? ScaleMode.auto.rawValue
+        self.scaleMode = ScaleMode(rawValue: savedScale) ?? .auto
+
+        let savedZoom = defaults.object(forKey: Keys.customZoom) as? Double ?? 0.65
+        self.customZoom = min(max(savedZoom, 0.01), 5.00)
 
         let savedOrientation = defaults.string(forKey: Keys.orientationMode) ?? OrientationMode.auto.rawValue
         self.orientationMode = OrientationMode(rawValue: savedOrientation) ?? .auto
 
-        self.showDesktopTitlebar = defaults.object(forKey: Keys.showDesktopTitlebar) as? Bool ?? true
-        self.showMemberList = defaults.object(forKey: Keys.showMemberList) as? Bool ?? true
+        let needsV9Migration = !defaults.bool(forKey: Keys.migratedV90Equibop)
+
+        self.fullDesktopNativeShim = defaults.object(forKey: Keys.fullDesktopNativeShim) as? Bool ?? true
+        if needsV9Migration {
+            self.equicordEnabled = true
+            self.showDesktopTitlebar = false
+            self.showFloatingControlPill = true
+            self.soundEffectsEnabled = false
+            defaults.set(true, forKey: Keys.equicordEnabled)
+            defaults.set(false, forKey: Keys.showDesktopTitlebar)
+            defaults.set(true, forKey: Keys.showFloatingControlPill)
+            defaults.set(false, forKey: Keys.soundEffectsEnabled)
+            defaults.set(true, forKey: Keys.migratedV90Equibop)
+        } else {
+            self.equicordEnabled = defaults.object(forKey: Keys.equicordEnabled) as? Bool ?? true
+            self.showDesktopTitlebar = defaults.object(forKey: Keys.showDesktopTitlebar) as? Bool ?? false
+            self.showFloatingControlPill = defaults.object(forKey: Keys.showFloatingControlPill) as? Bool ?? true
+            self.soundEffectsEnabled = defaults.object(forKey: Keys.soundEffectsEnabled) as? Bool ?? false
+        }
         self.showOverlayHUD = defaults.object(forKey: Keys.showOverlayHUD) as? Bool ?? false
-        self.showFloatingControlPill = defaults.object(forKey: Keys.showFloatingControlPill) as? Bool ?? true
 
         let savedAudioMode = defaults.string(forKey: Keys.callAudioMode) ?? CallAudioMode.voiceChat.rawValue
         self.callAudioMode = CallAudioMode(rawValue: savedAudioMode) ?? .voiceChat
@@ -329,57 +423,39 @@ final class DiscordPreferences: ObservableObject {
         let savedGain = defaults.object(forKey: Keys.micInputGain) as? Double ?? 1.0
         self.micInputGain = min(max(savedGain, 0.25), 2.50)
 
-        self.soundEffectsEnabled = defaults.object(forKey: Keys.soundEffectsEnabled) as? Bool ?? true
         self.speakerRoutePreferred = defaults.object(forKey: Keys.speakerRoutePreferred) as? Bool ?? true
         self.keepScreenAwake = defaults.object(forKey: Keys.keepScreenAwake) as? Bool ?? true
 
         self.rpcEnabled = defaults.object(forKey: Keys.rpcEnabled) as? Bool ?? false
         self.rpcAppName = defaults.string(forKey: Keys.rpcAppName) ?? "Discord PC"
-        self.rpcDetails = defaults.string(forKey: Keys.rpcDetails) ?? "Cliente Nativo Rust + Swift"
-        self.rpcState = defaults.string(forKey: Keys.rpcState) ?? "En línea · Windows Client"
+        self.rpcDetails = defaults.string(forKey: Keys.rpcDetails) ?? "Equibop iOS Port · Windows Client"
+        self.rpcState = defaults.string(forKey: Keys.rpcState) ?? "En línea · Rust + WebRTC M159"
 
         let savedActivityRaw = defaults.object(forKey: Keys.rpcActivityType) as? Int ?? RPCActivityType.playing.rawValue
         self.rpcActivityType = RPCActivityType(rawValue: savedActivityRaw) ?? .playing
-
-        self.compactMessages = defaults.object(forKey: Keys.compactMessages) as? Bool ?? false
-    }
-
-    func setZoomPercent(_ value: Double) {
-        let clamped = Self.clampZoomPercent(value)
-        if abs(clamped - zoomPercent) > 0.0001 {
-            zoomPercent = clamped
-        }
-    }
-
-    func stepZoom(by delta: Double) {
-        setZoomPercent((zoomPercent + delta).rounded())
     }
 
     func resetDefaults() {
-        zoomPercent = Self.defaultZoomPercent
         releaseChannel = .stable
+        scaleMode = .auto
+        customZoom = 0.65
         orientationMode = .auto
-        showDesktopTitlebar = true
-        showMemberList = true
+        fullDesktopNativeShim = true
+        equicordEnabled = true
+        showDesktopTitlebar = false
         showOverlayHUD = false
         showFloatingControlPill = true
         callAudioMode = .voiceChat
         krispEnabled = true
         krispNoiseGateDB = -45.0
         micInputGain = 1.0
-        soundEffectsEnabled = true
+        soundEffectsEnabled = false
         speakerRoutePreferred = true
         keepScreenAwake = true
         rpcEnabled = false
         rpcAppName = "Discord PC"
-        rpcDetails = "Cliente Nativo Rust + Swift"
-        rpcState = "En línea · Windows Client"
+        rpcDetails = "Equibop iOS Port · Windows Client"
+        rpcState = "En línea · Rust + WebRTC M159"
         rpcActivityType = .playing
-        compactMessages = false
-    }
-
-    private static func clampZoomPercent(_ value: Double) -> Double {
-        guard value.isFinite else { return defaultZoomPercent }
-        return min(max(value, minZoomPercent), maxZoomPercent)
     }
 }

@@ -8,14 +8,13 @@ final class DiscordAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         URLCache.shared = URLCache(
-            memoryCapacity: 128 * 1024 * 1024,
-            diskCapacity: 512 * 1024 * 1024
+            memoryCapacity: 64 * 1024 * 1024,
+            diskCapacity: 256 * 1024 * 1024
         )
-        prewarmDiscordEndpoints()
+        prewarmDiscordConnections()
 
         let prefs = DiscordPreferences.shared
         DiscordModuleRegistry.shared.bootstrapAll()
-        DiscordClientStore.shared.bootstrap()
         OrientationManager.shared.apply(prefs.orientationMode)
         DiscordVoiceModule.shared.configureIdleAudio()
         DiscordKrispModule.shared.applyConfiguration(
@@ -26,10 +25,12 @@ final class DiscordAppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
-    private func prewarmDiscordEndpoints() {
+    private func prewarmDiscordConnections() {
+        let activeChannelURL = DiscordPreferences.shared.releaseChannel.appURL.absoluteString
         let endpoints = [
-            "https://discord.com/api/v9/gateway",
-            "https://cdn.discordapp.com"
+            activeChannelURL,
+            "https://cdn.discordapp.com",
+            "https://gateway.discord.gg"
         ].compactMap(URL.init(string:))
 
         Task.detached(priority: .utility) {

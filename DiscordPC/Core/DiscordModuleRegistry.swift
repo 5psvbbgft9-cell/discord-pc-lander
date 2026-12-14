@@ -63,41 +63,38 @@ final class DiscordModuleRegistry: ObservableObject {
     func bootstrapAll() {
         let prefs = DiscordPreferences.shared
 
+        let rustVersion = DiscordRustBridge.shared.version()
         register(
             DiscordModuleInfo(
                 id: "discord_rust_core",
-                displayName: "Rust Core Engine",
-                windowsBinary: "discord_desktop_core.asar",
-                iosFramework: "Rust 1.100 staticlib (Tokio + Rustls + Zlib)",
-                version: DPCClientConstants.appVersion,
+                displayName: "Rust Core Engine (ARM64)",
+                windowsBinary: "libdiscord_core_rs.a",
+                iosFramework: "Rust FFI · arRPC · flate2 · sha2 · DSP",
+                version: "9.0.0",
                 status: .active,
-                detail: "Motor nativo Rust Gateway v9 (zlib-stream) + REST v9 + C FFI"
+                detail: "\(rustVersion) · Zoom 1–500%, arRPC, DSP Krisp, Zlib y Caché LRU"
             )
         )
 
         register(
             DiscordModuleInfo(
-                id: "discord_webrtc_native",
-                displayName: "Native WebRTC Media Engine",
-                windowsBinary: "discord_media_engine.node",
-                iosFramework: "WebRTC.xcframework + AVAudioEngine",
-                version: DPCClientConstants.desktopVersion,
-                status: .standby,
-                detail: "WebRTC ARM64 nativo embebido · listo para canales de voz"
+                id: "discord_desktop_core",
+                displayName: "Desktop Core (Equibop iOS Port)",
+                windowsBinary: "discord_desktop_core + Equibop Preload",
+                iosFramework: "Discord PC Original + Equicord + WebRTC M159",
+                version: "1.0.9256",
+                status: .active,
+                detail: "Discord PC original + DiscordNative + VesktopNative + Equicord incluido"
             )
         )
-
-        DiscordVoiceModule.shared.registerModule()
-        DiscordKrispModule.shared.registerModule()
-        DiscordClipsModule.shared.registerModule()
 
         register(
             DiscordModuleInfo(
                 id: "discord_overlay2",
                 displayName: "Overlay HUD",
-                windowsBinary: "discord_overlay2.node",
-                iosFramework: "SwiftUI + CADisplayLink (120Hz)",
-                version: DPCClientConstants.desktopVersion,
+                windowsBinary: "discord_overlay2-1/discord_overlay2/discord_overlay2.node",
+                iosFramework: "SwiftUI + CADisplayLink",
+                version: "1.0.9256",
                 status: prefs.showOverlayHUD ? .active : .standby,
                 detail: prefs.showOverlayHUD
                     ? "HUD ProMotion 60–120 FPS visible con accesos rápidos"
@@ -105,10 +102,13 @@ final class DiscordModuleRegistry: ObservableObject {
             )
         )
 
-        DiscordRPCModule.shared.registerModule()
+        DiscordVoiceModule.shared.registerModule()
+        DiscordKrispModule.shared.registerModule()
+        DiscordClipsModule.shared.registerModule()
+        DiscordMediaModule.shared.registerModule()
+        DiscordUpdaterModule.shared.registerModule()
         DiscordUtilsModule.shared.registerModule()
         DiscordSpellcheckModule.shared.registerModule()
-        DiscordMediaModule.shared.registerModule()
-        DiscordAssetCacheModule.shared.registerModule()
+        DiscordRPCModule.shared.registerModule()
     }
 }

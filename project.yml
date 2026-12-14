@@ -21,16 +21,25 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: DiscordPC
+        excludes:
+          - Resources/Equicord
+          - RustLib
+      - path: DiscordPC/Resources/Equicord
+        type: folder
+        buildPhase: resources
+        optional: true
     dependencies:
       - framework: Frameworks/WebRTC.xcframework
         embed: true
         codeSign: false
+      - sdk: WebKit.framework
       - sdk: AVFoundation.framework
       - sdk: AudioToolbox.framework
       - sdk: CoreMedia.framework
       - sdk: VideoToolbox.framework
       - sdk: Network.framework
       - sdk: UserNotifications.framework
+      - sdk: SafariServices.framework
       - sdk: ReplayKit.framework
       - sdk: Photos.framework
       - sdk: Security.framework
@@ -41,18 +50,18 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.lander.discordpc
         INFOPLIST_FILE: DiscordPC/Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "8.0.0"
-        CURRENT_PROJECT_VERSION: "8"
+        MARKETING_VERSION: "9.0.0"
+        CURRENT_PROJECT_VERSION: "10"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_BITCODE: NO
         DEVELOPMENT_TEAM: ""
-        SWIFT_OBJC_BRIDGING_HEADER: DiscordPC/Bridge/discord_pc_core.h
+        SWIFT_OBJC_BRIDGING_HEADER: DiscordPC/DiscordPC-Bridging-Header.h
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
-          - "$(PROJECT_DIR)/DiscordPC/Bridge"
+          - "$(PROJECT_DIR)/rust-core/include"
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
-          - "$(PROJECT_DIR)/RustCore/target/aarch64-apple-ios/release"
+          - "$(PROJECT_DIR)/DiscordPC/RustLib"
         FRAMEWORK_SEARCH_PATHS:
           - "$(inherited)"
           - "$(PROJECT_DIR)/Frameworks"
@@ -61,7 +70,7 @@ targets:
           - "@executable_path/Frameworks"
         OTHER_LDFLAGS:
           - "$(inherited)"
-          - "-ldiscord_pc_core"
+          - "-ldiscord_core_rs"
           - "-lc++"
           - "-lresolv"
     scheme:

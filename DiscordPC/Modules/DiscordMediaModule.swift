@@ -30,12 +30,12 @@ final class DiscordMediaModule {
         DiscordModuleRegistry.shared.register(
             DiscordModuleInfo(
                 id: "discord_media",
-                displayName: "Discord Media & Cache",
-                windowsBinary: "discord_erlpack / media",
-                iosFramework: "URLCache + Photos + Keychain",
-                version: DPCClientConstants.desktopVersion,
+                displayName: "Discord Media & Native Fetch",
+                windowsBinary: "discord_media.node",
+                iosFramework: "URLSession + Photos + UIKit",
+                version: "1.0.9256",
                 status: .active,
-                detail: "Caché nativa · Fotos · Portapapeles · Keychain"
+                detail: "Fetch CORS-free (15 MB) · Fotos · Portapapeles"
             )
         )
     }
@@ -188,37 +188,6 @@ final class DiscordMediaModule {
     }
 
     @MainActor
-    func saveImageFromURL(_ urlString: String, completion: @escaping (Bool, String) -> Void) {
-        guard let url = URL(string: urlString),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
-            completion(false, "URL de imagen inválida.")
-            return
-        }
-
-        let task = session.dataTask(with: url) { [weak self] data, _, error in
-            if let error {
-                DispatchQueue.main.async {
-                    completion(false, "No se pudo descargar la imagen: \(error.localizedDescription)")
-                }
-                return
-            }
-            guard let data, !data.isEmpty else {
-                DispatchQueue.main.async {
-                    completion(false, "La imagen descargada está vacía.")
-                }
-                return
-            }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self?.saveImageToPhotos(data: data, completion: completion)
-                }
-            }
-        }
-        task.resume()
-    }
-
-    @MainActor
     func saveBase64File(filename: String, base64: String, from anchorView: UIView?) {
         guard let fileData = decodeBase64(base64) else { return }
 
@@ -232,7 +201,7 @@ final class DiscordMediaModule {
             try fileData.write(to: fileURL, options: .atomic)
             presentShareSheet(for: fileURL, from: anchorView)
         } catch {
-            // Silently ignore disk write failures to keep native downloads resilient.
+            // Silently ignore disk write failures to avoid crashing the WebView bridge.
         }
     }
 

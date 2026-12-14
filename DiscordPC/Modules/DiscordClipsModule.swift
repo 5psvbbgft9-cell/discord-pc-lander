@@ -29,8 +29,8 @@ final class DiscordClipsModule: NSObject, ObservableObject {
                 id: "discord_clips",
                 displayName: "Discord Clips & Capture",
                 windowsBinary: "discord_clips.node",
-                iosFramework: "ReplayKit.framework",
-                version: DPCClientConstants.desktopVersion,
+                iosFramework: "ReplayKit",
+                version: "1.0.9256",
                 status: status,
                 detail: lastStatusMessage
             )

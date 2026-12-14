@@ -8,66 +8,123 @@ final class DiscordRPCModule: ObservableObject {
     @Published private(set) var sessionStartEpochMs: Int64
     @Published private(set) var isPresenceActive: Bool = false
 
+    @Published private(set) var arRPCPort: UInt16 = 0
+
     private init() {
         self.sessionStartEpochMs = Int64(Date().timeIntervalSince1970 * 1000.0)
     }
 
     func registerModule() {
+        let boundPort = DiscordRustBridge.shared.startArRPC()
+        arRPCPort = boundPort
+
         let prefs = DiscordPreferences.shared
         isPresenceActive = prefs.rpcEnabled
-        let status: DiscordModuleStatus = prefs.rpcEnabled ? .active : .standby
+        let status: DiscordModuleStatus = (prefs.rpcEnabled || boundPort > 0) ? .active : .standby
+        let rpcEndpoint = boundPort > 0 ? "arRPC ws://127.0.0.1:\(boundPort)" : "Gateway op: 3"
         let detail = prefs.rpcEnabled
-            ? "\(prefs.rpcActivityType.title): \(sanitizedAppName(from: prefs))"
-            : "Rust Gateway Op 3 listo (Rich Presence desactivado)"
+            ? "\(rpcEndpoint) · \(prefs.rpcActivityType.title): \(prefs.rpcAppName)"
+            : "\(rpcEndpoint) activo · Rich Presence listo"
 
         DiscordModuleRegistry.shared.register(
             DiscordModuleInfo(
                 id: "discord_rpc",
-                displayName: "Discord RPC",
-                windowsBinary: "discord_rpc.node",
-                iosFramework: "Rust Gateway Op 3 Presence",
-                version: DPCClientConstants.desktopVersion,
+                displayName: "Discord RPC + arRPC (Rust)",
+                windowsBinary: "discord_rpc.node + arRPC",
+                iosFramework: "Rust TCP/WS 127.0.0.1:\(boundPort > 0 ? Int(boundPort) : 6463) + Gateway op:3",
+                version: DesktopIdentityScripts.discordDesktopVersion,
                 status: status,
                 detail: detail
             )
         )
     }
 
-    func pushPresence(status: String, preferences: DiscordPreferences) {
+    func initialRPCJSON(preferences: DiscordPreferences) -> String {
+        isPresenceActive = preferences.rpcEnabled
+        guard preferences.rpcEnabled else {
+            return "null"
+        }
+        return serializePresencePayload(preferences: preferences)
+    }
+
+    func buildPresenceUpdateJS(preferences: DiscordPreferences) -> String {
         if preferences.rpcEnabled && !isPresenceActive {
             sessionStartEpochMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         }
         isPresenceActive = preferences.rpcEnabled
 
-        let normalizedStatus = status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "online"
-            : status
-        let activityType: Int32 = preferences.rpcEnabled ? Int32(preferences.rpcActivityType.rawValue) : -1
-        let appName = preferences.rpcEnabled ? sanitizedAppName(from: preferences) : ""
-        let details = preferences.rpcEnabled ? preferences.rpcDetails.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        let stateText = preferences.rpcEnabled ? preferences.rpcState.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-
-        normalizedStatus.withCString { statusPtr in
-            appName.withCString { appPtr in
-                details.withCString { detailsPtr in
-                    stateText.withCString { statePtr in
-                        dpc_update_presence(statusPtr, activityType, appPtr, detailsPtr, statePtr)
-                    }
-                }
-            }
-        }
+        let payloadJSON = serializePresencePayload(preferences: preferences)
 
         DiscordModuleRegistry.shared.updateStatus(
             id: "discord_rpc",
             status: preferences.rpcEnabled ? .active : .standby,
             detail: preferences.rpcEnabled
-                ? "\(preferences.rpcActivityType.title): \(appName)"
-                : "Rust Gateway Op 3 en espera (estado: \(normalizedStatus))"
+                ? "\(preferences.rpcActivityType.title): \(sanitizedAppName(from: preferences))"
+                : "Gateway op: 3 en espera (actividades vacías)"
         )
+
+        return """
+        (() => {
+            "use strict";
+            if (typeof window.__landerPushPresence === "function") {
+                return window.__landerPushPresence(\(payloadJSON));
+            }
+            return false;
+        })();
+        """
     }
 
     private func sanitizedAppName(from preferences: DiscordPreferences) -> String {
         let trimmed = preferences.rpcAppName.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Discord PC" : trimmed
+    }
+
+    private func buildPresencePayloadDictionary(preferences: DiscordPreferences) -> [String: Any] {
+        var activities: [[String: Any]] = []
+
+        if preferences.rpcEnabled {
+            let appName = sanitizedAppName(from: preferences)
+            let details = preferences.rpcDetails.trimmingCharacters(in: .whitespacesAndNewlines)
+            let state = preferences.rpcState.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            var activity: [String: Any] = [
+                "name": appName,
+                "type": preferences.rpcActivityType.rawValue,
+                "timestamps": [
+                    "start": sessionStartEpochMs
+                ]
+            ]
+
+            if !details.isEmpty {
+                activity["details"] = details
+            }
+            if !state.isEmpty {
+                activity["state"] = state
+            }
+
+            activities.append(activity)
+        }
+
+        let presenceData: [String: Any] = [
+            "status": "online",
+            "since": 0,
+            "afk": false,
+            "activities": activities
+        ]
+
+        return [
+            "op": 3,
+            "d": presenceData
+        ]
+    }
+
+    private func serializePresencePayload(preferences: DiscordPreferences) -> String {
+        let payload = buildPresencePayloadDictionary(preferences: preferences)
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else {
+            return #"{"d":{"activities":[],"afk":false,"since":0,"status":"online"},"op":3}"#
+        }
+        return json
     }
 }

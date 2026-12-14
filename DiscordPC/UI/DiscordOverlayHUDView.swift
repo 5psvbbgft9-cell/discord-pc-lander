@@ -67,7 +67,7 @@ private final class OverlayHUDMetrics: ObservableObject {
         DiscordModuleRegistry.shared.updateStatus(
             id: "discord_overlay2",
             status: .active,
-            detail: "HUD nativo activo (ProMotion 120Hz CADisplayLink)"
+            detail: "HUD activo (ProMotion CADisplayLink)"
         )
     }
 
@@ -116,12 +116,11 @@ private final class OverlayHUDMetrics: ObservableObject {
 // MARK: - DiscordOverlayHUDView
 
 struct DiscordOverlayHUDView: View {
-    @ObservedObject var store: DiscordClientStore
+    @ObservedObject var controller: DesktopWebController
     @ObservedObject private var voiceModule: DiscordVoiceModule
     @ObservedObject private var clipsModule: DiscordClipsModule
     @StateObject private var metrics = OverlayHUDMetrics()
 
-    let onOpenQuickSwitcher: () -> Void
     let onOpenControls: () -> Void
 
     @State private var isExpanded: Bool = true
@@ -136,14 +135,12 @@ struct DiscordOverlayHUDView: View {
 
     @MainActor
     init(
-        store: DiscordClientStore,
-        onOpenQuickSwitcher: @escaping () -> Void,
+        controller: DesktopWebController,
         onOpenControls: @escaping () -> Void
     ) {
-        self._store = ObservedObject(wrappedValue: store)
+        self._controller = ObservedObject(wrappedValue: controller)
         self._voiceModule = ObservedObject(wrappedValue: DiscordVoiceModule.shared)
         self._clipsModule = ObservedObject(wrappedValue: DiscordClipsModule.shared)
-        self.onOpenQuickSwitcher = onOpenQuickSwitcher
         self.onOpenControls = onOpenControls
     }
 
@@ -157,10 +154,6 @@ struct DiscordOverlayHUDView: View {
         }
     }
 
-    private var isVoiceActive: Bool {
-        voiceModule.isCallActive || store.activeVoiceChannelID != nil
-    }
-
     private var formattedClipTime: String {
         let mins = clipsModule.recordingSeconds / 60
         let secs = clipsModule.recordingSeconds % 60
@@ -172,7 +165,7 @@ struct DiscordOverlayHUDView: View {
             let currentX = clampedOffset(
                 offset.width + dragDelta.width,
                 min: 8,
-                max: max(8, geo.size.width - (isExpanded ? 286 : 210))
+                max: max(8, geo.size.width - (isExpanded ? 268 : 196))
             )
             let currentY = clampedOffset(
                 offset.height + dragDelta.height,
@@ -213,7 +206,7 @@ struct DiscordOverlayHUDView: View {
                         let finalX = clampedOffset(
                             offset.width + value.translation.width,
                             min: 8,
-                            max: max(8, geo.size.width - (isExpanded ? 286 : 210))
+                            max: max(8, geo.size.width - (isExpanded ? 268 : 196))
                         )
                         let finalY = clampedOffset(
                             offset.height + value.translation.height,
@@ -238,6 +231,7 @@ struct DiscordOverlayHUDView: View {
 
     private var telemetryHeaderPill: some View {
         HStack(spacing: 8) {
+            // Drag grip + FPS
             HStack(spacing: 5) {
                 Circle()
                     .fill(fpsAccentColor)
@@ -252,21 +246,13 @@ struct DiscordOverlayHUDView: View {
                 .frame(height: 12)
                 .background(Color.white.opacity(0.18))
 
+            // Memory RAM
             Text(String(format: "%.0f MB", metrics.memoryUsageMB))
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundColor(.white.opacity(0.8))
 
-            if store.gatewayPingMs > 0 {
-                Divider()
-                    .frame(height: 12)
-                    .background(Color.white.opacity(0.18))
-
-                Text("\(store.gatewayPingMs)ms")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundColor(store.gatewayPingMs < 150 ? discordGreen : Color.orange)
-            }
-
-            if isVoiceActive {
+            // Voice active badge
+            if voiceModule.isCallActive {
                 HStack(spacing: 3) {
                     Image(systemName: "waveform")
                         .font(.system(size: 10, weight: .bold))
@@ -282,6 +268,7 @@ struct DiscordOverlayHUDView: View {
                 )
             }
 
+            // Clip recording badge
             if clipsModule.isRecording {
                 HStack(spacing: 4) {
                     Circle()
@@ -321,25 +308,23 @@ struct DiscordOverlayHUDView: View {
                 systemImage: "magnifyingglass",
                 accent: discordBlurple
             ) {
-                onOpenQuickSwitcher()
+                controller.sendShortcut(key: "k", ctrl: true, shift: false, alt: false)
             }
 
             hudActionButton(
-                title: store.isSelfMuted ? "Muted" : "Mic",
-                systemImage: store.isSelfMuted ? "mic.slash.fill" : "mic.fill",
-                accent: store.isSelfMuted ? discordRed : (isVoiceActive ? discordGreen : .white.opacity(0.85)),
-                highlighted: store.isSelfMuted
+                title: "Mute",
+                systemImage: "mic.slash.fill",
+                accent: voiceModule.isCallActive ? discordGreen : .white.opacity(0.82)
             ) {
-                store.toggleMute()
+                controller.sendShortcut(key: "m", ctrl: true, shift: true, alt: false)
             }
 
             hudActionButton(
-                title: store.isSelfDeafened ? "Deaf" : "Audio",
-                systemImage: store.isSelfDeafened ? "speaker.slash.fill" : "headphones",
-                accent: store.isSelfDeafened ? discordRed : (isVoiceActive ? discordGreen : .white.opacity(0.85)),
-                highlighted: store.isSelfDeafened
+                title: "Deafen",
+                systemImage: "headphones",
+                accent: voiceModule.isCallActive ? discordGreen : .white.opacity(0.82)
             ) {
-                store.toggleDeafen()
+                controller.sendShortcut(key: "d", ctrl: true, shift: true, alt: false)
             }
 
             hudActionButton(
@@ -382,7 +367,7 @@ struct DiscordOverlayHUDView: View {
                     .foregroundColor(.white.opacity(0.86))
                     .lineLimit(1)
             }
-            .frame(width: 48, height: 38)
+            .frame(width: 44, height: 38)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(highlighted ? discordRed.opacity(0.22) : discordSurface.opacity(0.9))

@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>es</string>
 	<key>CFBundleDisplayName</key>
-	<string>Discord PC</string>
+	<string>Discord PC by lander</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -19,7 +19,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>8.0.0</string>
+	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -34,17 +34,22 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>8</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Discord PC necesita acceso a tu cámara para realizar videollamadas WebRTC nativas y compartir video en tus servidores y chats.</string>
+	<string>Discord PC by lander necesita acceso a tu cámara para realizar videollamadas y compartir video en tus servidores y chats.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Discord PC necesita acceso a tu micrófono para llamadas de voz WebRTC, procesamiento Krisp DSP en Rust y grabación de clips con audio.</string>
+	<string>Discord PC by lander necesita acceso a tu micrófono para llamadas de voz, prueba de micrófono Krisp y grabación de clips con audio.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Discord PC necesita permiso para guardar imágenes, videos descargados y clips grabados directamente en tu galería de Fotos.</string>
+	<string>Discord PC by lander necesita permiso para guardar imágenes, videos descargados y clips de Discord directamente en tu galería de Fotos.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Discord PC necesita acceso a tus fotos para subir imágenes o videos en los chats de Discord.</string>
+	<string>Discord PC by lander necesita acceso a tus fotos para subir imágenes o videos en los chats de Discord.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -53,7 +58,6 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
-		<string>voip</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>

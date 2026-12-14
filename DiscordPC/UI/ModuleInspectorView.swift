@@ -2,9 +2,9 @@ import SwiftUI
 
 struct ModuleInspectorView: View {
     @ObservedObject private var registry: DiscordModuleRegistry
-    @ObservedObject private var store: DiscordClientStore
     @ObservedObject private var voiceModule: DiscordVoiceModule
     @ObservedObject private var krispModule: DiscordKrispModule
+    @ObservedObject private var updaterModule: DiscordUpdaterModule
     @ObservedObject private var preferences: DiscordPreferences
 
     @State private var spellcheckInput: String = "discrod"
@@ -23,9 +23,9 @@ struct ModuleInspectorView: View {
     @MainActor
     init() {
         self._registry = ObservedObject(wrappedValue: DiscordModuleRegistry.shared)
-        self._store = ObservedObject(wrappedValue: DiscordClientStore.shared)
         self._voiceModule = ObservedObject(wrappedValue: DiscordVoiceModule.shared)
         self._krispModule = ObservedObject(wrappedValue: DiscordKrispModule.shared)
+        self._updaterModule = ObservedObject(wrappedValue: DiscordUpdaterModule.shared)
         self._preferences = ObservedObject(wrappedValue: DiscordPreferences.shared)
     }
 
@@ -34,6 +34,7 @@ struct ModuleInspectorView: View {
     }
 
     private var normalizedMicLevel: Double {
+        // Maps -80 dB ... 0 dB to 0.0 ... 1.0
         let clamped = min(max(Double(voiceModule.currentMicLevelDB), -80.0), 0.0)
         return (clamped + 80.0) / 80.0
     }
@@ -49,7 +50,7 @@ struct ModuleInspectorView: View {
 
     var body: some View {
         List {
-            // MARK: Resumen del Motor Nativo Rust + Swift v8.0
+            // MARK: Resumen del Motor Windows PC
             Section {
                 HStack(spacing: 12) {
                     ZStack {
@@ -63,11 +64,11 @@ struct ModuleInspectorView: View {
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Text("Arquitectura Nativa Rust + iOS")
+                            Text("Arquitectura Modular PC")
                                 .font(.system(size: 14, weight: .bold))
                                 .foregroundColor(.white)
 
-                            Text("v8.0")
+                            Text("v\(DesktopIdentityScripts.discordDesktopVersion)")
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 6)
@@ -83,12 +84,6 @@ struct ModuleInspectorView: View {
                             Label(String(format: "%.1f MB RAM", memoryMB), systemImage: "memorychip")
                                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                                 .foregroundColor(.secondary)
-
-                            if store.gatewayPingMs > 0 {
-                                Text("\(store.gatewayPingMs) ms")
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(discordBlurple)
-                            }
                         }
                     }
 
@@ -98,7 +93,7 @@ struct ModuleInspectorView: View {
             }
             .listRowBackground(discordSurface)
 
-            // MARK: Los 10 Módulos Nativos (Rust + WebRTC + iOS)
+            // MARK: Los 10 Módulos Nativos
             Section {
                 ForEach(registry.modules) { module in
                     moduleRow(module)
@@ -106,15 +101,15 @@ struct ModuleInspectorView: View {
             } header: {
                 Text("Módulos Nativos de Discord PC (\(registry.modules.count))")
             } footer: {
-                Text("0% WebView / Safari. Cada módulo de Discord PC Windows (.node / .asar) corre directamente sobre Rust (aarch64-apple-ios), WebRTC.xcframework y frameworks nativos de iOS.")
+                Text("Cada módulo Windows (.node / DLL) de Discord Desktop está respaldado directamente por su framework nativo en iOS.")
             }
             .listRowBackground(discordSurface)
 
-            // MARK: Prueba de Micrófono + Krisp Noise Gate en vivo (Rust DSP)
+            // MARK: Prueba de Micrófono + Krisp Noise Gate en vivo
             Section {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Prueba de Micrófono + Rust DSP Krisp")
+                        Text("Prueba de Micrófono + Krisp")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(.white)
                         Text("Ruta: \(voiceModule.activeRouteName) · \(krispModule.activeModeDescription)")
@@ -145,6 +140,7 @@ struct ModuleInspectorView: View {
                     .buttonStyle(.plain)
                 }
 
+                // Live dB meter bar + Krisp threshold line
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(String(format: "Nivel: %.1f dB", voiceModule.currentMicLevelDB))
@@ -191,6 +187,7 @@ struct ModuleInspectorView: View {
                                 .frame(width: max(0, min(fillWidth, barWidth)))
                                 .opacity(voiceModule.isMicTestActive ? 1.0 : 0.25)
 
+                            // Krisp Noise Gate threshold marker
                             Rectangle()
                                 .fill(Color.orange)
                                 .frame(width: 2, height: 18)
@@ -227,7 +224,7 @@ struct ModuleInspectorView: View {
             } header: {
                 Text("Prueba de Micrófono + Krisp Noise Gate")
             } footer: {
-                Text("Cálculo RMS dB procesado en Rust (`dpc_process_audio_rms_db`). La línea naranja marca el umbral de Krisp Noise Gate (\(Int(preferences.krispNoiseGateDB)) dB).")
+                Text("La línea naranja marca el umbral de Krisp Noise Gate (\(Int(preferences.krispNoiseGateDB)) dB). Voz sobre ese umbral pasa limpia al canal.")
             }
             .listRowBackground(discordSurface)
 
@@ -344,10 +341,10 @@ struct ModuleInspectorView: View {
             }
             .listRowBackground(discordSurface)
 
-            // MARK: Caché de Recursos Nativo (URLCache + NSCache)
+            // MARK: Caché local (discord_updater)
             Section {
                 HStack(alignment: .top, spacing: 8) {
-                    Text("Caché local de medios")
+                    Text("Caché local")
                         .foregroundColor(.white.opacity(0.85))
                     Spacer()
                     Text(diskCacheText)
@@ -356,16 +353,26 @@ struct ModuleInspectorView: View {
                         .multilineTextAlignment(.trailing)
                 }
 
+                HStack(alignment: .top, spacing: 8) {
+                    Text("Equicord OTA")
+                        .foregroundColor(.white.opacity(0.85))
+                    Spacer()
+                    Text(updaterModule.statusSummary)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+
                 Button {
                     DiscordUtilsModule.shared.triggerLightHaptic()
-                    DiscordAssetCacheModule.shared.clearDiskCache()
+                    updaterModule.clearDiskCache()
                     refreshDiagnostics()
                 } label: {
-                    Label("Vaciar caché de imágenes y disco (URLCache)", systemImage: "trash")
+                    Label("Vaciar caché de disco (URLCache + temporales)", systemImage: "trash")
                         .foregroundColor(.orange)
                 }
             } header: {
-                Text("Caché de Medios Nativo (discord_media)")
+                Text("Caché y Actualizador (discord_updater)")
             }
             .listRowBackground(discordSurface)
         }
@@ -507,7 +514,7 @@ struct ModuleInspectorView: View {
     }
 
     private func refreshDiagnostics() {
-        diskCacheText = DiscordAssetCacheModule.shared.diskCacheSummary()
+        diskCacheText = updaterModule.diskCacheSummary()
         memoryMB = DiscordUtilsModule.shared.currentMemoryUsageMB()
     }
 }

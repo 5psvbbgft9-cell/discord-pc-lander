@@ -5,7 +5,7 @@ import UIKit
 final class DiscordSpellcheckModule {
     static let shared = DiscordSpellcheckModule()
 
-    private static let learnedWordsKey = "v8.spellcheck.learnedWords"
+    private static let learnedWordsKey = "v7.spellcheck.learnedWords"
 
     private let textChecker = UITextChecker()
     private var learnedWords: Set<String> = []
@@ -36,8 +36,8 @@ final class DiscordSpellcheckModule {
                 id: "discord_spellcheck",
                 displayName: "Discord Spellcheck",
                 windowsBinary: "discord_spellcheck.node",
-                iosFramework: "UIKit UITextChecker",
-                version: DPCClientConstants.desktopVersion,
+                iosFramework: "UIKit (UITextChecker)",
+                version: DesktopIdentityScripts.discordDesktopVersion,
                 status: .active,
                 detail: detail
             )

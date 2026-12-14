@@ -71,7 +71,6 @@ final class DesktopSettingsStore: @unchecked Sendable {
         return json
     }
 
-    @discardableResult
     func saveKeychainString(_ value: String, account: String) -> Bool {
         guard let data = value.data(using: .utf8) else { return false }
 
@@ -112,17 +111,6 @@ final class DesktopSettingsStore: @unchecked Sendable {
             return nil
         }
         return String(data: data, encoding: .utf8)
-    }
-
-    @discardableResult
-    func deleteKeychainString(account: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
     }
 
     private func persistLocked() {

@@ -1,65 +1,44 @@
-name: Build Discord PC Native Rust + WebRTC IPA (iOS v8.0)
+name: Build Discord PC by lander IPA (iOS v9.0 Equibop Port)
 
 on:
   workflow_dispatch:
-    inputs:
-      runner:
-        description: "Runner de macOS para compilar el IPA"
-        required: false
-        default: "macos-26-intel"
-        type: choice
-        options:
-          - macos-26-intel
-          - macos-15-intel
-          - macos-26
-          - macos-15
   push:
+    branches: [ main ]
 
 permissions:
   contents: write
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v8.0 Nativo Rust + WebRTC)
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
-    timeout-minutes: 35
+    name: Compilar DiscordPC-Lander.ipa (v9.0 Equibop + Rust + WebRTC M159)
+    runs-on: macos-15
 
     steps:
-      - name: Clonar repositorio Discord PC
+      - name: Checkout Discord PC by lander v9.0
         uses: actions/checkout@v4
 
-      - name: Configurar Rust para iOS (aarch64-apple-ios)
+      - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
         run: |
-          which cargo >/dev/null 2>&1 || export PATH="$HOME/.cargo/bin:$PATH"
           if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-            export PATH="$HOME/.cargo/bin:$PATH"
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
           rustup target add aarch64-apple-ios
           rustc --version
           cargo --version
 
-      - name: Caché de dependencias Cargo y compilación RustCore
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            RustCore/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('RustCore/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-
-
-      - name: Compilar motor nativo Rust (libdiscord_pc_core.a)
+      - name: Compilar motor nativo Rust (libdiscord_core_rs.a ARM64 + arRPC)
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         run: |
-          cargo build --manifest-path RustCore/Cargo.toml --release --target aarch64-apple-ios
-          LIB_PATH="RustCore/target/aarch64-apple-ios/release/libdiscord_pc_core.a"
-          test -s "$LIB_PATH"
-          ls -lh "$LIB_PATH"
-          lipo -info "$LIB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd rust-core
+          cargo build --release --target aarch64-apple-ios
+          mkdir -p ../DiscordPC/RustLib
+          cp target/aarch64-apple-ios/release/libdiscord_core_rs.a ../DiscordPC/RustLib/libdiscord_core_rs.a
+          ls -lh ../DiscordPC/RustLib/libdiscord_core_rs.a
+          test -s ../DiscordPC/RustLib/libdiscord_core_rs.a
 
       - name: Descargar y verificar WebRTC.xcframework oficial (M159 ARM64)
         run: |
@@ -74,30 +53,32 @@ jobs:
           rm -rf Frameworks/WebRTC.xcframework
           mv "$XCFRAMEWORK_PATH" Frameworks/WebRTC.xcframework
           rm -rf build/webrtc-tmp
-          test -f Frameworks/WebRTC.xcframework/Info.plist
           test -s Frameworks/WebRTC.xcframework/ios-arm64/WebRTC.framework/WebRTC
-          ls -lh Frameworks/WebRTC.xcframework/ios-arm64/WebRTC.framework/WebRTC
-          lipo -info Frameworks/WebRTC.xcframework/ios-arm64/WebRTC.framework/WebRTC
 
-      - name: Descargar XcodeGen 2.49.1 (binario universal directo)
+      - name: Descargar paquete oficial Equicord + Equibop (380+ plugins)
         run: |
-          rm -rf /tmp/xcodegen-bin
-          mkdir -p /tmp/xcodegen-bin
+          mkdir -p DiscordPC/Resources/Equicord
+          BASE="https://github.com/Equicord/Equicord/releases/latest/download"
+          for asset in browser.js browser.css equibopRenderer.js equibopRenderer.css plugins.json equicordplugins.json vencordplugins.json devs.json; do
+            curl -fsSL "$BASE/$asset" -o "DiscordPC/Resources/Equicord/$asset"
+          done
+          ls -lh DiscordPC/Resources/Equicord/
+          test -s DiscordPC/Resources/Equicord/browser.js
+          test -s DiscordPC/Resources/Equicord/browser.css
+
+      - name: Descargar XcodeGen 2.49.1
+        run: |
+          rm -rf /tmp/xcodegen-bin && mkdir -p /tmp/xcodegen-bin
           curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o /tmp/xcodegen-bin/xcodegen.zip
           unzip -q -o /tmp/xcodegen-bin/xcodegen.zip -d /tmp/xcodegen-bin
           XCODEGEN_BIN="$(find /tmp/xcodegen-bin -name xcodegen -type f | head -n 1)"
-          test -n "$XCODEGEN_BIN"
           chmod +x "$XCODEGEN_BIN"
-          XCODEGEN_DIR="$(dirname "$XCODEGEN_BIN")"
-          echo "$XCODEGEN_DIR" >> "$GITHUB_PATH"
-          "$XCODEGEN_BIN" --version
+          echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v8.0)
-        run: |
-          xcodegen --version
-          xcodegen generate
+      - name: Generar proyecto DiscordPC.xcodeproj (v9.0 Equibop)
+        run: xcodegen generate
 
-      - name: Compilar aplicación iOS nativa sin firma (.xcarchive)
+      - name: Compilar aplicación iOS sin firma (.xcarchive)
         run: |
           xcodebuild archive \
             -project DiscordPC.xcodeproj \
@@ -110,46 +91,34 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar y verificar DiscordPC-Lander.ipa (0% WebKit)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
-          APP_BIN="build/Payload/DiscordPC.app/DiscordPC"
-          WEBRTC_BIN="build/Payload/DiscordPC.app/Frameworks/WebRTC.framework/WebRTC"
-          test -s "$APP_BIN"
-          test -s "$WEBRTC_BIN"
-          echo "=== Binario principal (Swift + Rust staticlib) ==="
-          ls -lh "$APP_BIN"
-          lipo -info "$APP_BIN"
-          echo "=== Framework embebido (WebRTC ARM64) ==="
-          ls -lh "$WEBRTC_BIN"
-          lipo -info "$WEBRTC_BIN"
-          echo "=== Verificando cero enlace con WebKit / SafariServices ==="
-          otool -L "$APP_BIN"
-          if otool -L "$APP_BIN" | grep -iE 'WebKit|SafariServices'; then
-            echo "ERROR: Se detectó enlace inesperado con WebKit o SafariServices."
-            exit 1
+          if [ ! -f build/Payload/DiscordPC.app/Equicord/browser.js ]; then
+            mkdir -p build/Payload/DiscordPC.app/Equicord
+            cp -a DiscordPC/Resources/Equicord/. build/Payload/DiscordPC.app/Equicord/
           fi
+          test -s build/Payload/DiscordPC.app/Equicord/browser.js
+          test -s build/Payload/DiscordPC.app/Frameworks/WebRTC.framework/WebRTC
           cd build
           zip -r -X DiscordPC-Lander.ipa Payload
-          echo "=== Tamaño final de DiscordPC-Lander.ipa ==="
           ls -lh DiscordPC-Lander.ipa
-          du -h DiscordPC-Lander.ipa
 
       - name: Publicar DiscordPC-Lander.ipa directo (sin ZIP) en GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v8.0 — Cliente 100% Nativo Rust aarch64-apple-ios + WebRTC.xcframework M159 + SwiftUI Desktop 4 columnas, 0% WebView/Safari, Zoom Libre 1%–500% con controles siempre accesibles; tamaño: ${IPA_SIZE}), listo para instalar con AltStore, SideStore, Sideloadly, Feather o TrollStore."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v9.0 Equibop iOS Port — 100% Discord PC original sin interfaces falsas + Equicord/Equibop oficial embebido con 380+ plugins + WebRTC.xcframework M159 ARM64 + Motor Rust ARM64 con arRPC y Krisp DSP + Zoom Libre 1%–500% con barra rápida desbloqueable; tamaño: ${IPA_SIZE}), listo para AltStore, SideStore, Sideloadly o TrollStore."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC v8.0 (iOS .ipa — Nativo Rust + WebRTC)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v9.0 (Equibop iOS Port .ipa)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC v8.0 (iOS .ipa — Nativo Rust + WebRTC)" \
+              --title "Discord PC by lander v9.0 (Equibop iOS Port .ipa)" \
               --notes "$RELEASE_NOTES"
           fi
 

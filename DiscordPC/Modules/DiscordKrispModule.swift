@@ -22,18 +22,14 @@ final class DiscordKrispModule: ObservableObject {
         noiseGateDB = clampGateDB(prefs.krispNoiseGateDB)
         refreshHardwareAvailability()
         updateModeDescription()
-        DiscordVoiceModule.shared.updateDSPParameters(
-            gain: Float(prefs.micInputGain),
-            gateDB: isEnabled ? Float(noiseGateDB) : -80.0
-        )
 
         DiscordModuleRegistry.shared.register(
             DiscordModuleInfo(
                 id: "discord_krisp",
                 displayName: "Krisp Noise Suppression",
                 windowsBinary: "discord_krisp.node",
-                iosFramework: "Voice Isolation + Rust Noise Gate",
-                version: DPCClientConstants.desktopVersion,
+                iosFramework: "AVFoundation Voice Isolation + DSP Gate",
+                version: "1.0.9256",
                 status: isEnabled ? .active : .standby,
                 detail: activeModeDescription
             )
@@ -45,10 +41,6 @@ final class DiscordKrispModule: ObservableObject {
         self.noiseGateDB = clampGateDB(noiseGateDB)
         refreshHardwareAvailability()
         updateModeDescription()
-        DiscordVoiceModule.shared.updateDSPParameters(
-            gain: Float(DiscordPreferences.shared.micInputGain),
-            gateDB: isEnabled ? Float(self.noiseGateDB) : -80.0
-        )
 
         DiscordModuleRegistry.shared.updateStatus(
             id: "discord_krisp",

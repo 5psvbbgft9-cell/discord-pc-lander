@@ -1,0 +1,190 @@
+mod arrpc;
+mod cache;
+mod dsp;
+mod gateway;
+mod zoom;
+
+use serde::Serialize;
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::ptr;
+use std::slice;
+
+fn into_c_string(s: String) -> *mut c_char {
+    let sanitized = s.replace('\0', "");
+    match CString::new(sanitized) {
+        Ok(c) => c.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+unsafe fn from_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
+    if ptr.is_null() {
+        return None;
+    }
+    CStr::from_ptr(ptr).to_str().ok()
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_version() -> *mut c_char {
+    into_c_string("discord-core-rs 9.0.0 (Equibop iOS ARM64)".to_string())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        let _ = CString::from_raw(ptr);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_compute_zoom_json(
+    view_width: f64,
+    view_height: f64,
+    is_landscape: bool,
+    scale_mode: i32,
+    custom_zoom: f64,
+) -> *mut c_char {
+    let res = zoom::compute_zoom(view_width, view_height, is_landscape, scale_mode, custom_zoom);
+    let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string());
+    into_c_string(json)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_process_audio_pcm(
+    samples: *mut f32,
+    len: usize,
+    sample_rate: f32,
+    krisp_enabled: bool,
+    noise_gate_db: f32,
+    input_gain: f32,
+) -> f32 {
+    if samples.is_null() || len == 0 {
+        return -80.0;
+    }
+    let slice = slice::from_raw_parts_mut(samples, len);
+    dsp::process_pcm_in_place(slice, sample_rate, krisp_enabled, noise_gate_db, input_gain)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_decompress_zlib(data: *const u8, len: usize) -> *mut c_char {
+    if data.is_null() || len == 0 {
+        return ptr::null_mut();
+    }
+    let bytes = slice::from_raw_parts(data, len);
+    match gateway::decompress_zlib(bytes) {
+        Ok(text) => into_c_string(text),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_parse_gateway_event(raw_json: *const c_char) -> *mut c_char {
+    let input = match from_c_str(raw_json) {
+        Some(s) => s,
+        None => return into_c_string("{\"ok\":false}".to_string()),
+    };
+    let summary = gateway::parse_gateway_event(input);
+    let json = serde_json::to_string(&summary).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+    into_c_string(json)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_upgrade_super_props(
+    b64_input: *const c_char,
+    channel: *const c_char,
+) -> *mut c_char {
+    let input = from_c_str(b64_input).unwrap_or("");
+    let ch = from_c_str(channel).unwrap_or("stable");
+    into_c_string(gateway::upgrade_super_properties(input, ch))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_verify_equicord_bundle(
+    js_data: *const u8,
+    js_len: usize,
+    css_data: *const u8,
+    css_len: usize,
+) -> *mut c_char {
+    let js_slice = if js_data.is_null() || js_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(js_data, js_len)
+    };
+    let css_slice = if css_data.is_null() || css_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(css_data, css_len)
+    };
+    let report = gateway::verify_equicord_bundle(js_slice, css_slice);
+    let json = serde_json::to_string(&report).unwrap_or_else(|_| "{\"valid\":false}".to_string());
+    into_c_string(json)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_cache_put(
+    key: *const c_char,
+    value: *const c_char,
+) -> bool {
+    let (Some(k), Some(v)) = (from_c_str(key), from_c_str(value)) else {
+        return false;
+    };
+    cache::put(k.to_string(), v.to_string())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_cache_get(key: *const c_char) -> *mut c_char {
+    let Some(k) = from_c_str(key) else {
+        return ptr::null_mut();
+    };
+    match cache::get(k) {
+        Some(v) => into_c_string(v),
+        None => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_cache_clear() {
+    cache::clear();
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_arrpc_start() -> u16 {
+    arrpc::start_server()
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_arrpc_status_json() -> *mut c_char {
+    let status = arrpc::status();
+    let json = serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string());
+    into_c_string(json)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineStats {
+    version: &'static str,
+    arch: &'static str,
+    cache_entries: usize,
+    cache_bytes: usize,
+    dsp_frames_processed: u64,
+    gateway_events_parsed: u64,
+    arrpc_port: u16,
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_engine_stats_json() -> *mut c_char {
+    let (entries, bytes) = cache::stats();
+    let rpc = arrpc::status();
+    let stats = EngineStats {
+        version: "9.0.0",
+        arch: std::env::consts::ARCH,
+        cache_entries: entries,
+        cache_bytes: bytes,
+        dsp_frames_processed: dsp::frames_processed(),
+        gateway_events_parsed: gateway::events_parsed(),
+        arrpc_port: rpc.port,
+    };
+    let json = serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_string());
+    into_c_string(json)
+}

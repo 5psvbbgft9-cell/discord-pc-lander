@@ -1,0 +1,1568 @@
+import Combine
+import Foundation
+import SafariServices
+import SwiftUI
+import UIKit
+import WebKit
+
+// MARK: - OS-Level Shake Fallback (Unblockable Controls Opener)
+
+extension UIWindow {
+    open override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+        super.motionEnded(motion, with: event)
+        if motion == .motionShake {
+            NotificationCenter.default.post(name: .discordDeviceDidShake, object: nil)
+        }
+    }
+}
+
+// MARK: - DesktopWebController
+
+@MainActor
+final class DesktopWebController: ObservableObject {
+    @Published var isLoading: Bool = true
+    @Published var loadError: String? = nil
+    @Published var currentZoom: Double = 0.65
+    @Published var effectiveDesktopWidth: Int = 980
+    @Published var activeURLString: String = DiscordPreferences.shared.releaseChannel.appURL.absoluteString
+    @Published var popupWebView: WKWebView? = nil
+
+    fileprivate weak var containerView: DesktopContainerView?
+    fileprivate var pendingDeepLinkURL: URL?
+
+    func reload() {
+        loadError = nil
+        isLoading = true
+        guard let webView = containerView?.webView else { return }
+        if webView.url == nil {
+            loadCurrentChannel()
+        } else {
+            webView.reload()
+        }
+    }
+
+    func loadCurrentChannel() {
+        loadError = nil
+        isLoading = true
+        let targetURL = DiscordPreferences.shared.releaseChannel.appURL
+        activeURLString = targetURL.absoluteString
+        guard let webView = containerView?.webView else { return }
+        var request = URLRequest(url: targetURL)
+        request.cachePolicy = .useProtocolCachePolicy
+        webView.load(request)
+    }
+
+    func clearCacheAndReload() {
+        let dataTypes: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeFetchCache
+        ]
+        WKWebsiteDataStore.default().removeData(ofTypes: dataTypes, modifiedSince: .distantPast) { [weak self] in
+            Task { @MainActor in
+                self?.reload()
+            }
+        }
+    }
+
+    func applyZoom() {
+        containerView?.applyLayoutAndZoom(force: true)
+    }
+
+    func sendShortcut(key: String, ctrl: Bool = false, shift: Bool = false, alt: Bool = false) {
+        let js = DesktopIdentityScripts.dispatchShortcutJS(
+            key: key,
+            ctrl: ctrl,
+            shift: shift,
+            alt: alt
+        )
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func pushRPCUpdate() {
+        let js = DiscordRPCModule.shared.buildPresenceUpdateJS(preferences: DiscordPreferences.shared)
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func dismissPopup() {
+        if let popup = popupWebView {
+            popup.stopLoading()
+            popup.navigationDelegate = nil
+            popup.uiDelegate = nil
+        }
+        popupWebView = nil
+    }
+
+    func openDeepLink(_ url: URL) {
+        guard let resolvedURL = resolveDiscordDeepLink(url) else { return }
+        guard let webView = containerView?.webView else {
+            pendingDeepLinkURL = resolvedURL
+            return
+        }
+        pendingDeepLinkURL = nil
+        loadError = nil
+        isLoading = true
+        activeURLString = resolvedURL.absoluteString
+        var request = URLRequest(url: resolvedURL)
+        request.cachePolicy = .useProtocolCachePolicy
+        webView.load(request)
+    }
+
+    fileprivate func consumePendingDeepLinkIfNeeded() {
+        guard let pending = pendingDeepLinkURL, let webView = containerView?.webView else { return }
+        pendingDeepLinkURL = nil
+        loadError = nil
+        isLoading = true
+        activeURLString = pending.absoluteString
+        var request = URLRequest(url: pending)
+        request.cachePolicy = .useProtocolCachePolicy
+        webView.load(request)
+    }
+
+    private func resolveDiscordDeepLink(_ url: URL) -> URL? {
+        let channelBase = DiscordPreferences.shared.releaseChannel.appURL
+        guard let baseHost = channelBase.host else { return channelBase }
+
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "discord" {
+            // Examples:
+            // discord://-/channels/123/456
+            // discord://discord.com/channels/123/456
+            // discord://channels/123/456
+            // discord://invite/abcdef
+            // discord://app
+            var components = URLComponents()
+            components.scheme = "https"
+            components.host = baseHost
+
+            let hostPart = (url.host ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let rawPath = url.path
+
+            if hostPart.isEmpty
+                || hostPart == "-"
+                || hostPart.lowercased().hasSuffix("discord.com")
+                || hostPart.lowercased().hasSuffix("discordapp.com") {
+                components.path = rawPath.isEmpty ? "/app" : (rawPath.hasPrefix("/") ? rawPath : "/" + rawPath)
+            } else {
+                let normalizedPath = rawPath.hasPrefix("/") ? rawPath : (rawPath.isEmpty ? "" : "/" + rawPath)
+                components.path = "/" + hostPart + normalizedPath
+            }
+            components.query = url.query
+            components.fragment = url.fragment
+            return components.url ?? channelBase
+        }
+
+        if scheme == "http" || scheme == "https", let host = url.host?.lowercased() {
+            if host == "discord.gg" || host.hasSuffix(".discord.gg") {
+                let code = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                guard !code.isEmpty else { return channelBase }
+                var components = URLComponents()
+                components.scheme = "https"
+                components.host = baseHost
+                components.path = "/invite/\(code)"
+                return components.url ?? channelBase
+            }
+
+            if host == "discord.com"
+                || host.hasSuffix(".discord.com")
+                || host == "discordapp.com"
+                || host.hasSuffix(".discordapp.com") {
+                var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+                components?.scheme = "https"
+                components?.host = baseHost
+                return components?.url ?? url
+            }
+        }
+
+        return nil
+    }
+}
+
+// MARK: - Weak WKScriptMessageHandler Wrapper
+
+@MainActor
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+// MARK: - DesktopContainerView
+
+final class DesktopContainerView: UIView {
+    let webView: WKWebView
+
+    var scaleMode: ScaleMode = .auto {
+        didSet {
+            if oldValue != scaleMode {
+                applyLayoutAndZoom(force: true)
+            }
+        }
+    }
+
+    var customZoom: Double = 0.65 {
+        didSet {
+            if abs(oldValue - customZoom) > 0.001 && scaleMode == .custom {
+                applyLayoutAndZoom(force: true)
+            }
+        }
+    }
+
+    var onZoomUpdated: ((Double, Int) -> Void)?
+    var onOpenControls: (() -> Void)?
+    var onSendShortcut: ((String, Bool, Bool, Bool) -> Void)?
+    var onReload: (() -> Void)?
+    var onAdjustZoom: ((Double) -> Void)?
+    var onResetZoom: (() -> Void)?
+
+    private var lastAppliedSize: CGSize = .zero
+    private var lastAppliedSafeArea: UIEdgeInsets = .zero
+    private var lastAppliedZoom: Double = -1
+
+    init(webView: WKWebView) {
+        self.webView = webView
+        super.init(frame: .zero)
+
+        let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
+        backgroundColor = discordDark
+
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: topAnchor),
+            webView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var canBecomeFirstResponder: Bool {
+        true
+    }
+
+    override var keyCommands: [UIKeyCommand]? {
+        let quickSwitcherCmd = UIKeyCommand(
+            title: "Buscador rápido",
+            action: #selector(handleQuickSwitcherCommand),
+            input: "k",
+            modifierFlags: .command
+        )
+        quickSwitcherCmd.wantsPriorityOverSystemBehavior = true
+
+        let quickSwitcherCtrl = UIKeyCommand(
+            title: "Buscador rápido (Ctrl+K)",
+            action: #selector(handleQuickSwitcherCommand),
+            input: "k",
+            modifierFlags: .control
+        )
+        quickSwitcherCtrl.wantsPriorityOverSystemBehavior = true
+
+        let muteCmd = UIKeyCommand(
+            title: "Silenciar micrófono",
+            action: #selector(handleMuteCommand),
+            input: "m",
+            modifierFlags: [.command, .shift]
+        )
+        muteCmd.wantsPriorityOverSystemBehavior = true
+
+        let deafenCmd = UIKeyCommand(
+            title: "Ensordecer audio",
+            action: #selector(handleDeafenCommand),
+            input: "d",
+            modifierFlags: [.command, .shift]
+        )
+        deafenCmd.wantsPriorityOverSystemBehavior = true
+
+        let reloadCmd = UIKeyCommand(
+            title: "Recargar Discord",
+            action: #selector(handleReloadCommand),
+            input: "r",
+            modifierFlags: .command
+        )
+        reloadCmd.wantsPriorityOverSystemBehavior = true
+
+        let zoomInEq = UIKeyCommand(
+            title: "Acercar zoom",
+            action: #selector(handleZoomInCommand),
+            input: "=",
+            modifierFlags: .command
+        )
+        zoomInEq.wantsPriorityOverSystemBehavior = true
+
+        let zoomInPlus = UIKeyCommand(
+            title: "Acercar zoom (+)",
+            action: #selector(handleZoomInCommand),
+            input: "+",
+            modifierFlags: [.command, .shift]
+        )
+        zoomInPlus.wantsPriorityOverSystemBehavior = true
+
+        let zoomOutCmd = UIKeyCommand(
+            title: "Alejar zoom",
+            action: #selector(handleZoomOutCommand),
+            input: "-",
+            modifierFlags: .command
+        )
+        zoomOutCmd.wantsPriorityOverSystemBehavior = true
+
+        let zoomResetCmd = UIKeyCommand(
+            title: "Restablecer zoom automático",
+            action: #selector(handleZoomResetCommand),
+            input: "0",
+            modifierFlags: .command
+        )
+        zoomResetCmd.wantsPriorityOverSystemBehavior = true
+
+        let controlsCmd = UIKeyCommand(
+            title: "Centro de control",
+            action: #selector(handleOpenControlsCommand),
+            input: ",",
+            modifierFlags: .command
+        )
+        controlsCmd.wantsPriorityOverSystemBehavior = true
+
+        return [
+            quickSwitcherCmd,
+            quickSwitcherCtrl,
+            muteCmd,
+            deafenCmd,
+            reloadCmd,
+            zoomInEq,
+            zoomInPlus,
+            zoomOutCmd,
+            zoomResetCmd,
+            controlsCmd
+        ]
+    }
+
+    @objc private func handleQuickSwitcherCommand() {
+        onSendShortcut?("k", true, false, false)
+    }
+
+    @objc private func handleMuteCommand() {
+        onSendShortcut?("m", true, true, false)
+    }
+
+    @objc private func handleDeafenCommand() {
+        onSendShortcut?("d", true, true, false)
+    }
+
+    @objc private func handleReloadCommand() {
+        onReload?()
+    }
+
+    @objc private func handleZoomInCommand() {
+        onAdjustZoom?(0.05)
+    }
+
+    @objc private func handleZoomOutCommand() {
+        onAdjustZoom?(-0.05)
+    }
+
+    @objc private func handleZoomResetCommand() {
+        onResetZoom?()
+    }
+
+    @objc private func handleOpenControlsCommand() {
+        onOpenControls?()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        applyLayoutAndZoom(force: false)
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        applyLayoutAndZoom(force: true)
+    }
+
+    private func currentIsLandscape() -> Bool {
+        if let orientation = window?.windowScene?.interfaceOrientation, orientation != .unknown {
+            return orientation.isLandscape
+        }
+        if let windowBounds = window?.bounds, windowBounds.width > 50, windowBounds.height > 50 {
+            return windowBounds.width > windowBounds.height
+        }
+        return bounds.width > bounds.height
+    }
+
+    func applyLayoutAndZoom(force: Bool) {
+        let viewWidth = bounds.width
+        let viewHeight = bounds.height
+        guard viewWidth > 50, viewHeight > 50 else { return }
+
+        let isLandscape = currentIsLandscape()
+        let result = DiscordRustBridge.shared.computeZoom(
+            viewWidth: Double(viewWidth),
+            viewHeight: Double(viewHeight),
+            isLandscape: isLandscape,
+            scaleMode: scaleMode.rustModeCode,
+            customZoom: customZoom
+        )
+
+        let widthChanged = abs(viewWidth - lastAppliedSize.width) > 1.5
+        let safeChanged = safeAreaInsets != lastAppliedSafeArea
+        let zoomChanged = abs(result.zoom - lastAppliedZoom) > 0.002
+
+        guard force || widthChanged || safeChanged || zoomChanged else { return }
+
+        lastAppliedSize = bounds.size
+        lastAppliedSafeArea = safeAreaInsets
+        lastAppliedZoom = result.zoom
+
+        if force || zoomChanged {
+            webView.pageZoom = CGFloat(result.pageZoom)
+            webView.scrollView.isScrollEnabled = result.allowScroll
+            let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
+                cssZoom: result.cssZoom,
+                allowScroll: result.allowScroll
+            )
+            webView.evaluateJavaScript(zoomCSS, completionHandler: nil)
+        }
+
+        if force || safeChanged || zoomChanged {
+            let zoomCG = CGFloat(max(result.pageZoom, 0.25))
+            let topInset = safeAreaInsets.top / zoomCG
+            let bottomInset = safeAreaInsets.bottom / zoomCG
+            let leftInset = safeAreaInsets.left / zoomCG
+            let rightInset = safeAreaInsets.right / zoomCG
+
+            let safeAreaJS = DesktopIdentityScripts.updateSafeAreaJS(
+                top: topInset,
+                bottom: bottomInset,
+                left: leftInset,
+                right: rightInset
+            )
+            webView.evaluateJavaScript(safeAreaJS, completionHandler: nil)
+        }
+
+        onZoomUpdated?(result.zoom, result.effectiveWidth)
+    }
+}
+
+// MARK: - DesktopWebView
+
+struct DesktopWebView: UIViewRepresentable {
+    private static let sharedProcessPool = WKProcessPool()
+
+    @ObservedObject var controller: DesktopWebController
+    let scaleMode: ScaleMode
+    let customZoom: Double
+    let releaseChannel: DiscordReleaseChannel
+    let equicordEnabled: Bool
+    let fullDesktopNativeShim: Bool
+    let onOpenControls: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(controller: controller, onOpenControls: onOpenControls)
+    }
+
+    func makeUIView(context: Context) -> DesktopContainerView {
+        let config = WKWebViewConfiguration()
+        config.processPool = Self.sharedProcessPool
+        config.websiteDataStore = .default()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.allowsAirPlayForMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
+
+        let webpagePrefs = WKWebpagePreferences()
+        webpagePrefs.preferredContentMode = .desktop
+        webpagePrefs.allowsContentJavaScript = true
+        config.defaultWebpagePreferences = webpagePrefs
+
+        let userContent = WKUserContentController()
+        let weakHandler = WeakScriptMessageHandler(delegate: context.coordinator)
+        userContent.add(weakHandler, name: DesktopIdentityScripts.nativeBridgeHandlerName)
+        userContent.add(weakHandler, name: DesktopIdentityScripts.audioStateHandlerName)
+        userContent.add(weakHandler, name: DesktopIdentityScripts.nativeFetchHandlerName)
+
+        // 1. Desktop Identity & Modular DiscordNative Bootstrap (at documentStart)
+        let moduleVersionsJSON = DiscordModuleRegistry.shared.versionsJSON()
+        let persistedSettingsJSON = DesktopSettingsStore.shared.allSettingsJSON()
+        let initialRPCJSON = DiscordRPCModule.shared.initialRPCJSON(preferences: DiscordPreferences.shared)
+
+        let identitySource = DesktopIdentityScripts.identityBootstrapScript(
+            releaseChannel: releaseChannel.releaseChannelName,
+            enableFullDiscordNative: fullDesktopNativeShim,
+            moduleVersionsJSON: moduleVersionsJSON,
+            persistedSettingsJSON: persistedSettingsJSON,
+            initialRPCJSON: initialRPCJSON
+        )
+        userContent.addUserScript(
+            WKUserScript(
+                source: identitySource,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+
+        // 2. Desktop PC Touch/Hover/Safe-Area UX Layer
+        let uxSource = DesktopIdentityScripts.desktopUXScript()
+        userContent.addUserScript(
+            WKUserScript(
+                source: uxSource,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+
+        // 3. Official Equicord Scripts (when enabled)
+        if equicordEnabled {
+            for script in DiscordUpdaterModule.shared.injectionUserScripts() {
+                userContent.addUserScript(script)
+            }
+        }
+
+        config.userContentController = userContent
+
+        let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = fullDesktopNativeShim
+            ? DesktopIdentityScripts.desktopUserAgent
+            : DesktopIdentityScripts.oauthUserAgent
+        webView.isOpaque = false
+        webView.backgroundColor = discordDark
+        webView.scrollView.backgroundColor = discordDark
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.bounces = false
+        webView.allowsBackForwardNavigationGestures = false
+        webView.allowsLinkPreview = false
+        webView.uiDelegate = context.coordinator
+        webView.navigationDelegate = context.coordinator
+
+        let container = DesktopContainerView(webView: webView)
+        container.scaleMode = scaleMode
+        container.customZoom = customZoom
+
+        // Attach unblockable multi-touch gestures to the outer container (not just WKWebView)
+        // so Discord JS can NEVER swallow or lock out the Zoom/Controls panel after loading.
+        let threeFingerTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleThreeFingerTap)
+        )
+        threeFingerTap.numberOfTouchesRequired = 3
+        threeFingerTap.numberOfTapsRequired = 1
+        threeFingerTap.cancelsTouchesInView = false
+        threeFingerTap.delaysTouchesBegan = false
+        threeFingerTap.delegate = context.coordinator
+        container.addGestureRecognizer(threeFingerTap)
+
+        let twoFingerDoubleTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleThreeFingerTap)
+        )
+        twoFingerDoubleTap.numberOfTouchesRequired = 2
+        twoFingerDoubleTap.numberOfTapsRequired = 2
+        twoFingerDoubleTap.cancelsTouchesInView = false
+        twoFingerDoubleTap.delaysTouchesBegan = false
+        twoFingerDoubleTap.delegate = context.coordinator
+        container.addGestureRecognizer(twoFingerDoubleTap)
+
+        let capturedController = controller
+        let capturedOpenControls = onOpenControls
+        container.onZoomUpdated = { zoom, effectiveWidth in
+            Task { @MainActor in
+                if abs(capturedController.currentZoom - zoom) > 0.001 {
+                    capturedController.currentZoom = zoom
+                }
+                if capturedController.effectiveDesktopWidth != effectiveWidth {
+                    capturedController.effectiveDesktopWidth = effectiveWidth
+                }
+            }
+        }
+        container.onOpenControls = {
+            Task { @MainActor in
+                DiscordUtilsModule.shared.triggerLightHaptic()
+                capturedOpenControls()
+            }
+        }
+        container.onSendShortcut = { key, ctrl, shift, alt in
+            Task { @MainActor in
+                capturedController.sendShortcut(key: key, ctrl: ctrl, shift: shift, alt: alt)
+            }
+        }
+        container.onReload = {
+            Task { @MainActor in
+                capturedController.reload()
+            }
+        }
+        container.onAdjustZoom = { delta in
+            Task { @MainActor in
+                let prefs = DiscordPreferences.shared
+                let base = prefs.scaleMode == .custom ? prefs.customZoom : capturedController.currentZoom
+                let next = min(max(base + delta, 0.01), 5.00)
+                prefs.scaleMode = .custom
+                prefs.customZoom = next
+                capturedController.applyZoom()
+            }
+        }
+        container.onResetZoom = {
+            Task { @MainActor in
+                DiscordPreferences.shared.scaleMode = .auto
+                capturedController.applyZoom()
+            }
+        }
+
+        controller.containerView = container
+        context.coordinator.mainWebView = webView
+        context.coordinator.anchorView = container
+
+        if let pendingURL = controller.pendingDeepLinkURL {
+            controller.pendingDeepLinkURL = nil
+            var request = URLRequest(url: pendingURL)
+            request.cachePolicy = .useProtocolCachePolicy
+            webView.load(request)
+            Task { @MainActor in
+                capturedController.loadError = nil
+                capturedController.isLoading = true
+                capturedController.activeURLString = pendingURL.absoluteString
+            }
+        } else {
+            let initialURL = releaseChannel.appURL
+            var request = URLRequest(url: initialURL)
+            request.cachePolicy = .useProtocolCachePolicy
+            webView.load(request)
+            Task { @MainActor in
+                capturedController.loadError = nil
+                capturedController.isLoading = true
+                capturedController.activeURLString = initialURL.absoluteString
+            }
+        }
+
+        return container
+    }
+
+    func updateUIView(_ uiView: DesktopContainerView, context: Context) {
+        uiView.scaleMode = scaleMode
+        uiView.customZoom = customZoom
+        controller.containerView = uiView
+        context.coordinator.mainWebView = uiView.webView
+        context.coordinator.anchorView = uiView
+    }
+
+    static func dismantleUIView(_ uiView: DesktopContainerView, coordinator: Coordinator) {
+        coordinator.cancelRevealFallback()
+        let contentController = uiView.webView.configuration.userContentController
+        contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.nativeBridgeHandlerName)
+        contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.audioStateHandlerName)
+        contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.nativeFetchHandlerName)
+        uiView.webView.stopLoading()
+        uiView.webView.navigationDelegate = nil
+        uiView.webView.uiDelegate = nil
+        if DiscordVoiceModule.shared.isCallActive {
+            DiscordVoiceModule.shared.endCallAudio()
+        }
+    }
+
+    // MARK: - Coordinator
+
+    @MainActor
+    final class Coordinator: NSObject,
+        WKUIDelegate,
+        WKNavigationDelegate,
+        WKScriptMessageHandler,
+        WKDownloadDelegate,
+        UIGestureRecognizerDelegate
+    {
+        let controller: DesktopWebController
+        let onOpenControls: () -> Void
+
+        weak var mainWebView: WKWebView?
+        weak var anchorView: UIView?
+
+        private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
+        private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+        private var didRequestNotifications = false
+        private var recentProcessCrashDates: [Date] = []
+        private var revealFallbackTask: Task<Void, Never>?
+
+        init(controller: DesktopWebController, onOpenControls: @escaping () -> Void) {
+            self.controller = controller
+            self.onOpenControls = onOpenControls
+        }
+
+        func cancelRevealFallback() {
+            revealFallbackTask?.cancel()
+            revealFallbackTask = nil
+        }
+
+        private func scheduleRevealFallback() {
+            cancelRevealFallback()
+            revealFallbackTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.revealFallbackTask = nil
+                if self.controller.isLoading {
+                    self.controller.isLoading = false
+                    self.controller.applyZoom()
+                }
+            }
+        }
+
+        // MARK: Gesture Handling
+
+        @objc func handleThreeFingerTap() {
+            DiscordUtilsModule.shared.triggerContextMenuHaptic()
+            onOpenControls()
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        // MARK: WKScriptMessageHandler
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            switch message.name {
+            case DesktopIdentityScripts.nativeBridgeHandlerName:
+                handleDiscordNativeMessage(message.body, webView: message.webView)
+
+            case DesktopIdentityScripts.audioStateHandlerName:
+                handleAudioStateMessage(message.body)
+
+            case DesktopIdentityScripts.nativeFetchHandlerName:
+                handleNativeFetchMessage(message.body, webView: message.webView)
+
+            default:
+                break
+            }
+        }
+
+        private func handleDiscordNativeMessage(_ rawBody: Any, webView: WKWebView?) {
+            guard let body = rawBody as? [String: Any],
+                  let type = body["type"] as? String else {
+                return
+            }
+
+            switch type {
+            case "appReady":
+                guard webView === mainWebView else { return }
+                cancelRevealFallback()
+                if controller.isLoading {
+                    controller.isLoading = false
+                }
+                controller.applyZoom()
+                if DiscordPreferences.shared.rpcEnabled {
+                    controller.pushRPCUpdate()
+                }
+
+            case "settingSet":
+                if let key = body["key"] as? String, !key.isEmpty {
+                    let rawValue = body["value"]
+                    let resolvedValue: Any? = (rawValue is NSNull) ? nil : rawValue
+                    DesktopSettingsStore.shared.set(key: key, value: resolvedValue)
+                }
+
+            case "spellcheckLearn":
+                if let word = body["word"] as? String, !word.isEmpty {
+                    DiscordSpellcheckModule.shared.learnWord(word)
+                }
+
+            case "voiceSFX":
+                guard DiscordPreferences.shared.soundEffectsEnabled else { break }
+                if let rawEffect = body["effect"] as? String,
+                   let effect = Self.resolveSoundEffect(rawEffect) {
+                    DiscordVoiceModule.shared.playSoundEffect(effect)
+                }
+
+            case "clipToggle":
+                DiscordClipsModule.shared.toggleRecording()
+
+            case "haptic":
+                let style = (body["style"] as? String) ?? "light"
+                if style == "contextMenu" {
+                    DiscordUtilsModule.shared.triggerContextMenuHaptic()
+                } else {
+                    DiscordUtilsModule.shared.triggerLightHaptic()
+                }
+
+            case "badge":
+                let count = (body["count"] as? NSNumber)?.intValue ?? 0
+                DiscordUtilsModule.shared.updateBadgeCount(max(0, count))
+
+            case "notification":
+                let title = (body["title"] as? String) ?? "Discord"
+                let msgBody = (body["body"] as? String) ?? ""
+                let tag = body["tag"] as? String
+                DiscordUtilsModule.shared.postDesktopNotification(
+                    title: title,
+                    body: msgBody,
+                    tag: tag
+                )
+
+            case "clipboardCopy":
+                if let text = body["text"] as? String {
+                    DiscordMediaModule.shared.copyText(text)
+                }
+
+            case "clipboardCopyImage":
+                if let base64Raw = body["base64"] as? String {
+                    DiscordMediaModule.shared.copyImage(base64: base64Raw)
+                }
+
+            case "saveFile":
+                let rawName = (body["filename"] as? String) ?? "discord-file"
+                if let base64Raw = body["base64"] as? String {
+                    DiscordMediaModule.shared.saveBase64File(
+                        filename: rawName,
+                        base64: base64Raw,
+                        from: anchorView
+                    )
+                }
+
+            case "setZoomFactor":
+                if let factor = (body["factor"] as? NSNumber)?.doubleValue {
+                    let prefs = DiscordPreferences.shared
+                    if prefs.scaleMode != .custom && abs(factor - 1.0) < 0.01 {
+                        break
+                    }
+                    let clamped = min(max(factor, 0.01), 5.00)
+                    prefs.scaleMode = .custom
+                    prefs.customZoom = clamped
+                    controller.applyZoom()
+                }
+
+            case "powerSaveBlocker":
+                let enabled = (body["enabled"] as? NSNumber)?.boolValue ?? false
+                UIApplication.shared.isIdleTimerDisabled = enabled || DiscordPreferences.shared.keepScreenAwake
+
+            case "relaunch":
+                controller.reload()
+
+            default:
+                break
+            }
+        }
+
+        private func handleAudioStateMessage(_ rawBody: Any) {
+            guard let body = rawBody as? [String: Any],
+                  let event = body["event"] as? String else {
+                return
+            }
+
+            let prefs = DiscordPreferences.shared
+            switch event {
+            case "callStarted":
+                DiscordVoiceModule.shared.beginCallAudio(
+                    mode: prefs.callAudioMode,
+                    speakerPreferred: prefs.speakerRoutePreferred
+                )
+
+            case "callEnded":
+                DiscordVoiceModule.shared.endCallAudio()
+
+            default:
+                break
+            }
+        }
+
+        private func handleNativeFetchMessage(_ rawBody: Any, webView: WKWebView?) {
+            guard let body = rawBody as? [String: Any],
+                  let id = body["id"] as? String,
+                  let urlString = body["url"] as? String else {
+                return
+            }
+
+            let method = (body["method"] as? String) ?? "GET"
+            let headers = (body["headers"] as? [String: String]) ?? [:]
+            let bodyBase64 = body["bodyBase64"] as? String
+            let targetWebView = webView ?? mainWebView
+
+            DiscordMediaModule.shared.performFetch(
+                urlString: urlString,
+                method: method,
+                headers: headers,
+                bodyBase64: bodyBase64
+            ) { [weak targetWebView] response in
+                Task { @MainActor [weak targetWebView] in
+                    guard let targetWebView,
+                          let encodedData = try? JSONEncoder().encode(response),
+                          let rawResponseJSON = String(data: encodedData, encoding: .utf8) else {
+                        return
+                    }
+                    let safeResponseJSON = Self.escapeForJavaScriptLiteral(rawResponseJSON)
+                    let encodedID = Self.jsonEncodedString(id)
+                    let callbackJS = """
+                    (function(){
+                      if (typeof window.__landerResolveNativeFetch === 'function') {
+                        window.__landerResolveNativeFetch(\(encodedID), \(safeResponseJSON));
+                      }
+                    })();
+                    """
+                    targetWebView.evaluateJavaScript(callbackJS, completionHandler: nil)
+                }
+            }
+        }
+
+        private static func resolveSoundEffect(_ raw: String) -> DiscordSoundEffect? {
+            if let exact = DiscordSoundEffect(rawValue: raw) {
+                return exact
+            }
+            switch raw.lowercased() {
+            case "mute", "self_mute":
+                return .mute
+            case "unmute", "self_unmute":
+                return .unmute
+            case "deafen", "self_deafen":
+                return .deafen
+            case "undeafen", "self_undeafen":
+                return .undeafen
+            case "calljoin", "call_join", "user_join", "join":
+                return .callJoin
+            case "callleave", "call_leave", "user_leave", "leave", "disconnect":
+                return .callLeave
+            default:
+                return nil
+            }
+        }
+
+        // MARK: Host Allowlist & Navigation Helpers
+
+        private func hostMatches(_ host: String, domain: String) -> Bool {
+            host == domain || host.hasSuffix("." + domain)
+        }
+
+        private func isStrictDiscordOrigin(_ host: String) -> Bool {
+            let lower = host.lowercased()
+            return hostMatches(lower, domain: "discord.com")
+                || hostMatches(lower, domain: "discordapp.com")
+        }
+
+        private func isAllowedInAppHost(_ host: String) -> Bool {
+            let lower = host.lowercased()
+            let allowedDomains = [
+                "discord.com",
+                "discordapp.com",
+                "discord.gg",
+                "hcaptcha.com",
+                "cloudflare.com",
+                "challenges.cloudflare.com",
+                "stripe.com",
+                "stripe.network",
+                "accounts.google.com",
+                "apis.google.com",
+                "appleid.apple.com",
+                "idmsa.apple.com"
+            ]
+            return allowedDomains.contains { hostMatches(lower, domain: $0) }
+        }
+
+        private func isOAuthPopupHost(_ host: String) -> Bool {
+            let lower = host.lowercased()
+            return hostMatches(lower, domain: "google.com")
+                || hostMatches(lower, domain: "apple.com")
+        }
+
+        private func isDiscordAttachmentHost(_ host: String) -> Bool {
+            let lower = host.lowercased()
+            return lower == "cdn.discordapp.com"
+                || lower == "media.discordapp.net"
+                || (lower.hasPrefix("images-ext-") && lower.hasSuffix(".discordapp.net"))
+        }
+
+        // MARK: WKNavigationDelegate
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.shouldPerformDownload {
+                decisionHandler(.download)
+                return
+            }
+
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.allow)
+                return
+            }
+
+            let scheme = (url.scheme ?? "").lowercased()
+
+            // Deep links into Discord
+            if scheme == "discord" {
+                controller.openDeepLink(url)
+                decisionHandler(.cancel)
+                return
+            }
+
+            // Internal web schemes
+            if scheme == "about" || scheme == "blob" || scheme == "data" || scheme == "javascript" {
+                decisionHandler(.allow)
+                return
+            }
+
+            // Non-HTTP(S) external app schemes (mailto:, tel:, itms-apps:, etc.)
+            if scheme != "http" && scheme != "https" {
+                UIApplication.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+
+            let host = (url.host ?? "").lowercased()
+            let isMainWebView = (webView === mainWebView)
+
+            // Allow embedded iframes (hCaptcha, YouTube, Spotify, Cloudflare, Stripe)
+            if let targetFrame = navigationAction.targetFrame, !targetFrame.isMainFrame {
+                decisionHandler(.allow)
+                return
+            }
+
+            // Attachment links on Discord CDN clicked explicitly by the user -> download sheet
+            if isMainWebView && isDiscordAttachmentHost(host) && navigationAction.navigationType == .linkActivated {
+                decisionHandler(.download)
+                return
+            }
+
+            // Target "_blank" popups: allow in-app allowlisted hosts to reach createWebViewWith
+            if navigationAction.targetFrame == nil {
+                if isAllowedInAppHost(host) || (!isMainWebView && isOAuthPopupHost(host)) {
+                    decisionHandler(.allow)
+                } else {
+                    openExternally(url)
+                    decisionHandler(.cancel)
+                }
+                return
+            }
+
+            // Main-frame navigation on popupWebView: keep auth/captcha/Stripe flows inside popup
+            if !isMainWebView {
+                let isOAuth = isOAuthPopupHost(host)
+                if isAllowedInAppHost(host) || isOAuth {
+                    let desiredUA = isOAuth
+                        ? DesktopIdentityScripts.oauthUserAgent
+                        : DesktopIdentityScripts.desktopUserAgent
+                    if webView.customUserAgent != desiredUA {
+                        webView.customUserAgent = desiredUA
+                    }
+                    decisionHandler(.allow)
+                } else {
+                    openExternally(url)
+                    decisionHandler(.cancel)
+                }
+                return
+            }
+
+            // Main-frame navigation on main Discord webView
+            if isAllowedInAppHost(host) {
+                decisionHandler(.allow)
+            } else {
+                openExternally(url)
+                decisionHandler(.cancel)
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            if let httpResponse = navigationResponse.response as? HTTPURLResponse {
+                for (key, value) in httpResponse.allHeaderFields {
+                    if let headerKey = key as? String,
+                       headerKey.caseInsensitiveCompare("Content-Disposition") == .orderedSame,
+                       let headerValue = value as? String,
+                       headerValue.lowercased().contains("attachment") {
+                        decisionHandler(.download)
+                        return
+                    }
+                }
+            }
+
+            if !navigationResponse.canShowMIMEType {
+                decisionHandler(.download)
+                return
+            }
+
+            decisionHandler(.allow)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            navigationAction: WKNavigationAction,
+            didBecome download: WKDownload
+        ) {
+            trackDownload(download)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            navigationResponse: WKNavigationResponse,
+            didBecome download: WKDownload
+        ) {
+            trackDownload(download)
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            guard webView === mainWebView else { return }
+            cancelRevealFallback()
+            if let urlStr = webView.url?.absoluteString, !urlStr.isEmpty {
+                controller.activeURLString = urlStr
+            }
+            controller.loadError = nil
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            guard webView === mainWebView else { return }
+            if let urlStr = webView.url?.absoluteString, !urlStr.isEmpty {
+                controller.activeURLString = urlStr
+            }
+            controller.loadError = nil
+            controller.applyZoom()
+            if controller.isLoading {
+                scheduleRevealFallback()
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard webView === mainWebView else { return }
+            cancelRevealFallback()
+            if let urlStr = webView.url?.absoluteString, !urlStr.isEmpty {
+                controller.activeURLString = urlStr
+            }
+            controller.loadError = nil
+            controller.isLoading = false
+            controller.applyZoom()
+
+            if DiscordPreferences.shared.rpcEnabled {
+                controller.pushRPCUpdate()
+            }
+
+            if !didRequestNotifications {
+                didRequestNotifications = true
+                DiscordUtilsModule.shared.requestNotificationAuthorizationIfNeeded()
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            guard webView === mainWebView else { return }
+            handleNavigationError(error)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            guard webView === mainWebView else { return }
+            handleNavigationError(error)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard webView === mainWebView else {
+                if webView === controller.popupWebView {
+                    controller.dismissPopup()
+                }
+                return
+            }
+
+            cancelRevealFallback()
+            let now = Date()
+            recentProcessCrashDates = recentProcessCrashDates.filter { now.timeIntervalSince($0) < 30 }
+            recentProcessCrashDates.append(now)
+
+            if recentProcessCrashDates.count <= 3 {
+                controller.reload()
+            } else {
+                controller.isLoading = false
+                controller.loadError = "El proceso web se reinició varias veces por memoria baja. Pulsa Reintentar."
+            }
+        }
+
+        private func handleNavigationError(_ error: Error) {
+            let nsError = error as NSError
+            // Ignore benign cancellations and download/external-link policy interruptions
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+                return
+            }
+            if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+                return
+            }
+
+            cancelRevealFallback()
+            controller.isLoading = false
+            controller.loadError = error.localizedDescription
+        }
+
+        // MARK: WKDownloadDelegate
+
+        private func trackDownload(_ download: WKDownload) {
+            let key = ObjectIdentifier(download)
+            activeDownloads[key] = download
+            download.delegate = self
+        }
+
+        func download(
+            _ download: WKDownload,
+            decideDestinationUsing response: URLResponse,
+            suggestedFilename: String,
+            completionHandler: @escaping (URL?) -> Void
+        ) {
+            let key = ObjectIdentifier(download)
+            let destURL = makeUniqueDownloadURL(suggestedFilename: suggestedFilename)
+            if let destURL {
+                downloadDestinations[key] = destURL
+            }
+            completionHandler(destURL)
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            let key = ObjectIdentifier(download)
+            let destURL = downloadDestinations.removeValue(forKey: key)
+            activeDownloads.removeValue(forKey: key)
+
+            guard let destURL else { return }
+            DiscordUtilsModule.shared.triggerLightHaptic()
+            presentDownloadOptions(for: destURL)
+        }
+
+        func download(
+            _ download: WKDownload,
+            didFailWithError error: Error,
+            resumeData: Data?
+        ) {
+            let key = ObjectIdentifier(download)
+            downloadDestinations.removeValue(forKey: key)
+            activeDownloads.removeValue(forKey: key)
+        }
+
+        private func presentDownloadOptions(for fileURL: URL) {
+            let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tiff"]
+            let ext = fileURL.pathExtension.lowercased()
+
+            if imageExtensions.contains(ext),
+               let imageData = try? Data(contentsOf: fileURL),
+               UIImage(data: imageData) != nil,
+               let presenter = Self.topViewController() {
+                let sheet = UIAlertController(
+                    title: fileURL.lastPathComponent,
+                    message: "¿Qué deseas hacer con esta imagen?",
+                    preferredStyle: .actionSheet
+                )
+                sheet.overrideUserInterfaceStyle = .dark
+
+                sheet.addAction(UIAlertAction(title: "Guardar en Fotos", style: .default) { _ in
+                    DiscordMediaModule.shared.saveImageToPhotos(data: imageData) { success, message in
+                        Task { @MainActor in
+                            DiscordUtilsModule.shared.triggerLightHaptic()
+                            if !success, let alertPresenter = Self.topViewController() {
+                                let alert = UIAlertController(
+                                    title: "No se pudo guardar en Fotos",
+                                    message: message,
+                                    preferredStyle: .alert
+                                )
+                                alert.overrideUserInterfaceStyle = .dark
+                                alert.addAction(UIAlertAction(title: "Aceptar", style: .default))
+                                alertPresenter.present(alert, animated: true)
+                            }
+                        }
+                    }
+                })
+
+                sheet.addAction(UIAlertAction(title: "Compartir / Guardar archivo", style: .default) { [weak self] _ in
+                    DiscordMediaModule.shared.presentShareSheet(for: fileURL, from: self?.anchorView)
+                })
+
+                sheet.addAction(UIAlertAction(title: "Cancelar", style: .cancel))
+
+                if let popover = sheet.popoverPresentationController {
+                    let source = anchorView ?? presenter.view
+                    popover.sourceView = source
+                    if let source {
+                        popover.sourceRect = CGRect(
+                            x: source.bounds.midX,
+                            y: source.bounds.midY,
+                            width: 1,
+                            height: 1
+                        )
+                    }
+                    popover.permittedArrowDirections = []
+                }
+
+                presenter.present(sheet, animated: true)
+                return
+            }
+
+            DiscordMediaModule.shared.presentShareSheet(for: fileURL, from: anchorView)
+        }
+
+        // MARK: WKUIDelegate
+
+        func webView(
+            _ webView: WKWebView,
+            requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+            initiatedByFrame frame: WKFrameInfo,
+            type: WKMediaCaptureType,
+            decisionHandler: @escaping (WKPermissionDecision) -> Void
+        ) {
+            if isStrictDiscordOrigin(origin.host) {
+                let prefs = DiscordPreferences.shared
+                if type == .microphone || type == .cameraAndMicrophone {
+                    DiscordVoiceModule.shared.beginCallAudio(
+                        mode: prefs.callAudioMode,
+                        speakerPreferred: prefs.speakerRoutePreferred
+                    )
+                }
+                decisionHandler(.grant)
+            } else {
+                decisionHandler(.prompt)
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            let url = navigationAction.request.url
+            let scheme = (url?.scheme ?? "").lowercased()
+            let host = (url?.host ?? "").lowercased()
+
+            let isMainWebView = (webView === mainWebView)
+            let isOAuth = isOAuthPopupHost(host)
+            let shouldOpenPopup: Bool
+            if url == nil || scheme == "about" || host.isEmpty {
+                shouldOpenPopup = true
+            } else if scheme == "http" || scheme == "https" {
+                shouldOpenPopup = isAllowedInAppHost(host) || (!isMainWebView && isOAuth)
+            } else {
+                shouldOpenPopup = false
+            }
+
+            guard shouldOpenPopup else {
+                if let url {
+                    openExternally(url)
+                }
+                return nil
+            }
+
+            let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
+            let popup = WKWebView(frame: .zero, configuration: configuration)
+            popup.customUserAgent = isOAuth
+                ? DesktopIdentityScripts.oauthUserAgent
+                : DesktopIdentityScripts.desktopUserAgent
+            popup.isOpaque = false
+            popup.backgroundColor = discordDark
+            popup.scrollView.backgroundColor = discordDark
+            popup.allowsLinkPreview = false
+            popup.uiDelegate = self
+            popup.navigationDelegate = self
+
+            controller.popupWebView = popup
+            return popup
+        }
+
+        func webViewDidClose(_ webView: WKWebView) {
+            if webView === controller.popupWebView {
+                controller.dismissPopup()
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptAlertPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping () -> Void
+        ) {
+            guard let presenter = Self.topViewController() else {
+                completionHandler()
+                return
+            }
+
+            let alert = UIAlertController(
+                title: frame.request.url?.host ?? "Discord PC",
+                message: message,
+                preferredStyle: .alert
+            )
+            alert.overrideUserInterfaceStyle = .dark
+            alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in
+                completionHandler()
+            })
+            presenter.present(alert, animated: true)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptConfirmPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping (Bool) -> Void
+        ) {
+            guard let presenter = Self.topViewController() else {
+                completionHandler(false)
+                return
+            }
+
+            let alert = UIAlertController(
+                title: frame.request.url?.host ?? "Discord PC",
+                message: message,
+                preferredStyle: .alert
+            )
+            alert.overrideUserInterfaceStyle = .dark
+            alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in
+                completionHandler(false)
+            })
+            alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in
+                completionHandler(true)
+            })
+            presenter.present(alert, animated: true)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptTextInputPanelWithPrompt prompt: String,
+            defaultText: String?,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping (String?) -> Void
+        ) {
+            guard let presenter = Self.topViewController() else {
+                completionHandler(nil)
+                return
+            }
+
+            let alert = UIAlertController(
+                title: frame.request.url?.host ?? "Discord PC",
+                message: prompt,
+                preferredStyle: .alert
+            )
+            alert.overrideUserInterfaceStyle = .dark
+            alert.addTextField { textField in
+                textField.text = defaultText
+            }
+            alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in
+                completionHandler(nil)
+            })
+            alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in
+                completionHandler(alert.textFields?.first?.text)
+            })
+            presenter.present(alert, animated: true)
+        }
+
+        // MARK: External Links & Utility Helpers
+
+        private func openExternally(_ url: URL) {
+            let scheme = (url.scheme ?? "").lowercased()
+            guard (scheme == "http" || scheme == "https"),
+                  let presenter = Self.topViewController() else {
+                UIApplication.shared.open(url)
+                return
+            }
+
+            let safari = SFSafariViewController(url: url)
+            safari.preferredBarTintColor = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
+            safari.preferredControlTintColor = UIColor(red: 88 / 255, green: 101 / 255, blue: 242 / 255, alpha: 1)
+            safari.dismissButtonStyle = .close
+            safari.overrideUserInterfaceStyle = .dark
+            presenter.present(safari, animated: true)
+        }
+
+        private func sanitizeFilename(_ raw: String) -> String {
+            let base = (raw as NSString).lastPathComponent
+            let cleaned = base.replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: ":", with: "_")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? "discord-download" : cleaned
+        }
+
+        private func makeUniqueDownloadURL(suggestedFilename: String) -> URL? {
+            let folder = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DiscordDownloads", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                return folder.appendingPathComponent(sanitizeFilename(suggestedFilename))
+            } catch {
+                return nil
+            }
+        }
+
+        private static func topViewController() -> UIViewController? {
+            let activeScene = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }
+                ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+
+            let root = activeScene?.windows.first(where: { $0.isKeyWindow })?.rootViewController
+                ?? activeScene?.windows.first?.rootViewController
+
+            var current = root
+            while let presented = current?.presentedViewController {
+                current = presented
+            }
+            return current
+        }
+
+        private static func jsonEncodedString(_ raw: String) -> String {
+            guard let data = try? JSONSerialization.data(withJSONObject: [raw], options: []),
+                  let arr = String(data: data, encoding: .utf8),
+                  arr.count >= 2 else {
+                return "\"\""
+            }
+            return String(arr.dropFirst().dropLast())
+        }
+
+        private static func escapeForJavaScriptLiteral(_ json: String) -> String {
+            json
+                .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+                .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        }
+    }
+}
+
+// MARK: - PopupWebViewSheet
+
+struct PopupWebViewSheet: UIViewRepresentable {
+    let webView: WKWebView
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView(frame: .zero)
+        container.backgroundColor = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
+        attachWebView(to: container)
+        return container
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if webView.superview !== uiView {
+            attachWebView(to: uiView)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: ()) {
+        for subview in uiView.subviews where subview is WKWebView {
+            subview.removeFromSuperview()
+        }
+    }
+
+    private func attachWebView(to container: UIView) {
+        webView.removeFromSuperview()
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: container.topAnchor),
+            webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+    }
+}

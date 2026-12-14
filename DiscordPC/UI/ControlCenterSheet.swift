@@ -2,38 +2,61 @@ import SwiftUI
 
 struct ControlCenterSheet: View {
     @ObservedObject var preferences: DiscordPreferences
-    @ObservedObject var store: DiscordClientStore
+    @ObservedObject var controller: DesktopWebController
     @ObservedObject private var voiceModule: DiscordVoiceModule
     @ObservedObject private var krispModule: DiscordKrispModule
     @ObservedObject private var clipsModule: DiscordClipsModule
+    @ObservedObject private var equicordManager: DiscordUpdaterModule
     @ObservedObject private var moduleRegistry: DiscordModuleRegistry
+
+    let onRequireWebViewReload: () -> Void
+
+    @MainActor
+    init(
+        preferences: DiscordPreferences,
+        controller: DesktopWebController,
+        onRequireWebViewReload: @escaping () -> Void
+    ) {
+        self._preferences = ObservedObject(wrappedValue: preferences)
+        self._controller = ObservedObject(wrappedValue: controller)
+        self._voiceModule = ObservedObject(wrappedValue: DiscordVoiceModule.shared)
+        self._krispModule = ObservedObject(wrappedValue: DiscordKrispModule.shared)
+        self._clipsModule = ObservedObject(wrappedValue: DiscordClipsModule.shared)
+        self._equicordManager = ObservedObject(wrappedValue: DiscordUpdaterModule.shared)
+        self._moduleRegistry = ObservedObject(wrappedValue: DiscordModuleRegistry.shared)
+        self.onRequireWebViewReload = onRequireWebViewReload
+    }
 
     @Environment(\.dismiss) private var dismiss
 
+    @State private var isUpdatingEquicord: Bool = false
+    @State private var equicordFeedback: String? = nil
+    @State private var equicordFeedbackIsError: Bool = false
     @State private var rpcFeedback: String? = nil
-    @State private var systemFeedback: String? = nil
     @State private var diskCacheSummaryText: String = ""
-
-    private let zoomPresetChips: [Double] = [10, 25, 50, 75, 100, 150, 250, 500]
+    @State private var rustStats: RustEngineStats = DiscordRustBridge.shared.engineStats()
 
     private let discordDarkBG = Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255)
     private let discordSurface = Color(red: 43 / 255, green: 45 / 255, blue: 49 / 255)
     private let discordBlurple = Color(red: 88 / 255, green: 101 / 255, blue: 242 / 255)
     private let discordGreen = Color(red: 35 / 255, green: 165 / 255, blue: 90 / 255)
-    private let discordYellow = Color(red: 240 / 255, green: 178 / 255, blue: 50 / 255)
     private let discordRed = Color(red: 242 / 255, green: 63 / 255, blue: 66 / 255)
+    private let zoomPresets: [Int] = [10, 25, 50, 75, 100, 150, 200, 300, 500]
 
-    @MainActor
-    init(
-        preferences: DiscordPreferences,
-        store: DiscordClientStore
-    ) {
-        self._preferences = ObservedObject(wrappedValue: preferences)
-        self._store = ObservedObject(wrappedValue: store)
-        self._voiceModule = ObservedObject(wrappedValue: DiscordVoiceModule.shared)
-        self._krispModule = ObservedObject(wrappedValue: DiscordKrispModule.shared)
-        self._clipsModule = ObservedObject(wrappedValue: DiscordClipsModule.shared)
-        self._moduleRegistry = ObservedObject(wrappedValue: DiscordModuleRegistry.shared)
+    private var liveZoomBinding: Binding<Double> {
+        Binding(
+            get: {
+                preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom
+            },
+            set: { newValue in
+                let clamped = min(max(newValue, 0.01), 5.00)
+                if preferences.scaleMode != .custom {
+                    preferences.scaleMode = .custom
+                }
+                preferences.customZoom = clamped
+                controller.applyZoom()
+            }
+        )
     }
 
     private var activeModulesCount: Int {
@@ -46,42 +69,18 @@ struct ControlCenterSheet: View {
         return String(format: "%02d:%02d", mins, secs)
     }
 
-    private var zoomModeLabel: String {
-        let pct = Int(round(preferences.zoomPercent))
-        if pct < 100 {
-            return "Vista escritorio panorámica"
-        } else if pct == 100 {
-            return "Escala nativa 1:1"
-        } else {
-            return "Ampliado · Desplazamiento 2D"
-        }
-    }
-
-    private var connectionColor: Color {
-        switch store.connectionState {
-        case .connected:
-            return discordGreen
-        case .connecting, .reconnecting:
-            return discordYellow
-        case .error:
-            return discordRed
-        case .disconnected:
-            return .secondary
-        }
-    }
-
     var body: some View {
         NavigationStack {
             List {
-                // MARK: Header v8.0
+                // MARK: Header v9.0 Equibop iOS Port (Rust Core + WebRTC M159)
                 Section {
                     HStack(spacing: 12) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(discordBlurple.opacity(0.2))
-                                .frame(width: 42, height: 42)
+                                .frame(width: 40, height: 40)
                             Image(systemName: "desktopcomputer")
-                                .font(.system(size: 19, weight: .semibold))
+                                .font(.system(size: 18, weight: .semibold))
                                 .foregroundColor(discordBlurple)
                         }
 
@@ -90,31 +89,21 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v8.0")
+                                Text("v9.0 EQUIBOP")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(Capsule(style: .continuous).fill(discordBlurple))
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(discordBlurple)
+                                    )
                             }
 
-                            HStack(spacing: 8) {
-                                HStack(spacing: 4) {
-                                    Circle()
-                                        .fill(connectionColor)
-                                        .frame(width: 7, height: 7)
-                                    Text(store.connectionState.statusText)
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundColor(.white.opacity(0.88))
-                                }
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(connectionColor.opacity(0.16))
-                                )
+                            HStack(spacing: 6) {
+                                identityBadgeView
 
-                                Text("\(activeModulesCount)/\(max(moduleRegistry.modules.count, 10)) módulos")
+                                Text("\(activeModulesCount)/\(max(moduleRegistry.modules.count, 11)) módulos")
                                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                     .foregroundColor(.white.opacity(0.72))
                             }
@@ -123,159 +112,30 @@ struct ControlCenterSheet: View {
                         Spacer(minLength: 0)
                     }
                     .padding(.vertical, 2)
-                }
-                .listRowBackground(discordSurface)
 
-                // MARK: Zoom Libre 1% — 500%
-                Section {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(alignment: .firstTextBaseline) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Zoom Libre de Escritorio")
-                                    .font(.system(size: 15, weight: .bold))
-                                    .foregroundColor(.white)
-                                Text(zoomModeLabel)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-
-                            Spacer()
-
-                            Text("\(Int(round(preferences.zoomPercent)))%")
-                                .font(.system(size: 22, weight: .heavy, design: .monospaced))
-                                .foregroundColor(discordBlurple)
-                        }
-
-                        Slider(value: $preferences.zoomPercent, in: 1...500, step: 1)
-                            .tint(discordBlurple)
-
-                        HStack {
-                            Text("1%")
-                                .font(.caption2.monospaced())
-                                .foregroundColor(.secondary)
-                            Spacer()
-                            Text("100%")
-                                .font(.caption2.monospaced())
-                                .foregroundColor(.secondary)
-                            Spacer()
-                            Text("500%")
-                                .font(.caption2.monospaced())
-                                .foregroundColor(.secondary)
-                        }
-
-                        // Exact step buttons: -10%, -1%, +1%, +10%
-                        HStack(spacing: 8) {
-                            zoomStepButton("-10%") { preferences.stepZoom(by: -10) }
-                            zoomStepButton("-1%") { preferences.stepZoom(by: -1) }
-                            zoomStepButton("+1%") { preferences.stepZoom(by: 1) }
-                            zoomStepButton("+10%") { preferences.stepZoom(by: 10) }
-                        }
-
-                        // Reset 75% / 100% buttons
-                        HStack(spacing: 8) {
-                            Button {
-                                DiscordUtilsModule.shared.triggerLightHaptic()
-                                preferences.setZoomPercent(75)
-                            } label: {
-                                Label("Reset 75%", systemImage: "arrow.uturn.backward")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 8)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(discordDarkBG)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                DiscordUtilsModule.shared.triggerLightHaptic()
-                                preferences.setZoomPercent(100)
-                            } label: {
-                                Label("100% Real", systemImage: "1.magnifyingglass")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 8)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(discordBlurple.opacity(0.85))
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        // Preset chips: 10%, 25%, 50%, 75%, 100%, 150%, 250%, 500%
-                        LazyVGrid(
-                            columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4),
-                            spacing: 6
-                        ) {
-                            ForEach(zoomPresetChips, id: \.self) { preset in
-                                let isActive = Int(round(preferences.zoomPercent)) == Int(preset)
-                                Button {
-                                    DiscordUtilsModule.shared.triggerLightHaptic()
-                                    preferences.setZoomPercent(preset)
-                                } label: {
-                                    Text("\(Int(preset))%")
-                                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                        .foregroundColor(isActive ? .white : .white.opacity(0.8))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 7)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                                .fill(isActive ? discordBlurple : discordDarkBG)
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                                        .stroke(
-                                                            isActive ? discordBlurple : Color.white.opacity(0.08),
-                                                            lineWidth: 1
-                                                        )
-                                                )
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                } header: {
-                    Text("Zoom Libre 1% — 500%")
-                } footer: {
-                    Text("También puedes pellizcar con 2 dedos sobre el escritorio o usar los botones rápidos de la barra superior y la píldora flotante. Por encima del 100% se activa desplazamiento 2D.")
-                }
-                .listRowBackground(discordSurface)
-
-                // MARK: Motor Rust & Gateway v9
-                Section {
                     HStack {
-                        Text("Motor nativo")
-                            .foregroundColor(.white.opacity(0.82))
+                        Text("Motor ARM64 Rust + WebRTC M159")
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.8))
                         Spacer()
-                        Text("\(store.engineInfo.engine) · \(store.engineInfo.target)")
-                            .font(.system(.caption, design: .monospaced))
+                        Text("v\(rustStats.version) · \(rustStats.arch) · arRPC :\(rustStats.arrpcPort > 0 ? Int(rustStats.arrpcPort) : 6463)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundColor(discordGreen)
-                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                .listRowBackground(discordSurface)
+
+                // MARK: Identidad PC & Zoom 1%-500%
+                Section {
+                    HStack {
+                        Text("Identidad activa")
+                            .foregroundColor(.white.opacity(0.85))
+                        Spacer()
+                        identityBadgeView
                     }
 
-                    HStack {
-                        Text("Protocolo")
-                            .foregroundColor(.white.opacity(0.82))
-                        Spacer()
-                        Text(store.engineInfo.protocolName)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.trailing)
-                    }
-
-                    HStack {
-                        Text("Latencia Gateway")
-                            .foregroundColor(.white.opacity(0.82))
-                        Spacer()
-                        Text(store.gatewayPingMs > 0 ? "\(store.gatewayPingMs) ms" : "—")
-                            .font(.system(.footnote, design: .monospaced))
-                            .foregroundColor(store.gatewayPingMs > 0 && store.gatewayPingMs < 150 ? discordGreen : discordBlurple)
-                    }
+                    Toggle("Modo DiscordNative completo", isOn: $preferences.fullDesktopNativeShim)
+                        .tint(discordBlurple)
 
                     Picker("Canal de lanzamiento", selection: $preferences.releaseChannel) {
                         ForEach(DiscordReleaseChannel.allCases) { channel in
@@ -283,13 +143,114 @@ struct ControlCenterSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                } header: {
-                    Text("Motor Rust & Gateway v9 (0% WebView)")
-                }
-                .listRowBackground(discordSurface)
 
-                // MARK: Interfaz de Escritorio PC
-                Section {
+                    HStack {
+                        Text("Servidor activo")
+                            .foregroundColor(.white.opacity(0.8))
+                        Spacer()
+                        Text(preferences.releaseChannel.appURL.host ?? "discord.com")
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+
+                    Picker("Escala de escritorio", selection: $preferences.scaleMode) {
+                        ForEach(ScaleMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Zoom Rust (1% – 500%)")
+                                .font(.subheadline)
+                                .fontWeight(.semibold)
+                            Spacer()
+                            Text("\(Int(round(liveZoomBinding.wrappedValue * 100)))% · \(controller.effectiveDesktopWidth) px")
+                                .font(.system(.footnote, design: .monospaced))
+                                .foregroundColor(discordBlurple)
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                DiscordUtilsModule.shared.triggerLightHaptic()
+                                let next = min(max(liveZoomBinding.wrappedValue - 0.10, 0.01), 5.00)
+                                preferences.scaleMode = .custom
+                                preferences.customZoom = next
+                                controller.applyZoom()
+                            } label: {
+                                Text("-10%")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 7).fill(discordDarkBG))
+                            }
+                            .buttonStyle(.plain)
+
+                            Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01)
+                                .tint(discordBlurple)
+
+                            Button {
+                                DiscordUtilsModule.shared.triggerLightHaptic()
+                                let next = min(max(liveZoomBinding.wrappedValue + 0.10, 0.01), 5.00)
+                                preferences.scaleMode = .custom
+                                preferences.customZoom = next
+                                controller.applyZoom()
+                            } label: {
+                                Text("+10%")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 7).fill(discordDarkBG))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(zoomPresets, id: \.self) { pct in
+                                    let isSelected = preferences.scaleMode == .custom
+                                        && Int(round(preferences.customZoom * 100)) == pct
+                                    Button {
+                                        DiscordUtilsModule.shared.triggerLightHaptic()
+                                        preferences.scaleMode = .custom
+                                        preferences.customZoom = Double(pct) / 100.0
+                                        controller.applyZoom()
+                                    } label: {
+                                        Text("\(pct)%")
+                                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                            .foregroundColor(isSelected ? .white : .white.opacity(0.75))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                Capsule(style: .continuous)
+                                                    .fill(isSelected ? discordBlurple : discordDarkBG)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        HStack {
+                            Text("1%")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Text(preferences.scaleMode.subtitle)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("500%")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+
                     Picker("Orientación", selection: $preferences.orientationMode) {
                         ForEach(OrientationMode.allCases) { mode in
                             Text(mode.title).tag(mode)
@@ -300,26 +261,67 @@ struct ControlCenterSheet: View {
                     Toggle("Barra de Título Windows PC", isOn: $preferences.showDesktopTitlebar)
                         .tint(discordBlurple)
 
-                    Toggle("Lista de Miembros (Columna 4)", isOn: $preferences.showMemberList)
+                    Toggle("Overlay HUD (FPS / RAM / Accesos)", isOn: $preferences.showOverlayHUD)
                         .tint(discordBlurple)
 
-                    Toggle("Overlay HUD 120Hz (FPS / RAM / Ping)", isOn: $preferences.showOverlayHUD)
-                        .tint(discordBlurple)
-
-                    Toggle("Píldora flotante de Zoom y Controles", isOn: $preferences.showFloatingControlPill)
-                        .tint(discordBlurple)
-
-                    Toggle("Modo de mensajes compactos", isOn: $preferences.compactMessages)
+                    Toggle("Barra flotante de Zoom y Controles", isOn: $preferences.showFloatingControlPill)
                         .tint(discordBlurple)
 
                     Toggle("Mantener pantalla encendida", isOn: $preferences.keepScreenAwake)
                         .tint(discordBlurple)
+
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 10),
+                            GridItem(.flexible(), spacing: 10)
+                        ],
+                        spacing: 10
+                    ) {
+                        shortcutButton(
+                            title: "Ctrl+K",
+                            subtitle: "Buscador rápido",
+                            systemImage: "magnifyingglass"
+                        ) {
+                            controller.sendShortcut(key: "k", ctrl: true, shift: false, alt: false)
+                            dismiss()
+                        }
+
+                        shortcutButton(
+                            title: "Esc",
+                            subtitle: "Cerrar / Leído",
+                            systemImage: "escape"
+                        ) {
+                            controller.sendShortcut(key: "Escape", ctrl: false, shift: false, alt: false)
+                            dismiss()
+                        }
+
+                        shortcutButton(
+                            title: "Zoom Auto",
+                            subtitle: "Ajustar ancho PC",
+                            systemImage: "arrow.up.left.and.arrow.down.right"
+                        ) {
+                            preferences.scaleMode = .auto
+                            controller.applyZoom()
+                        }
+
+                        shortcutButton(
+                            title: "Recargar",
+                            subtitle: "Refrescar vista",
+                            systemImage: "arrow.clockwise"
+                        ) {
+                            controller.reload()
+                            dismiss()
+                        }
+                    }
+                    .padding(.vertical, 4)
                 } header: {
-                    Text("Interfaz de Escritorio PC")
+                    Text("Identidad PC & Zoom 1%–500%")
+                } footer: {
+                    Text("Motor Rust ARM64 + 11 módulos nativos. Abre este panel en cualquier momento desde la barra flotante arrastrable, tocando con 3 dedos, doble toque con 2 dedos o agitando el iPhone.")
                 }
                 .listRowBackground(discordSurface)
 
-                // MARK: Voz & Rust Krisp DSP
+                // MARK: Módulos de Voz & Krisp (discord_voice + discord_krisp)
                 Section {
                     Picker("Modo de micrófono", selection: $preferences.callAudioMode) {
                         ForEach(CallAudioMode.allCases) { mode in
@@ -334,7 +336,7 @@ struct ControlCenterSheet: View {
 
                     Toggle(isOn: $preferences.krispEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Krisp Voice Isolation + Rust DSP")
+                            Text("Krisp Voice Isolation")
                             Text(krispModule.activeModeDescription)
                                 .font(.caption)
                                 .foregroundColor(.secondary)
@@ -365,7 +367,7 @@ struct ControlCenterSheet: View {
                                 .font(.system(.footnote, design: .monospaced))
                                 .foregroundColor(discordBlurple)
                         }
-                        Slider(value: $preferences.micInputGain, in: 0.25 ... 2.50, step: 0.05)
+                        Slider(value: $preferences.micInputGain, in: 0.25 ... 2.00, step: 0.05)
                             .tint(discordBlurple)
                     }
                     .padding(.vertical, 2)
@@ -385,11 +387,13 @@ struct ControlCenterSheet: View {
                             .foregroundColor(voiceModule.isCallActive ? discordGreen : .secondary)
                     }
                 } header: {
-                    Text("Voz & Rust Krisp DSP (discord_voice + discord_krisp)")
+                    Text("Módulos de Voz & Krisp (discord_voice + discord_krisp)")
+                } footer: {
+                    Text("El audio de llamada se activa al entrar a un canal de voz para no interrumpir tu música. Krisp combina aislamiento de voz de iOS y puerta de ruido en dB.")
                 }
                 .listRowBackground(discordSurface)
 
-                // MARK: Rich Presence PC (Rust Gateway Op 3)
+                // MARK: Rich Presence PC (discord_rpc)
                 Section {
                     Toggle("Rich Presence PC activo", isOn: $preferences.rpcEnabled)
                         .tint(discordBlurple)
@@ -408,18 +412,24 @@ struct ControlCenterSheet: View {
                             .textFieldStyle(.plain)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(discordDarkBG))
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(discordDarkBG)
+                            )
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Detalles")
                             .font(.caption)
                             .foregroundColor(.secondary)
-                        TextField("Cliente Nativo Rust + Swift", text: $preferences.rpcDetails)
+                        TextField("Escritorio nativo en iOS", text: $preferences.rpcDetails)
                             .textFieldStyle(.plain)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(discordDarkBG))
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(discordDarkBG)
+                            )
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -430,15 +440,18 @@ struct ControlCenterSheet: View {
                             .textFieldStyle(.plain)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(discordDarkBG))
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(discordDarkBG)
+                            )
                     }
 
                     Button {
                         DiscordUtilsModule.shared.triggerLightHaptic()
-                        store.pushPresenceUpdate()
+                        controller.pushRPCUpdate()
                         rpcFeedback = preferences.rpcEnabled
-                            ? "Rich Presence enviado vía Rust Gateway (Op 3)."
-                            : "Rich Presence desactivado en Gateway."
+                            ? "Rich Presence enviado al cliente PC."
+                            : "Rich Presence desactivado en el cliente PC."
                     } label: {
                         HStack {
                             Spacer()
@@ -447,8 +460,11 @@ struct ControlCenterSheet: View {
                                 .foregroundColor(.white)
                             Spacer()
                         }
-                        .padding(.vertical, 7)
-                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(discordBlurple))
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(discordBlurple)
+                        )
                     }
                     .buttonStyle(.plain)
 
@@ -458,11 +474,13 @@ struct ControlCenterSheet: View {
                             .foregroundColor(discordGreen)
                     }
                 } header: {
-                    Text("Rich Presence en vivo (discord_rpc)")
+                    Text("Rich Presence PC (discord_rpc)")
+                } footer: {
+                    Text("Sincroniza tu estado personalizado (Jugando, Viendo, Escuchando, Compitiendo o Transmitiendo) directamente con el cliente de Discord PC.")
                 }
                 .listRowBackground(discordSurface)
 
-                // MARK: Clips & Los 10 Módulos Nativos
+                // MARK: Clips & Módulos Nativos (discord_clips + Inspector)
                 Section {
                     Button {
                         DiscordUtilsModule.shared.triggerLightHaptic()
@@ -499,10 +517,10 @@ struct ControlCenterSheet: View {
                                 .foregroundColor(discordBlurple)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Ver los 10 Módulos Nativos (Rust + iOS)")
+                                Text("Ver los \(max(moduleRegistry.modules.count, 11)) Módulos Nativos")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(.white)
-                                Text("Rust Core · WebRTC · Prueba Mic DSP · Corrector")
+                                Text("Rust Core ARM64 · Prueba de Mic + Krisp · Corrector")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -514,18 +532,76 @@ struct ControlCenterSheet: View {
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
-                                .background(Capsule(style: .continuous).fill(discordBlurple.opacity(0.35)))
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(discordBlurple.opacity(0.35))
+                                )
                         }
                     }
                 } header: {
-                    Text("Clips & Módulos Nativos (Rust + iOS)")
+                    Text("Clips & Módulos Nativos (discord_clips)")
                 }
                 .listRowBackground(discordSurface)
 
-                // MARK: Caché, Sesión & Restablecer
+                // MARK: Equicord & Caché (discord_updater)
                 Section {
+                    Toggle(isOn: $preferences.equicordEnabled) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Inyectar Equicord oficial")
+                            Text("Plugins oficiales (380+), temas y QuickCSS inyectados al arrancar")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(discordBlurple)
+
                     HStack(alignment: .top, spacing: 8) {
-                        Text("Caché local de medios")
+                        Text("Estado Equicord")
+                            .foregroundColor(.white.opacity(0.8))
+                        Spacer()
+                        Text(equicordManager.statusSummary)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+
+                    Button {
+                        runEquicordOTAUpdate()
+                    } label: {
+                        HStack {
+                            if isUpdatingEquicord || equicordManager.isUpdating {
+                                ProgressView()
+                                    .tint(discordBlurple)
+                                    .padding(.trailing, 4)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .foregroundColor(discordBlurple)
+                            }
+                            Text((isUpdatingEquicord || equicordManager.isUpdating) ? "Actualizando Equicord (OTA)..." : "Actualizar Equicord (OTA)")
+                        }
+                    }
+                    .disabled(isUpdatingEquicord || equicordManager.isUpdating)
+
+                    Button {
+                        DiscordUtilsModule.shared.triggerLightHaptic()
+                        equicordManager.resetEquicordToBundled()
+                        equicordFeedback = "Equicord restaurado a la versión incluida en el IPA."
+                        equicordFeedbackIsError = false
+                        onRequireWebViewReload()
+                    } label: {
+                        Label("Restaurar Equicord incluido", systemImage: "arrow.uturn.backward")
+                            .foregroundColor(.white.opacity(0.88))
+                    }
+                    .disabled(isUpdatingEquicord || equicordManager.isUpdating)
+
+                    if let feedback = equicordFeedback {
+                        Text(feedback)
+                            .font(.caption)
+                            .foregroundColor(equicordFeedbackIsError ? discordRed : discordGreen)
+                    }
+
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("Caché local")
                             .foregroundColor(.white.opacity(0.8))
                         Spacer()
                         Text(diskCacheSummaryText)
@@ -536,41 +612,35 @@ struct ControlCenterSheet: View {
 
                     Button {
                         DiscordUtilsModule.shared.triggerLightHaptic()
-                        DiscordAssetCacheModule.shared.clearDiskCache()
-                        diskCacheSummaryText = DiscordAssetCacheModule.shared.diskCacheSummary()
-                        systemFeedback = "Caché de medios vaciada correctamente."
+                        controller.loadCurrentChannel()
+                        dismiss()
                     } label: {
-                        Label("Limpiar caché de medios (mantiene sesión)", systemImage: "sparkles")
+                        Label("Ir al inicio del canal", systemImage: "house")
                     }
 
                     Button {
+                        DiscordUtilsModule.shared.triggerLightHaptic()
+                        equicordManager.clearDiskCache()
+                        diskCacheSummaryText = equicordManager.diskCacheSummary()
+                        controller.clearCacheAndReload()
+                        dismiss()
+                    } label: {
+                        Label("Limpiar caché (mantiene sesión)", systemImage: "sparkles")
+                    }
+
+                    Button(role: .destructive) {
                         DiscordUtilsModule.shared.triggerContextMenuHaptic()
                         preferences.resetDefaults()
-                        systemFeedback = "Ajustes restablecidos a valores predeterminados (Zoom 75%)."
+                        controller.applyZoom()
+                        equicordFeedback = "Ajustes restablecidos a valores predeterminados."
+                        equicordFeedbackIsError = false
                     } label: {
-                        Label("Restablecer valores predeterminados", systemImage: "arrow.counterclockwise")
-                            .foregroundColor(.orange)
-                    }
-
-                    if store.isAuthenticated {
-                        Button(role: .destructive) {
-                            DiscordUtilsModule.shared.triggerContextMenuHaptic()
-                            store.logout()
-                            dismiss()
-                        } label: {
-                            Label("Cerrar sesión de Discord", systemImage: "rectangle.portrait.and.arrow.right")
-                        }
-                    }
-
-                    if let systemFeedback {
-                        Text(systemFeedback)
-                            .font(.caption)
-                            .foregroundColor(discordGreen)
+                        Label("Restablecer valores predeterminados", systemImage: "trash")
                     }
                 } header: {
-                    Text("Caché & Sesión")
+                    Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC Native Rust + Swift Client v8.0 · 0% WebView")
+                    Text("Discord PC by lander v9.0 · Equibop iOS Port (Rust ARM64 + WebRTC M159 + Equicord)")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
@@ -579,7 +649,7 @@ struct ControlCenterSheet: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(discordDarkBG)
-            .navigationTitle("Controles Discord PC")
+            .navigationTitle("Discord PC by lander")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(discordDarkBG, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
@@ -595,31 +665,95 @@ struct ControlCenterSheet: View {
         .preferredColorScheme(.dark)
         .tint(discordBlurple)
         .onAppear {
-            diskCacheSummaryText = DiscordAssetCacheModule.shared.diskCacheSummary()
+            diskCacheSummaryText = equicordManager.diskCacheSummary()
+            rustStats = DiscordRustBridge.shared.engineStats()
         }
     }
 
-    // MARK: - Subviews
+    // MARK: - Subviews & Actions
 
-    private func zoomStepButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private var identityBadgeView: some View {
+        let isNativePC = preferences.fullDesktopNativeShim
+        let accent: Color = isNativePC ? discordGreen : .orange
+
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(accent)
+                .frame(width: 7, height: 7)
+            Text(isNativePC ? "Windows · Discord Client (PC)" : "Windows · Web Fallback")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(isNativePC ? .white.opacity(0.92) : .orange)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(
+            Capsule(style: .continuous)
+                .fill(accent.opacity(0.16))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(accent.opacity(0.35), lineWidth: 1)
+                )
+        )
+    }
+
+    private func shortcutButton(
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
         Button {
             DiscordUtilsModule.shared.triggerLightHaptic()
             action()
         } label: {
-            Text(title)
-                .font(.system(size: 13, weight: .bold, design: .monospaced))
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(discordDarkBG)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(Color.white.opacity(0.1), lineWidth: 1)
-                        )
-                )
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(discordBlurple)
+                    Text(title)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                }
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.6))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(discordDarkBG.opacity(0.85))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                    )
+            )
         }
         .buttonStyle(.plain)
+    }
+
+    private func runEquicordOTAUpdate() {
+        guard !isUpdatingEquicord else { return }
+        DiscordUtilsModule.shared.triggerLightHaptic()
+        isUpdatingEquicord = true
+        equicordFeedback = nil
+        equicordFeedbackIsError = false
+
+        Task { @MainActor in
+            do {
+                let message = try await equicordManager.updateEquicordFromGitHub()
+                equicordFeedback = message
+                equicordFeedbackIsError = false
+                diskCacheSummaryText = equicordManager.diskCacheSummary()
+                onRequireWebViewReload()
+            } catch {
+                equicordFeedback = "Error al actualizar: \(error.localizedDescription)"
+                equicordFeedbackIsError = true
+            }
+            isUpdatingEquicord = false
+        }
     }
 }

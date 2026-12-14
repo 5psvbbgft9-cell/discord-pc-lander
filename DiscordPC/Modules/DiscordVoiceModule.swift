@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import Foundation
 import UIKit
+import WebRTC
 
 enum DiscordSoundEffect: String {
     case mute
@@ -53,10 +54,10 @@ final class DiscordVoiceModule: ObservableObject {
     @Published private(set) var isCallActive: Bool = false
     @Published private(set) var isMicTestActive: Bool = false
     @Published private(set) var currentMicLevelDB: Float = -80.0
-    @Published private(set) var isNoiseGateOpen: Bool = false
     @Published private(set) var activeRouteName: String = "Altavoz"
     @Published private(set) var micAuthorized: Bool = false
     @Published private(set) var cameraAuthorized: Bool = false
+    @Published private(set) var webRTCInitialized: Bool = false
 
     private var activeMode: CallAudioMode = .voiceChat
     private var activeSpeakerPreferred: Bool = true
@@ -67,11 +68,14 @@ final class DiscordVoiceModule: ObservableObject {
     private var routeChangeObserver: NSObjectProtocol?
 
     private var micTestEngine: AVAudioEngine?
-    private let dspParams = MicDSPParameters()
     private var sfxPlayer: AVAudioPlayer?
     private var cachedSFXBuffers: [DiscordSoundEffect: Data] = [:]
 
     private init() {
+        let rtcAudio = RTCAudioSession.sharedInstance()
+        rtcAudio.useManualAudio = true
+        rtcAudio.isAudioEnabled = false
+        webRTCInitialized = true
         refreshPermissionStatus()
         refreshActiveRouteName()
         installAudioObservers()
@@ -80,30 +84,18 @@ final class DiscordVoiceModule: ObservableObject {
     func registerModule() {
         refreshPermissionStatus()
         refreshActiveRouteName()
-        let prefs = DiscordPreferences.shared
-        updateDSPParameters(
-            gain: Float(prefs.micInputGain),
-            gateDB: prefs.krispEnabled ? Float(prefs.krispNoiseGateDB) : -80.0
-        )
         let status: DiscordModuleStatus = (isCallActive || isMicTestActive) ? .active : .standby
         let detail = currentStatusDetail()
         DiscordModuleRegistry.shared.register(
             DiscordModuleInfo(
                 id: "discord_voice",
-                displayName: "Discord Voice Engine",
+                displayName: "Discord Voice Engine (WebRTC M159)",
                 windowsBinary: "discord_voice.node",
-                iosFramework: "AVFoundation + Rust DSP",
-                version: DPCClientConstants.desktopVersion,
+                iosFramework: "WebRTC.xcframework M159 + AVAudioEngine + Rust DSP",
+                version: "1.0.9256",
                 status: status,
                 detail: detail
             )
-        )
-    }
-
-    func updateDSPParameters(gain: Float, gateDB: Float) {
-        dspParams.update(
-            gain: max(0.1, min(3.0, gain)),
-            gateDB: max(-80.0, min(0.0, gateDB))
         )
     }
 
@@ -156,6 +148,9 @@ final class DiscordVoiceModule: ObservableObject {
     func beginCallAudio(mode: CallAudioMode, speakerPreferred: Bool) {
         if isMicTestActive {
             stopMicLevelTest()
+        }
+        if isCallActive && activeMode == mode && activeSpeakerPreferred == speakerPreferred {
+            return
         }
         isCallActive = true
         activeMode = mode
@@ -212,10 +207,6 @@ final class DiscordVoiceModule: ObservableObject {
         }
 
         let prefs = DiscordPreferences.shared
-        updateDSPParameters(
-            gain: Float(prefs.micInputGain),
-            gateDB: prefs.krispEnabled ? Float(prefs.krispNoiseGateDB) : -80.0
-        )
         applyCallSession(mode: prefs.callAudioMode, speakerPreferred: prefs.speakerRoutePreferred)
 
         let engine = AVAudioEngine()
@@ -224,18 +215,27 @@ final class DiscordVoiceModule: ObservableObject {
 
         guard format.channelCount > 0, format.sampleRate > 0 else {
             currentMicLevelDB = -80.0
-            isNoiseGateOpen = false
             return
         }
 
         let throttle = MicTapThrottle(minInterval: 0.045)
-        let params = dspParams
+        let krispEnabled = prefs.krispEnabled
+        let noiseGateDB = Float(prefs.krispNoiseGateDB)
+        let micGain = Float(max(0.1, min(3.0, prefs.micInputGain)))
+        let sampleRate = Float(format.sampleRate)
 
-        Self.installMicTap(on: inputNode, format: format, throttle: throttle, params: params) { [weak self] db, gateOpen in
+        Self.installMicTap(
+            on: inputNode,
+            format: format,
+            throttle: throttle,
+            sampleRate: sampleRate,
+            krispEnabled: krispEnabled,
+            noiseGateDB: noiseGateDB,
+            inputGain: micGain
+        ) { [weak self] db in
             Task { @MainActor [weak self] in
                 guard let self, self.isMicTestActive else { return }
                 self.currentMicLevelDB = db
-                self.isNoiseGateOpen = gateOpen
             }
         }
 
@@ -245,7 +245,6 @@ final class DiscordVoiceModule: ObservableObject {
             micTestEngine = engine
             isMicTestActive = true
             currentMicLevelDB = -80.0
-            isNoiseGateOpen = false
             refreshActiveRouteName()
             syncRegistryStatus()
         } catch {
@@ -254,7 +253,6 @@ final class DiscordVoiceModule: ObservableObject {
             micTestEngine = nil
             isMicTestActive = false
             currentMicLevelDB = -80.0
-            isNoiseGateOpen = false
             if !isCallActive {
                 configureIdleAudio()
             }
@@ -271,7 +269,6 @@ final class DiscordVoiceModule: ObservableObject {
         let wasActive = isMicTestActive
         isMicTestActive = false
         currentMicLevelDB = -80.0
-        isNoiseGateOpen = false
 
         guard wasActive else { return }
 
@@ -322,8 +319,7 @@ final class DiscordVoiceModule: ObservableObject {
 
         var options: AVAudioSession.CategoryOptions = [
             .allowBluetooth,
-            .allowBluetoothA2DP,
-            .mixWithOthers
+            .allowBluetoothA2DP
         ]
         if speakerPreferred {
             options.insert(.defaultToSpeaker)
@@ -489,40 +485,44 @@ final class DiscordVoiceModule: ObservableObject {
         on inputNode: AVAudioInputNode,
         format: AVAudioFormat,
         throttle: MicTapThrottle,
-        params: MicDSPParameters,
-        onLevel: @escaping @Sendable (Float, Bool) -> Void
+        sampleRate: Float,
+        krispEnabled: Bool,
+        noiseGateDB: Float,
+        inputGain: Float,
+        onLevelDB: @escaping @Sendable (Float) -> Void
     ) {
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             guard throttle.shouldEmit() else { return }
-            let snapshot = params.snapshot()
-            let (db, gateOpen) = processBufferWithRustDSP(
+            let db = processBufferWithRustDSP(
                 buffer,
-                gain: snapshot.gain,
-                gateDB: snapshot.gateDB
+                sampleRate: sampleRate,
+                krispEnabled: krispEnabled,
+                noiseGateDB: noiseGateDB,
+                inputGain: inputGain
             )
-            onLevel(db, gateOpen)
+            onLevelDB(db)
         }
     }
 
     private nonisolated static func processBufferWithRustDSP(
         _ buffer: AVAudioPCMBuffer,
-        gain: Float,
-        gateDB: Float
-    ) -> (db: Float, gateOpen: Bool) {
+        sampleRate: Float,
+        krispEnabled: Bool,
+        noiseGateDB: Float,
+        inputGain: Float
+    ) -> Float {
         let frameCount = Int(buffer.frameLength)
         guard frameCount > 0, let channelData = buffer.floatChannelData else {
-            return (-80.0, false)
+            return -80.0
         }
-        var gateOpen = false
-        let db = dpc_process_audio_rms_db(
-            channelData[0],
-            Int32(frameCount),
-            gain,
-            gateDB,
-            &gateOpen
+        return DiscordRustBridge.shared.processAudioPCM(
+            samples: channelData[0],
+            count: frameCount,
+            sampleRate: sampleRate,
+            krispEnabled: krispEnabled,
+            noiseGateDB: noiseGateDB,
+            inputGain: inputGain
         )
-        let clampedDB = db.isFinite ? max(-80.0, min(0.0, db)) : -80.0
-        return (clampedDB, gateOpen)
     }
 
     // MARK: - Synthesized PCM WAV Discord PC Sound Effects
@@ -657,25 +657,4 @@ private final class MicTapThrottle: @unchecked Sendable {
         return false
     }
 }
-
-private final class MicDSPParameters: @unchecked Sendable {
-    private let lock = NSLock()
-    private var gain: Float = 1.0
-    private var gateDB: Float = -45.0
-
-    func update(gain: Float, gateDB: Float) {
-        lock.lock()
-        self.gain = gain
-        self.gateDB = gateDB
-        lock.unlock()
-    }
-
-    func snapshot() -> (gain: Float, gateDB: Float) {
-        lock.lock()
-        let values = (gain, gateDB)
-        lock.unlock()
-        return values
-    }
-}
-
 
