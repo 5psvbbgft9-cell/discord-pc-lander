@@ -11,7 +11,7 @@ permissions:
 jobs:
   build-discord-ipa:
     name: Compilar DiscordPC-Lander.ipa (v9.0 Equibop + Rust + WebRTC M159)
-    runs-on: macos-15
+    runs-on: macos-26-intel
 
     steps:
       - name: Checkout Discord PC by lander v9.0
