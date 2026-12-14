@@ -7,13 +7,18 @@ final class DiscordAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        // Keep RAM lean (8 MB) so iOS Jetsam spares WKWebView WebContent while keeping 256 MB disk cache for fast startup.
         URLCache.shared = URLCache(
-            memoryCapacity: 64 * 1024 * 1024,
+            memoryCapacity: 8 * 1024 * 1024,
             diskCapacity: 256 * 1024 * 1024
         )
-        prewarmDiscordConnections()
 
         let prefs = DiscordPreferences.shared
+        // Preload Equicord off the main thread immediately while SwiftUI mounts the first frame.
+        if prefs.equicordEnabled {
+            DiscordUpdaterModule.shared.prewarmAssetsInBackground()
+        }
+
         DiscordModuleRegistry.shared.bootstrapAll()
         OrientationManager.shared.apply(prefs.orientationMode)
         DiscordVoiceModule.shared.configureIdleAudio()
@@ -22,25 +27,34 @@ final class DiscordAppDelegate: NSObject, UIApplicationDelegate {
             noiseGateDB: prefs.krispNoiseGateDB
         )
         application.isIdleTimerDisabled = prefs.keepScreenAwake
+        prewarmDiscordConnections()
         return true
     }
 
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        // Shed non-essential host RAM immediately so iOS Jetsam does NOT terminate WKWebView's WebContent process.
+        URLCache.shared.removeAllCachedResponses()
+        DiscordUpdaterModule.shared.releaseTransientMemory()
+        DiscordVoiceModule.shared.clearSFXCache()
+        DiscordRustBridge.shared.cacheClear()
+    }
+
     private func prewarmDiscordConnections() {
-        let activeChannelURL = DiscordPreferences.shared.releaseChannel.appURL.absoluteString
+        // Preconnect only CDN & Gateway after a short yield so WKWebView gets 100% network priority on /app launch.
         let endpoints = [
-            activeChannelURL,
             "https://cdn.discordapp.com",
             "https://gateway.discord.gg"
         ].compactMap(URL.init(string:))
 
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .background) {
+            try? await Task.sleep(nanoseconds: 180_000_000)
             await withTaskGroup(of: Void.self) { group in
                 for url in endpoints {
                     group.addTask {
                         var request = URLRequest(url: url)
                         request.httpMethod = "HEAD"
-                        request.timeoutInterval = 4
-                        request.cachePolicy = .reloadIgnoringLocalCacheData
+                        request.timeoutInterval = 2.5
+                        request.cachePolicy = .useProtocolCachePolicy
                         _ = try? await URLSession.shared.data(for: request)
                     }
                 }

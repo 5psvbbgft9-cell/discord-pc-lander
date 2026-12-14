@@ -84,19 +84,28 @@ final class DiscordVoiceModule: ObservableObject {
     func registerModule() {
         refreshPermissionStatus()
         refreshActiveRouteName()
-        let status: DiscordModuleStatus = (isCallActive || isMicTestActive) ? .active : .standby
+        let prefs = DiscordPreferences.shared
+        let status: DiscordModuleStatus = (isCallActive || isMicTestActive || prefs.voiceX10Enabled) ? .active : .standby
         let detail = currentStatusDetail()
         DiscordModuleRegistry.shared.register(
             DiscordModuleInfo(
                 id: "discord_voice",
-                displayName: "Discord Voice Engine (WebRTC M159)",
-                windowsBinary: "discord_voice.node",
-                iosFramework: "WebRTC.xcframework M159 + AVAudioEngine + Rust DSP",
-                version: "1.0.9256",
+                displayName: "Voice Modules x10b (あくびしたモジュール x10b)",
+                windowsBinary: "discord_voice.node (x10b)",
+                iosFramework: "WebAudio x10b + Opus Stereo 510k + WebRTC M159 + Rust DSP",
+                version: "x10b · 9.4",
                 status: status,
                 detail: detail
             )
         )
+    }
+
+    func syncX10ModuleStatus() {
+        syncRegistryStatus()
+    }
+
+    func clearSFXCache() {
+        cachedSFXBuffers.removeAll(keepingCapacity: false)
     }
 
     func refreshPermissionStatus() {
@@ -221,7 +230,8 @@ final class DiscordVoiceModule: ObservableObject {
         let throttle = MicTapThrottle(minInterval: 0.045)
         let krispEnabled = prefs.krispEnabled
         let noiseGateDB = Float(prefs.krispNoiseGateDB)
-        let micGain = Float(max(0.1, min(3.0, prefs.micInputGain)))
+        let effectiveGain = prefs.voiceX10Enabled ? prefs.voiceX10Gain : prefs.micInputGain
+        let micGain = Float(max(0.1, min(10.0, effectiveGain)))
         let sampleRate = Float(format.sampleRate)
 
         Self.installMicTap(
@@ -315,7 +325,11 @@ final class DiscordVoiceModule: ObservableObject {
 
     private func applyCallSession(mode: CallAudioMode, speakerPreferred: Bool) {
         let session = AVAudioSession.sharedInstance()
-        let sessionMode: AVAudioSession.Mode = (mode == .rawMeasurement) ? .measurement : .voiceChat
+        let prefs = DiscordPreferences.shared
+        // When x10b Raw Boost is active, force AVAudioSession.Mode.measurement so Apple's built-in
+        // hardware AGC/voice limiter never squashes the x10 microphone amplification.
+        let useRawMeasurement = (mode == .rawMeasurement) || (prefs.voiceX10Enabled && prefs.voiceX10BypassProcessing)
+        let sessionMode: AVAudioSession.Mode = useRawMeasurement ? .measurement : .voiceChat
 
         var options: AVAudioSession.CategoryOptions = [
             .allowBluetooth,
@@ -390,18 +404,31 @@ final class DiscordVoiceModule: ObservableObject {
     }
 
     private func currentStatusDetail() -> String {
+        let prefs = DiscordPreferences.shared
+        let x10Tag: String
+        if prefs.voiceX10Enabled {
+            let gainText = String(format: "%.1fx", prefs.voiceX10Gain)
+            let stereoText = prefs.voiceX10Stereo ? "Stereo 510k" : "Mono"
+            x10Tag = "x10b \(gainText) · \(stereoText)"
+        } else {
+            x10Tag = "Estándar"
+        }
+
         if isCallActive {
-            let modeLabel = (activeMode == .rawMeasurement) ? "Raw DSP" : "VoiceChat"
-            return "Llamada activa (\(modeLabel)) · \(activeRouteName)"
+            let modeLabel = (activeMode == .rawMeasurement || (prefs.voiceX10Enabled && prefs.voiceX10BypassProcessing))
+                ? "Raw"
+                : "VoiceChat"
+            return "En llamada (\(x10Tag) · \(modeLabel)) · \(activeRouteName)"
         }
         if isMicTestActive {
-            return "Prueba de micrófono · \(activeRouteName)"
+            return "Prueba de mic (\(x10Tag)) · \(activeRouteName)"
         }
-        return "En espera · \(activeRouteName)"
+        return "Listo (\(x10Tag)) · \(activeRouteName)"
     }
 
     private func syncRegistryStatus() {
-        let status: DiscordModuleStatus = (isCallActive || isMicTestActive) ? .active : .standby
+        let prefs = DiscordPreferences.shared
+        let status: DiscordModuleStatus = (isCallActive || isMicTestActive || prefs.voiceX10Enabled) ? .active : .standby
         DiscordModuleRegistry.shared.updateStatus(
             id: "discord_voice",
             status: status,

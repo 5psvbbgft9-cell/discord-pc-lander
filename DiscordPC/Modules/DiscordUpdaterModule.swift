@@ -54,9 +54,25 @@ final class DiscordUpdaterModule: ObservableObject {
     private var cachedCssURL: URL { cachedDirURL.appendingPathComponent("browser.css") }
 
     private init() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.refreshMetadata(incrementRevision: false)
         }
+    }
+
+    func prewarmAssetsInBackground() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = self?.loadAssets()
+        }
+    }
+
+    @MainActor
+    func releaseTransientMemory() {
+        cachedInjectionScripts = nil
+        cachedScriptsGeneration = -1
+        stateLock.lock()
+        cachedAssets = nil
+        cachedAssetsLoaded = false
+        stateLock.unlock()
     }
 
     var statusSummary: String {
@@ -223,6 +239,14 @@ final class DiscordUpdaterModule: ObservableObject {
             cachedInjectionScripts = scripts
             cachedScriptsGeneration = expectedGeneration
         }
+
+        // Release raw multi-MB JS/CSS strings immediately after WKUserScript takes ownership to save ~15 MB RAM.
+        stateLock.lock()
+        if cacheGeneration == expectedGeneration {
+            cachedAssets = nil
+            cachedAssetsLoaded = false
+        }
+        stateLock.unlock()
 
         return scripts
     }

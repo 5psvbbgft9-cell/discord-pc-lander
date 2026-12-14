@@ -22,7 +22,8 @@ enum DesktopIdentityScripts {
         enableFullDiscordNative: Bool,
         moduleVersionsJSON: String,
         persistedSettingsJSON: String,
-        initialRPCJSON: String
+        initialRPCJSON: String,
+        voiceX10ConfigJSON: String
     ) -> String {
         let safeChannel: String
         switch releaseChannel.lowercased() {
@@ -42,6 +43,11 @@ enum DesktopIdentityScripts {
         let safeModuleVersions = sanitizedJSONLiteral(moduleVersionsJSON, requireObject: true, fallback: "{}")
         let safePersistedSettings = sanitizedJSONLiteral(persistedSettingsJSON, requireObject: true, fallback: "{}")
         let safeInitialRPC = sanitizedJSONLiteral(initialRPCJSON, requireObject: false, fallback: "null")
+        let safeVoiceX10 = sanitizedJSONLiteral(
+            voiceX10ConfigJSON,
+            requireObject: true,
+            fallback: "{\"enabled\":true,\"gain\":10,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":true,\"bitrateKbps\":510}"
+        )
 
         return ##"""
         (() => {
@@ -72,6 +78,16 @@ enum DesktopIdentityScripts {
             const MODULE_VERSIONS = \##(safeModuleVersions);
             const PERSISTED_SETTINGS = \##(safePersistedSettings);
             const INITIAL_RPC = \##(safeInitialRPC);
+            let VOICE_X10_CONFIG = Object.assign({
+                enabled: true,
+                gain: 10.0,
+                stereo: true,
+                bypassProcessing: true,
+                overdrive: true,
+                bitrateKbps: 510,
+                moduleName: "あくびしたモジュール x10b"
+            }, \##(safeVoiceX10));
+            window.__landerVoiceX10Config = VOICE_X10_CONFIG;
 
             function postNative(handlerName, payload) {
                 try {
@@ -310,8 +326,9 @@ enum DesktopIdentityScripts {
                 });
             };
 
-            // 4. WebRTC getUserMedia + iOS WebKit navigator.audioSession hook + voiceSFX notifications
+            // 4. Voice Modules x10b (あくびしたモジュール x10b) Real-Time WebAudio + Opus 510kbps Stereo Engine
             const activeAudioTracks = new Set();
+            const activeX10Pipelines = new Set();
             let callNotifiedActive = false;
 
             function syncAudioSessionState() {
@@ -359,12 +376,258 @@ enum DesktopIdentityScripts {
                 syncAudioSessionState();
             }
 
+            function makeX10ShaperCurve(overdrive, gain) {
+                const samples = 2048;
+                const curve = new Float32Array(samples);
+                const drive = overdrive ? Math.max(1.5, Math.min(12.0, gain)) : 1.0;
+                for (let i = 0; i < samples; i++) {
+                    const x = (i * 2) / (samples - 1) - 1;
+                    if (overdrive && gain > 3.5) {
+                        // Authentic x10b loud hard-clip saturation curve
+                        const v = x * drive;
+                        curve[i] = Math.max(-0.995, Math.min(0.995, v));
+                    } else {
+                        curve[i] = Math.tanh(x * drive);
+                    }
+                }
+                return curve;
+            }
+
+            function applyX10ToPipeline(pipe) {
+                if (!pipe || pipe.closed) return;
+                try {
+                    const cfg = VOICE_X10_CONFIG;
+                    const activeGain = cfg.enabled ? Math.max(1.0, Math.min(10.0, Number(cfg.gain) || 10.0)) : 1.0;
+                    const now = pipe.ctx.currentTime || 0;
+                    // Split across two gain stages so WebKit AudioParam clamping never limits x10 amplification
+                    const stage1 = Math.sqrt(activeGain);
+                    const stage2 = stage1;
+                    pipe.gain1.gain.setValueAtTime(stage1, now);
+                    pipe.gain2.gain.setValueAtTime(stage2, now);
+                    pipe.shaper.curve = cfg.enabled
+                        ? makeX10ShaperCurve(Boolean(cfg.overdrive), activeGain)
+                        : null;
+                    if (pipe.ctx.state === "suspended" && typeof pipe.ctx.resume === "function") {
+                        pipe.ctx.resume().catch(() => {});
+                    }
+                } catch (_) {}
+            }
+
+            window.__landerUpdateVoiceX10 = function (nextCfg) {
+                if (nextCfg && typeof nextCfg === "object") {
+                    VOICE_X10_CONFIG = Object.assign({}, VOICE_X10_CONFIG, nextCfg);
+                    window.__landerVoiceX10Config = VOICE_X10_CONFIG;
+                    for (const pipe of Array.from(activeX10Pipelines)) {
+                        applyX10ToPipeline(pipe);
+                    }
+                }
+            };
+
+            function processStreamWithVoiceX10(rawStream) {
+                if (!rawStream || !VOICE_X10_CONFIG || !VOICE_X10_CONFIG.enabled) {
+                    return rawStream;
+                }
+                const rawAudioTracks = typeof rawStream.getAudioTracks === "function" ? rawStream.getAudioTracks() : [];
+                if (!rawAudioTracks || rawAudioTracks.length === 0) {
+                    return rawStream;
+                }
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (!AudioCtx) {
+                    return rawStream;
+                }
+
+                try {
+                    const ctx = new AudioCtx({ sampleRate: 48000 });
+                    if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+                        ctx.resume().catch(() => {});
+                    }
+
+                    const source = ctx.createMediaStreamSource(rawStream);
+                    const gain1 = ctx.createGain();
+                    const shaper = ctx.createWaveShaper();
+                    shaper.oversample = "none";
+                    const gain2 = ctx.createGain();
+                    const dest = ctx.createMediaStreamDestination();
+                    dest.channelCount = VOICE_X10_CONFIG.stereo ? 2 : 1;
+
+                    source.connect(gain1);
+                    gain1.connect(shaper);
+                    shaper.connect(gain2);
+
+                    if (VOICE_X10_CONFIG.stereo && typeof ctx.createChannelMerger === "function") {
+                        const merger = ctx.createChannelMerger(2);
+                        gain2.connect(merger, 0, 0);
+                        gain2.connect(merger, 0, 1);
+                        merger.connect(dest);
+                    } else {
+                        gain2.connect(dest);
+                    }
+
+                    const pipe = { ctx, gain1, shaper, gain2, closed: false };
+                    applyX10ToPipeline(pipe);
+                    activeX10Pipelines.add(pipe);
+
+                    const outTrack = dest.stream.getAudioTracks()[0];
+                    if (!outTrack) {
+                        pipe.closed = true;
+                        activeX10Pipelines.delete(pipe);
+                        ctx.close().catch(() => {});
+                        return rawStream;
+                    }
+
+                    const rawTrack = rawAudioTracks[0];
+                    const teardown = () => {
+                        if (pipe.closed) return;
+                        pipe.closed = true;
+                        activeX10Pipelines.delete(pipe);
+                        try { rawTrack.stop(); } catch (_) {}
+                        try { ctx.close().catch(() => {}); } catch (_) {}
+                    };
+
+                    // Keep Discord's mute/unmute toggle synced onto the physical microphone track
+                    const enabledDesc = Object.getOwnPropertyDescriptor(MediaStreamTrack.prototype, "enabled");
+                    if (enabledDesc && enabledDesc.get && enabledDesc.set) {
+                        try {
+                            Object.defineProperty(outTrack, "enabled", {
+                                configurable: true,
+                                get() {
+                                    return enabledDesc.get.call(outTrack);
+                                },
+                                set(val) {
+                                    enabledDesc.set.call(outTrack, Boolean(val));
+                                    try { rawTrack.enabled = Boolean(val); } catch (_) {}
+                                }
+                            });
+                        } catch (_) {}
+                    }
+
+                    const origOutStop = outTrack.stop.bind(outTrack);
+                    outTrack.stop = function () {
+                        try {
+                            return origOutStop();
+                        } finally {
+                            teardown();
+                        }
+                    };
+                    try {
+                        outTrack.addEventListener("ended", teardown, { once: true });
+                        rawTrack.addEventListener("ended", teardown, { once: true });
+                    } catch (_) {}
+
+                    const combinedTracks = [outTrack];
+                    const rawVideoTracks = typeof rawStream.getVideoTracks === "function" ? rawStream.getVideoTracks() : [];
+                    for (const vt of rawVideoTracks) {
+                        combinedTracks.push(vt);
+                    }
+                    return new MediaStream(combinedTracks);
+                } catch (_) {
+                    return rawStream;
+                }
+            }
+
+            // Opus Stereo + 510kbps High-Bitrate SDP patcher matching あくびしたモジュール x10b
+            function mungeOpusStereoSDP(sdp) {
+                if (typeof sdp !== "string" || !sdp || !VOICE_X10_CONFIG || !VOICE_X10_CONFIG.enabled || !VOICE_X10_CONFIG.stereo) {
+                    return sdp;
+                }
+                const lines = sdp.split("\r\n");
+                let opusPayload = null;
+                for (let i = 0; i < lines.length; i++) {
+                    const m = lines[i].match(/^a=rtpmap:(\d+)\s+opus\/48000\/2/i);
+                    if (m) {
+                        opusPayload = m[1];
+                        break;
+                    }
+                }
+                if (!opusPayload) return sdp;
+
+                const bitrateBps = Math.max(64000, Math.min(510000, Number(VOICE_X10_CONFIG.bitrateKbps || 510) * 1000));
+                const desiredParams = {
+                    "minptime": "10",
+                    "useinbandfec": "1",
+                    "stereo": "1",
+                    "sprop-stereo": "1",
+                    "maxaveragebitrate": String(bitrateBps),
+                    "maxplaybackrate": "48000",
+                    "cbr": "1",
+                    "usedtx": "0"
+                };
+
+                let foundFmtp = false;
+                const fmtpPrefix = "a=fmtp:" + opusPayload + " ";
+                for (let i = 0; i < lines.length; i++) {
+                    if (lines[i].startsWith(fmtpPrefix)) {
+                        foundFmtp = true;
+                        const existing = lines[i].slice(fmtpPrefix.length).split(";").filter(Boolean);
+                        const map = {};
+                        for (const kv of existing) {
+                            const idx = kv.indexOf("=");
+                            if (idx > 0) {
+                                map[kv.slice(0, idx).trim()] = kv.slice(idx + 1).trim();
+                            }
+                        }
+                        Object.assign(map, desiredParams);
+                        lines[i] = fmtpPrefix + Object.entries(map).map(([k, v]) => k + "=" + v).join(";");
+                        break;
+                    }
+                }
+                if (!foundFmtp) {
+                    const rtpmapIdx = lines.findIndex((l) => l.startsWith("a=rtpmap:" + opusPayload + " "));
+                    if (rtpmapIdx !== -1) {
+                        lines.splice(
+                            rtpmapIdx + 1,
+                            0,
+                            fmtpPrefix + Object.entries(desiredParams).map(([k, v]) => k + "=" + v).join(";")
+                        );
+                    }
+                }
+                return lines.join("\r\n");
+            }
+
+            if (typeof RTCPeerConnection !== "undefined" && RTCPeerConnection.prototype && !RTCPeerConnection.prototype.__landerX10SDPWrapped) {
+                RTCPeerConnection.prototype.__landerX10SDPWrapped = true;
+                for (const methodName of ["setLocalDescription", "setRemoteDescription"]) {
+                    const origFn = RTCPeerConnection.prototype[methodName];
+                    if (typeof origFn !== "function") continue;
+                    RTCPeerConnection.prototype[methodName] = function (desc, ...rest) {
+                        try {
+                            if (desc && typeof desc.sdp === "string" && VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && VOICE_X10_CONFIG.stereo) {
+                                const patchedSdp = mungeOpusStereoSDP(desc.sdp);
+                                if (patchedSdp && patchedSdp !== desc.sdp) {
+                                    const nextDesc = { type: desc.type, sdp: patchedSdp };
+                                    return origFn.call(this, nextDesc, ...rest);
+                                }
+                            }
+                        } catch (_) {}
+                        return origFn.call(this, desc, ...rest);
+                    };
+                }
+            }
+
             if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
                 const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
                 navigator.mediaDevices.getUserMedia = async function (constraints) {
+                    let effectiveConstraints = constraints;
+                    if (
+                        constraints &&
+                        constraints.audio &&
+                        VOICE_X10_CONFIG &&
+                        VOICE_X10_CONFIG.enabled &&
+                        VOICE_X10_CONFIG.bypassProcessing
+                    ) {
+                        const rawAudio = typeof constraints.audio === "object" ? Object.assign({}, constraints.audio) : {};
+                        rawAudio.echoCancellation = false;
+                        rawAudio.noiseSuppression = false;
+                        rawAudio.autoGainControl = false;
+                        if (VOICE_X10_CONFIG.stereo) {
+                            rawAudio.channelCount = { ideal: 2 };
+                        }
+                        effectiveConstraints = Object.assign({}, constraints, { audio: rawAudio });
+                    }
+
                     let stream;
                     try {
-                        stream = await origGetUserMedia(constraints);
+                        stream = await origGetUserMedia(effectiveConstraints);
                     } catch (err) {
                         const errName = (err && err.name) || "";
                         const isConstraintError =
@@ -384,8 +647,10 @@ enum DesktopIdentityScripts {
                             throw err;
                         }
                     }
+
                     try {
                         if (constraints && constraints.audio) {
+                            stream = processStreamWithVoiceX10(stream);
                             trackAudioStream(stream);
                         }
                     } catch (_) {}
@@ -1025,8 +1290,8 @@ enum DesktopIdentityScripts {
                 const vesktopBridge = wrapSafe({
                     app: wrapSafe({
                         relaunch: () => postNative(NATIVE_HANDLER, { type: "relaunch" }),
-                        getVersion: () => "9.3.0",
-                        getGitHash: () => "equibop-ios-v9.3",
+                        getVersion: () => "9.4.0",
+                        getGitHash: () => "equibop-ios-v9.4-x10b",
                         isDevBuild: () => false,
                         setBadgeCount: (count) => sendBadge(Number(count || 0)),
                         supportsWindowsTransparency: () => false,
@@ -1062,7 +1327,9 @@ enum DesktopIdentityScripts {
                     voice: wrapSafe({
                         hasWebRTC: () => true,
                         hasDAVE: () => true,
-                        engine: "WebRTC + DAVE E2EE + WebRTC.xcframework M159 + Rust Krisp DSP"
+                        hasVoiceX10: () => Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled),
+                        getVoiceX10Config: () => Object.assign({}, VOICE_X10_CONFIG),
+                        engine: "Voice Modules x10b (あくびしたモジュール x10b) + Opus Stereo 510k + DAVE E2EE + Rust DSP"
                     }),
                     screenShare: wrapSafe({
                         supported: () => true,
@@ -1443,17 +1710,36 @@ enum DesktopIdentityScripts {
                     });
                 }
 
+                // Low-CPU startup-window banner guard: disconnects automatically after 12s
+                // instead of observing every Discord chat DOM mutation forever.
                 const mountTarget = document.getElementById("app-mount") || document.body || document.documentElement;
                 if (mountTarget && typeof MutationObserver !== "undefined") {
                     let bannerTimer = null;
-                    new MutationObserver(() => {
+                    const bannerObserver = new MutationObserver(() => {
                         if (bannerTimer !== null) return;
                         bannerTimer = setTimeout(() => {
                             bannerTimer = null;
                             hideCorruptInstallBanner();
-                        }, 160);
-                    }).observe(mountTarget, { childList: true, subtree: true });
+                        }, 300);
+                    });
+                    bannerObserver.observe(mountTarget, { childList: true, subtree: true });
+                    setTimeout(() => {
+                        try { bannerObserver.disconnect(); } catch (_) {}
+                        if (bannerTimer !== null) {
+                            clearTimeout(bannerTimer);
+                            bannerTimer = null;
+                        }
+                        hideCorruptInstallBanner();
+                    }, 12000);
                 }
+
+                // Safety disconnect for appReadyObserver in case page stays minimal
+                setTimeout(() => {
+                    if (appReadyObserver) {
+                        try { appReadyObserver.disconnect(); } catch (_) {}
+                        appReadyObserver = null;
+                    }
+                }, 15000);
             }
 
             attachAppReadyDetector();
@@ -1489,7 +1775,7 @@ enum DesktopIdentityScripts {
 
     static func applyZoomCSSJS(cssZoom: Double, allowScroll: Bool) -> String {
         let posix = Locale(identifier: "en_US_POSIX")
-        let z = String(format: "%.4f", locale: posix, min(max(cssZoom, 0.04), 1.0))
+        let z = String(format: "%.4f", locale: posix, min(max(cssZoom, 0.02), 1.0))
         let scrollMode = allowScroll ? "auto" : "hidden"
         let useCssZoom = cssZoom < 0.999 ? "true" : "false"
         let allowScrollJS = allowScroll ? "true" : "false"
@@ -1512,6 +1798,22 @@ enum DesktopIdentityScripts {
             }
             if (!\(allowScrollJS)) {
                 try { window.scrollTo(0, 0); } catch (_) {}
+            }
+        })();
+        """
+    }
+
+    static func updateVoiceX10JS(configJSON: String) -> String {
+        let safeJSON = sanitizedJSONLiteral(
+            configJSON,
+            requireObject: true,
+            fallback: "{\"enabled\":true,\"gain\":10,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":true,\"bitrateKbps\":510}"
+        )
+        return """
+        (() => {
+            "use strict";
+            if (typeof window.__landerUpdateVoiceX10 === "function") {
+                window.__landerUpdateVoiceX10(\(safeJSON));
             }
         })();
         """

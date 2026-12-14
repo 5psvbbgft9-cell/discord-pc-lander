@@ -104,6 +104,13 @@ final class DesktopWebController: ObservableObject {
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    func pushVoiceX10Update() {
+        let js = DesktopIdentityScripts.updateVoiceX10JS(
+            configJSON: DiscordPreferences.shared.voiceX10ConfigJSON()
+        )
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     func dismissPopup() {
         if let popup = popupWebView {
             popup.stopLoading()
@@ -510,10 +517,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
         if result.zoom <= 1.001 {
             // TRUE VIRTUAL PC MONITOR MODE (1% .. 100%):
-            // Give WKWebView an expanded high-resolution desktop canvas (e.g., 1920x885 or 2560x1180)
-            // and GPU-scale it cleanly onto the iPhone Retina screen. Touch coordinates are mapped
-            // automatically by UIKit and Discord's Flexbox/modals/popouts behave like a real PC monitor.
-            let nativeScale = CGFloat(max(result.zoom, 0.25))
+            // Keep native UIKit canvas scale >= 0.45 so Retina GPU tile memory stays compact (~70% less VRAM,
+            // stopping iOS Jetsam reloads) while handing ultra-wide resolutions (<45%) smoothly to CSS zoom.
+            let nativeScale = CGFloat(max(result.zoom, 0.45))
             let virtualWidth = ceil(viewWidth / nativeScale)
             let virtualHeight = ceil(viewHeight / nativeScale)
 
@@ -591,6 +597,7 @@ struct DesktopWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.processPool = Self.sharedProcessPool
         config.websiteDataStore = .default()
+        config.suppressesIncrementalRendering = false
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsAirPlayForMediaPlayback = true
@@ -607,17 +614,19 @@ struct DesktopWebView: UIViewRepresentable {
         userContent.add(weakHandler, name: DesktopIdentityScripts.audioStateHandlerName)
         userContent.add(weakHandler, name: DesktopIdentityScripts.nativeFetchHandlerName)
 
-        // 1. Desktop Identity & Modular DiscordNative Bootstrap (at documentStart)
+        // 1. Desktop Identity & Modular Voice x10b Bootstrap (at documentStart)
         let moduleVersionsJSON = DiscordModuleRegistry.shared.versionsJSON()
         let persistedSettingsJSON = DesktopSettingsStore.shared.allSettingsJSON()
         let initialRPCJSON = DiscordRPCModule.shared.initialRPCJSON(preferences: DiscordPreferences.shared)
+        let voiceX10ConfigJSON = DiscordPreferences.shared.voiceX10ConfigJSON()
 
         let identitySource = DesktopIdentityScripts.identityBootstrapScript(
             releaseChannel: releaseChannel.releaseChannelName,
             enableFullDiscordNative: fullDesktopNativeShim,
             moduleVersionsJSON: moduleVersionsJSON,
             persistedSettingsJSON: persistedSettingsJSON,
-            initialRPCJSON: initialRPCJSON
+            initialRPCJSON: initialRPCJSON,
+            voiceX10ConfigJSON: voiceX10ConfigJSON
         )
         userContent.addUserScript(
             WKUserScript(
@@ -767,6 +776,7 @@ struct DesktopWebView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: DesktopContainerView, coordinator: Coordinator) {
         coordinator.cancelRevealFallback()
+        coordinator.removeLifecycleObservers()
         coordinator.stopScreenShareCapture(sessionId: nil)
         DiscordClipsModule.shared.attachWebView(nil)
         let contentController = uiView.webView.configuration.userContentController
@@ -803,6 +813,9 @@ struct DesktopWebView: UIViewRepresentable {
         private var didRequestNotifications = false
         private var recentProcessCrashDates: [Date] = []
         private var revealFallbackTask: Task<Void, Never>?
+        private var lastStableURL: URL? = nil
+        private var pendingBackgroundRecoveryURL: URL? = nil
+        private var foregroundObserver: NSObjectProtocol? = nil
 
         // Full-Screen Keyboard-Free Go Live Screen Share Capture State
         private var activeScreenShareSessionId: String? = nil
@@ -820,6 +833,39 @@ struct DesktopWebView: UIViewRepresentable {
             self.controller = controller
             self.onOpenControls = onOpenControls
             self.onToggleZoomPill = onToggleZoomPill
+            super.init()
+            installLifecycleObservers()
+        }
+
+        private func installLifecycleObservers() {
+            foregroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.resumeAfterBackgroundTerminationIfNeeded()
+                }
+            }
+        }
+
+        func removeLifecycleObservers() {
+            if let obs = foregroundObserver {
+                NotificationCenter.default.removeObserver(obs)
+                foregroundObserver = nil
+            }
+        }
+
+        private func resumeAfterBackgroundTerminationIfNeeded() {
+            guard let recoveryURL = pendingBackgroundRecoveryURL, let webView = mainWebView else {
+                return
+            }
+            pendingBackgroundRecoveryURL = nil
+            controller.loadError = nil
+            controller.isLoading = true
+            var request = URLRequest(url: recoveryURL)
+            request.cachePolicy = .useProtocolCachePolicy
+            webView.load(request)
         }
 
         func cancelRevealFallback() {
@@ -830,7 +876,7 @@ struct DesktopWebView: UIViewRepresentable {
         private func scheduleRevealFallback() {
             cancelRevealFallback()
             revealFallbackTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                try? await Task.sleep(nanoseconds: 600_000_000)
                 guard !Task.isCancelled, let self else { return }
                 self.revealFallbackTask = nil
                 if self.controller.isLoading {
@@ -1382,12 +1428,14 @@ struct DesktopWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard webView === mainWebView else { return }
             cancelRevealFallback()
-            if let urlStr = webView.url?.absoluteString, !urlStr.isEmpty {
-                controller.activeURLString = urlStr
+            if let currentURL = webView.url {
+                lastStableURL = currentURL
+                controller.activeURLString = currentURL.absoluteString
             }
             controller.loadError = nil
             controller.isLoading = false
             controller.applyZoom()
+            controller.pushVoiceX10Update()
 
             if DiscordPreferences.shared.rpcEnabled {
                 controller.pushRPCUpdate()
@@ -1423,15 +1471,34 @@ struct DesktopWebView: UIViewRepresentable {
 
             cancelRevealFallback()
             stopScreenShareCapture(sessionId: nil)
+
+            // Shed transient caches immediately before recovery so Jetsam stays happy.
+            URLCache.shared.removeAllCachedResponses()
+            DiscordUpdaterModule.shared.releaseTransientMemory()
+            DiscordVoiceModule.shared.clearSFXCache()
+
+            let targetURL = webView.url ?? lastStableURL ?? DiscordPreferences.shared.releaseChannel.appURL
+
+            // If iOS suspended/purged WebContent while app was in the background, do NOT crash-loop in background;
+            // wait cleanly and restore the exact channel once the user returns to the foreground.
+            if UIApplication.shared.applicationState != .active {
+                pendingBackgroundRecoveryURL = targetURL
+                return
+            }
+
             let now = Date()
-            recentProcessCrashDates = recentProcessCrashDates.filter { now.timeIntervalSince($0) < 30 }
+            recentProcessCrashDates = recentProcessCrashDates.filter { now.timeIntervalSince($0) < 25 }
             recentProcessCrashDates.append(now)
 
             if recentProcessCrashDates.count <= 3 {
-                controller.reload()
+                controller.loadError = nil
+                controller.isLoading = true
+                var request = URLRequest(url: targetURL)
+                request.cachePolicy = .useProtocolCachePolicy
+                webView.load(request)
             } else {
                 controller.isLoading = false
-                controller.loadError = "El proceso web se reinició varias veces por memoria baja. Pulsa Reintentar."
+                controller.loadError = "El proceso web se reinició por memoria baja en iOS. Pulsa Reintentar."
             }
         }
 

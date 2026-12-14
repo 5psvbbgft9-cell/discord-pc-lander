@@ -40,7 +40,7 @@ pub fn process_pcm_in_place(
     } else {
         48000.0
     };
-    let gain = input_gain.clamp(0.1, 3.0);
+    let gain = input_gain.clamp(0.1, 10.0);
     let gate_threshold_linear = 10.0_f32.powf(noise_gate_db.clamp(-80.0, 0.0) / 20.0);
 
     // 80 Hz high-pass coefficient
@@ -75,8 +75,13 @@ pub fn process_pcm_in_place(
             }
         }
 
-        // Apply gain + soft clipper
-        let amplified = (x * gain).tanh();
+        // Apply x10b gain with smooth saturation (or loud hard-clip overdrive above 4.0x)
+        let boosted = x * gain;
+        let amplified = if gain > 4.0 {
+            boosted.clamp(-0.995, 0.995)
+        } else {
+            boosted.tanh()
+        };
         *sample = amplified;
         sum_sq += (amplified as f64) * (amplified as f64);
     }

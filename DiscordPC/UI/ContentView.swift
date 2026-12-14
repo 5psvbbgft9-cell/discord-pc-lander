@@ -150,6 +150,9 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .discordRPCDidChange)) { _ in
             controller.pushRPCUpdate()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .discordVoiceX10DidChange)) { _ in
+            controller.pushVoiceX10Update()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .discordDeviceDidShake)) { _ in
             openControlsSheet()
         }
@@ -654,8 +657,8 @@ private struct DesktopLaunchSplash: View {
 
     private var subtitleText: String {
         let base = fullDesktopNativeShim
-            ? "Equibop iOS Port v9.3 · Voz DAVE + Transmisión"
-            : "Discord PC v9.3 · Modo Compatibilidad"
+            ? "Equibop iOS v9.4 · Voice x10b + Arranque Rápido"
+            : "Discord PC v9.4 · Modo Compatibilidad"
         return equicordEnabled ? "\(base) · Equicord" : base
     }
 

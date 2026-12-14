@@ -95,7 +95,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v9.3 EQUIBOP")
+                                Text("v9.4 x10b")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -353,9 +353,78 @@ struct ControlCenterSheet: View {
                 }
                 .listRowBackground(discordSurface)
 
-                // MARK: Módulos de Voz & Krisp (discord_voice + discord_krisp)
+                // MARK: Voice Modules x10b (あくびしたモジュール x10b) & Krisp
                 Section {
-                    Picker("Modo de micrófono", selection: $preferences.callAudioMode) {
+                    Toggle(isOn: $preferences.voiceX10Enabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("Voice Modules x10b")
+                                    .fontWeight(.semibold)
+                                Text("ACTIVO")
+                                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule().fill(preferences.voiceX10Enabled ? discordGreen : Color.gray.opacity(0.5))
+                                    )
+                            }
+                            Text("あくびしたモジュール x10b · Ganancia hasta x10 + Stereo 510kbps")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(discordBlurple)
+
+                    if preferences.voiceX10Enabled {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Potencia del módulo x10b")
+                                    .font(.subheadline)
+                                    .fontWeight(.semibold)
+                                Spacer()
+                                Text(String(format: "x%.1f (%d%%)", preferences.voiceX10Gain, Int(round(preferences.voiceX10Gain * 100))))
+                                    .font(.system(.footnote, design: .monospaced))
+                                    .foregroundColor(preferences.voiceX10Gain >= 8.0 ? discordRed : discordGreen)
+                            }
+
+                            HStack(spacing: 6) {
+                                ForEach([1.0, 2.0, 5.0, 10.0], id: \.self) { preset in
+                                    let selected = abs(preferences.voiceX10Gain - preset) < 0.15
+                                    Button {
+                                        DiscordUtilsModule.shared.triggerLightHaptic()
+                                        preferences.voiceX10Gain = preset
+                                    } label: {
+                                        Text("x\(Int(preset))")
+                                            .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                                            .foregroundColor(.white)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .fill(selected ? (preset >= 10.0 ? discordRed : discordBlurple) : discordDarkBG)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            Slider(value: $preferences.voiceX10Gain, in: 1.0 ... 10.0, step: 0.5)
+                                .tint(preferences.voiceX10Gain >= 8.0 ? discordRed : discordBlurple)
+                        }
+                        .padding(.vertical, 2)
+
+                        Toggle("Opus Stereo 510 kbps (CBR · Sin DTX)", isOn: $preferences.voiceX10Stereo)
+                            .tint(discordBlurple)
+
+                        Toggle("Bypass AEC / NS / AGC (Raw sin limitador)", isOn: $preferences.voiceX10BypassProcessing)
+                            .tint(discordBlurple)
+
+                        Toggle("Saturación Overdrive x10b", isOn: $preferences.voiceX10Overdrive)
+                            .tint(discordBlurple)
+                    }
+
+                    Picker("Modo de micrófono iOS", selection: $preferences.callAudioMode) {
                         ForEach(CallAudioMode.allCases) { mode in
                             Text(mode.title).tag(mode)
                         }
@@ -376,33 +445,21 @@ struct ControlCenterSheet: View {
                     }
                     .tint(discordBlurple)
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Noise Gate Krisp")
-                                .font(.subheadline)
-                            Spacer()
-                            Text("\(Int(round(preferences.krispNoiseGateDB))) dB")
-                                .font(.system(.footnote, design: .monospaced))
-                                .foregroundColor(discordBlurple)
+                    if preferences.krispEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Noise Gate Krisp")
+                                    .font(.subheadline)
+                                Spacer()
+                                Text("\(Int(round(preferences.krispNoiseGateDB))) dB")
+                                    .font(.system(.footnote, design: .monospaced))
+                                    .foregroundColor(discordBlurple)
+                            }
+                            Slider(value: $preferences.krispNoiseGateDB, in: -70.0 ... -10.0, step: 1.0)
+                                .tint(discordBlurple)
                         }
-                        Slider(value: $preferences.krispNoiseGateDB, in: -70.0 ... -10.0, step: 1.0)
-                            .tint(discordBlurple)
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 2)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Ganancia de micrófono")
-                                .font(.subheadline)
-                            Spacer()
-                            Text("\(Int(round(preferences.micInputGain * 100)))%")
-                                .font(.system(.footnote, design: .monospaced))
-                                .foregroundColor(discordBlurple)
-                        }
-                        Slider(value: $preferences.micInputGain, in: 0.25 ... 2.00, step: 0.05)
-                            .tint(discordBlurple)
-                    }
-                    .padding(.vertical, 2)
 
                     Toggle("Sonidos de PC (Mute / Deafen / Llamada)", isOn: $preferences.soundEffectsEnabled)
                         .tint(discordBlurple)
@@ -414,14 +471,14 @@ struct ControlCenterSheet: View {
                         Circle()
                             .fill(voiceModule.isCallActive ? discordGreen : Color.secondary.opacity(0.5))
                             .frame(width: 8, height: 8)
-                        Text(voiceModule.isCallActive ? "Voz activa · \(voiceModule.activeRouteName)" : "Audio en espera · \(voiceModule.activeRouteName)")
+                        Text(voiceModule.isCallActive ? "Voz activa · \(voiceModule.activeRouteName)" : "Voice x10b listo · \(voiceModule.activeRouteName)")
                             .font(.caption)
                             .foregroundColor(voiceModule.isCallActive ? discordGreen : .secondary)
                     }
                 } header: {
-                    Text("Módulos de Voz & Krisp (discord_voice + discord_krisp)")
+                    Text("Voice Modules x10b (discord_voice x10b + Krisp)")
                 } footer: {
-                    Text("El audio de llamada se activa al entrar a un canal de voz para no interrumpir tu música. Krisp combina aislamiento de voz de iOS y puerta de ruido en dB.")
+                    Text("Reemplazado con el motor nativo iOS del paquete あくびしたモジュール x10b: amplificación real hasta x10 en vivo, Opus Stereo 510 kbps y modo Raw sin limitador de iOS.")
                 }
                 .listRowBackground(discordSurface)
 
@@ -672,7 +729,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v9.3 · Equibop iOS Port (Voz DAVE + Transmisión + Rust ARM64)")
+                    Text("Discord PC by lander v9.4 · Voice x10b + Anti-Jetsam + Rust ARM64")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

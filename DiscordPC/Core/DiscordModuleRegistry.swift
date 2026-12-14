@@ -69,10 +69,10 @@ final class DiscordModuleRegistry: ObservableObject {
                 id: "discord_rust_core",
                 displayName: "Rust Core Engine (ARM64)",
                 windowsBinary: "libdiscord_core_rs.a",
-                iosFramework: "Rust FFI · arRPC · flate2 · sha2 · DSP",
-                version: "9.0.0",
+                iosFramework: "Rust FFI · arRPC · flate2 · sha2 · DSP x10b",
+                version: "9.4.0",
                 status: .active,
-                detail: "\(rustVersion) · Zoom 1–500%, arRPC, DSP Krisp, Zlib y Caché LRU"
+                detail: "\(rustVersion) · Zoom 1–500%, arRPC, DSP x10b, Zlib y Caché LRU"
             )
         )
 
@@ -81,10 +81,10 @@ final class DiscordModuleRegistry: ObservableObject {
                 id: "discord_desktop_core",
                 displayName: "Desktop Core (Equibop iOS Port)",
                 windowsBinary: "discord_desktop_core + Equibop Preload",
-                iosFramework: "Discord PC Original + Equicord + WebRTC M159",
+                iosFramework: "Discord PC Original + Equicord + Voice x10b",
                 version: "1.0.9256",
                 status: .active,
-                detail: "Discord PC original + DiscordNative + VesktopNative + Equicord incluido"
+                detail: "Discord PC original + VesktopNative + Equicord + Voice x10b + Anti-Jetsam"
             )
         )
 

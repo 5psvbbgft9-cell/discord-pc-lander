@@ -6,6 +6,7 @@ extension Notification.Name {
     static let discordDeepLinkReceived = Notification.Name("DiscordPC.deepLinkReceived")
     static let discordRPCDidChange = Notification.Name("DiscordPC.rpcDidChange")
     static let discordDeviceDidShake = Notification.Name("DiscordPC.deviceDidShake")
+    static let discordVoiceX10DidChange = Notification.Name("DiscordPC.voiceX10DidChange")
 }
 
 enum DiscordReleaseChannel: String, CaseIterable, Identifiable {
@@ -207,8 +208,14 @@ final class DiscordPreferences: ObservableObject {
         static let rpcDetails = "v7.rpcDetails"
         static let rpcState = "v7.rpcState"
         static let rpcActivityType = "v7.rpcActivityType"
+        static let voiceX10Enabled = "v94.voiceX10Enabled"
+        static let voiceX10Gain = "v94.voiceX10Gain"
+        static let voiceX10Stereo = "v94.voiceX10Stereo"
+        static let voiceX10BypassProcessing = "v94.voiceX10BypassProcessing"
+        static let voiceX10Overdrive = "v94.voiceX10Overdrive"
         static let migratedV90Equibop = "v90.migratedEquibopPort"
         static let migratedV93CleanPill = "v93.migratedCleanPill"
+        static let migratedV94VoiceX10 = "v94.migratedVoiceX10"
     }
 
     @Published var releaseChannel: DiscordReleaseChannel {
@@ -315,12 +322,61 @@ final class DiscordPreferences: ObservableObject {
 
     @Published var micInputGain: Double {
         didSet {
-            let clamped = min(max(micInputGain, 0.25), 2.50)
+            let clamped = min(max(micInputGain, 0.25), 10.0)
             if abs(clamped - micInputGain) > 0.0001 {
                 micInputGain = clamped
                 return
             }
             defaults.set(clamped, forKey: Keys.micInputGain)
+        }
+    }
+
+    @Published var voiceX10Enabled: Bool {
+        didSet {
+            defaults.set(voiceX10Enabled, forKey: Keys.voiceX10Enabled)
+            NotificationCenter.default.post(name: .discordVoiceX10DidChange, object: nil)
+            DiscordVoiceModule.shared.syncX10ModuleStatus()
+        }
+    }
+
+    @Published var voiceX10Gain: Double {
+        didSet {
+            let clamped = min(max(voiceX10Gain, 1.0), 10.0)
+            if abs(clamped - voiceX10Gain) > 0.0001 {
+                voiceX10Gain = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.voiceX10Gain)
+            NotificationCenter.default.post(name: .discordVoiceX10DidChange, object: nil)
+            DiscordVoiceModule.shared.syncX10ModuleStatus()
+        }
+    }
+
+    @Published var voiceX10Stereo: Bool {
+        didSet {
+            defaults.set(voiceX10Stereo, forKey: Keys.voiceX10Stereo)
+            NotificationCenter.default.post(name: .discordVoiceX10DidChange, object: nil)
+            DiscordVoiceModule.shared.syncX10ModuleStatus()
+        }
+    }
+
+    @Published var voiceX10BypassProcessing: Bool {
+        didSet {
+            defaults.set(voiceX10BypassProcessing, forKey: Keys.voiceX10BypassProcessing)
+            NotificationCenter.default.post(name: .discordVoiceX10DidChange, object: nil)
+            DiscordVoiceModule.shared.updateActiveCallPreferences(
+                mode: callAudioMode,
+                speakerPreferred: speakerRoutePreferred
+            )
+            DiscordVoiceModule.shared.syncX10ModuleStatus()
+        }
+    }
+
+    @Published var voiceX10Overdrive: Bool {
+        didSet {
+            defaults.set(voiceX10Overdrive, forKey: Keys.voiceX10Overdrive)
+            NotificationCenter.default.post(name: .discordVoiceX10DidChange, object: nil)
+            DiscordVoiceModule.shared.syncX10ModuleStatus()
         }
     }
 
@@ -421,16 +477,40 @@ final class DiscordPreferences: ObservableObject {
         }
         self.showOverlayHUD = defaults.object(forKey: Keys.showOverlayHUD) as? Bool ?? false
 
-        let savedAudioMode = defaults.string(forKey: Keys.callAudioMode) ?? CallAudioMode.voiceChat.rawValue
-        self.callAudioMode = CallAudioMode(rawValue: savedAudioMode) ?? .voiceChat
+        let needsV94VoiceX10Migration = !defaults.bool(forKey: Keys.migratedV94VoiceX10)
 
-        self.krispEnabled = defaults.object(forKey: Keys.krispEnabled) as? Bool ?? true
+        let savedAudioMode = defaults.string(forKey: Keys.callAudioMode) ?? CallAudioMode.rawMeasurement.rawValue
+        if needsV94VoiceX10Migration {
+            self.callAudioMode = .rawMeasurement
+            self.voiceX10Enabled = true
+            self.voiceX10Gain = 10.0
+            self.voiceX10Stereo = true
+            self.voiceX10BypassProcessing = true
+            self.voiceX10Overdrive = true
+            defaults.set(CallAudioMode.rawMeasurement.rawValue, forKey: Keys.callAudioMode)
+            defaults.set(true, forKey: Keys.voiceX10Enabled)
+            defaults.set(10.0, forKey: Keys.voiceX10Gain)
+            defaults.set(true, forKey: Keys.voiceX10Stereo)
+            defaults.set(true, forKey: Keys.voiceX10BypassProcessing)
+            defaults.set(true, forKey: Keys.voiceX10Overdrive)
+            defaults.set(true, forKey: Keys.migratedV94VoiceX10)
+        } else {
+            self.callAudioMode = CallAudioMode(rawValue: savedAudioMode) ?? .rawMeasurement
+            self.voiceX10Enabled = defaults.object(forKey: Keys.voiceX10Enabled) as? Bool ?? true
+            let savedX10Gain = defaults.object(forKey: Keys.voiceX10Gain) as? Double ?? 10.0
+            self.voiceX10Gain = min(max(savedX10Gain, 1.0), 10.0)
+            self.voiceX10Stereo = defaults.object(forKey: Keys.voiceX10Stereo) as? Bool ?? true
+            self.voiceX10BypassProcessing = defaults.object(forKey: Keys.voiceX10BypassProcessing) as? Bool ?? true
+            self.voiceX10Overdrive = defaults.object(forKey: Keys.voiceX10Overdrive) as? Bool ?? true
+        }
+
+        self.krispEnabled = defaults.object(forKey: Keys.krispEnabled) as? Bool ?? false
 
         let savedGate = defaults.object(forKey: Keys.krispNoiseGateDB) as? Double ?? -45.0
         self.krispNoiseGateDB = min(max(savedGate, -70.0), -10.0)
 
         let savedGain = defaults.object(forKey: Keys.micInputGain) as? Double ?? 1.0
-        self.micInputGain = min(max(savedGain, 0.25), 2.50)
+        self.micInputGain = min(max(savedGain, 0.25), 10.0)
 
         self.speakerRoutePreferred = defaults.object(forKey: Keys.speakerRoutePreferred) as? Bool ?? true
         self.keepScreenAwake = defaults.object(forKey: Keys.keepScreenAwake) as? Bool ?? true
@@ -438,10 +518,27 @@ final class DiscordPreferences: ObservableObject {
         self.rpcEnabled = defaults.object(forKey: Keys.rpcEnabled) as? Bool ?? false
         self.rpcAppName = defaults.string(forKey: Keys.rpcAppName) ?? "Discord PC"
         self.rpcDetails = defaults.string(forKey: Keys.rpcDetails) ?? "Equibop iOS Port · Windows Client"
-        self.rpcState = defaults.string(forKey: Keys.rpcState) ?? "En línea · Rust + WebRTC M159"
+        self.rpcState = defaults.string(forKey: Keys.rpcState) ?? "En línea · Rust + Voice x10b"
 
         let savedActivityRaw = defaults.object(forKey: Keys.rpcActivityType) as? Int ?? RPCActivityType.playing.rawValue
         self.rpcActivityType = RPCActivityType(rawValue: savedActivityRaw) ?? .playing
+    }
+
+    func voiceX10ConfigJSON() -> String {
+        let payload: [String: Any] = [
+            "enabled": voiceX10Enabled,
+            "gain": min(max(voiceX10Gain, 1.0), 10.0),
+            "stereo": voiceX10Stereo,
+            "bypassProcessing": voiceX10BypassProcessing,
+            "overdrive": voiceX10Overdrive,
+            "bitrateKbps": 510,
+            "moduleName": "あくびしたモジュール x10b"
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else {
+            return "{\"enabled\":true,\"gain\":10,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":true,\"bitrateKbps\":510}"
+        }
+        return json
     }
 
     func resetDefaults() {
@@ -454,8 +551,13 @@ final class DiscordPreferences: ObservableObject {
         showDesktopTitlebar = false
         showOverlayHUD = false
         showFloatingControlPill = false
-        callAudioMode = .voiceChat
-        krispEnabled = true
+        callAudioMode = .rawMeasurement
+        voiceX10Enabled = true
+        voiceX10Gain = 10.0
+        voiceX10Stereo = true
+        voiceX10BypassProcessing = true
+        voiceX10Overdrive = true
+        krispEnabled = false
         krispNoiseGateDB = -45.0
         micInputGain = 1.0
         soundEffectsEnabled = false
@@ -464,7 +566,7 @@ final class DiscordPreferences: ObservableObject {
         rpcEnabled = false
         rpcAppName = "Discord PC"
         rpcDetails = "Equibop iOS Port · Windows Client"
-        rpcState = "En línea · Rust + WebRTC M159"
+        rpcState = "En línea · Rust + Voice x10b"
         rpcActivityType = .playing
     }
 }

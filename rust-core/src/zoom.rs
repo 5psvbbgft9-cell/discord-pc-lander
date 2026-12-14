@@ -2,7 +2,9 @@ use serde::Serialize;
 
 pub const MIN_ZOOM: f64 = 0.01; // 1%
 pub const MAX_ZOOM: f64 = 5.00; // 500%
-const WK_MIN_PAGE_ZOOM: f64 = 0.25;
+// Keep native GPU WebView tile backing store bounded (cuts Retina VRAM by ~70% to stop iOS Jetsam reloads)
+// while handing ultra-high virtual resolutions (<45%) smoothly to zero-VRAM CSS zoom.
+const WK_MIN_PAGE_ZOOM: f64 = 0.45;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,10 +57,10 @@ pub fn compute_zoom(
         1.0
     };
 
-    // Apple WKWebView.pageZoom works cleanly in [0.25, 5.0].
-    // Below 0.25 (1%..24%), combine pageZoom=0.25 with CSS zoom so ultra-low zoom never breaks WebKit.
+    // Keep native UIKit virtual canvas scale >= 0.45 so iOS Retina backing-store textures stay compact
+    // and never trigger Jetsam OOM kills; below 45% combine native 0.45 scale with lightweight CSS zoom.
     let (page_zoom, css_zoom) = if zoom < WK_MIN_PAGE_ZOOM {
-        (WK_MIN_PAGE_ZOOM, (zoom / WK_MIN_PAGE_ZOOM).clamp(0.04, 1.0))
+        (WK_MIN_PAGE_ZOOM, (zoom / WK_MIN_PAGE_ZOOM).clamp(0.02, 1.0))
     } else {
         (zoom, 1.0)
     };
