@@ -209,6 +209,9 @@ final class DiscordUpdaterModule: ObservableObject {
         })()) {
             try {
         \(assets.js)
+                if (typeof Vencord !== "undefined" && !window.Vencord) {
+                    window.Vencord = Vencord;
+                }
             } catch (err) {
                 console.error("[DiscordPC] Equicord bootstrap error:", err);
             }

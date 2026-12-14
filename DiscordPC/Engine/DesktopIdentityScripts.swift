@@ -752,6 +752,12 @@ enum DesktopIdentityScripts {
             }
 
             // 9. Complete Crash-Proof Proxy-Wrapped window.DiscordNative Shim
+            if (ENABLE_FULL_DISCORD_NATIVE) {
+                // Prevent Windows Desktop Stable from stalling on /login waiting for a Chrome BrowserHandoff RPC server
+                try {
+                    localStorage.setItem("BrowserHandoffStore", "false");
+                } catch (_) {}
+            }
             if (ENABLE_FULL_DISCORD_NATIVE && !window.DiscordNative) {
                 const ipcListeners = new Map();
                 const settingPrefix = "lander_dn_setting_";
@@ -798,7 +804,15 @@ enum DesktopIdentityScripts {
                         inputWatchAll: () => {},
                         inputEventRegister: () => {},
                         inputEventUnregister: () => {},
-                        setProcessPriority: () => {}
+                        setProcessPriority: () => {},
+                        nativePermssionHasAuthorization: (_type, cb) => {
+                            if (typeof cb === "function") cb(true);
+                        },
+                        isSystemServiceInstalled: async () => false,
+                        canSystemServiceBeInstalled: async () => false,
+                        initializeExitHook: () => {},
+                        initializeWERHandler: () => {},
+                        setGameCandidateOverrides: () => {}
                     },
                     ["createDateFormatter"]
                 );
@@ -834,7 +848,8 @@ enum DesktopIdentityScripts {
                     getPath: () => "",
                     getDefaultDoubleClickAction: async () => "Maximize",
                     getOpenOnStart: async () => false,
-                    getPreferredSystemLanguages: () => Array.from(navigator.languages || ["en-US"]),
+                    // CRITICAL: Discord 2026 calls .getPreferredSystemLanguages().then(...) at module boot
+                    getPreferredSystemLanguages: async () => Array.from(navigator.languages || ["en-US"]),
                     getSystemUIDirection: () => "ltr",
                     setBadgeCount: (count) => sendBadge(Number(count || 0)),
                     dock: dockBridge,
@@ -899,16 +914,15 @@ enum DesktopIdentityScripts {
                             if (name === "discord_utils") {
                                 return discordUtilsStub;
                             }
-                            // Intentionally throw for discord_voice, discord_krisp, discord_erlpack,
-                            // discord_zstd, discord_rpc, discord_hook, discord_overlay2, discord_webauthn
-                            // so WebRTC + JSON/zlib transports work cleanly on iOS.
-                            throw new Error("Native module " + String(name) + " is unavailable on iOS WebRTC runtime");
+                            // CRITICAL: Error message MUST contain "Cannot find" (Node.js convention) because
+                            // Discord's gateway/zstd loader checks `e.message.includes("Cannot find")` before falling back.
+                            throw new Error("Cannot find module '" + String(name) + "'");
                         },
                         ensureModule: (name) => {
                             if (name === "discord_utils") {
                                 return Promise.resolve();
                             }
-                            return Promise.reject(new Error("Native module " + String(name) + " is unavailable on iOS"));
+                            return Promise.reject(new Error("Cannot find module '" + String(name) + "'"));
                         }
                     },
                     features: wrapSafe({
@@ -1073,7 +1087,12 @@ enum DesktopIdentityScripts {
                         setCrashInformation: () => {},
                         getCurrentCPUUsagePercent: () => 0,
                         getCurrentMemoryUsageKB: () => 256000,
-                        getSystemInfo: async () => ({ electronGPUInfo: { gpuDevice: [] } })
+                        getSystemInfo: async () => ({ electronGPUInfo: { gpuDevice: [] } }),
+                        getMainArgvSync: () => [],
+                        getLastCrash: async () => null,
+                        getCPUCoreCount: () => 6,
+                        getDiscordMemoryUsage: async () => ({}),
+                        getProcessUptime: () => Math.floor((typeof performance !== "undefined" && performance.now ? performance.now() : 0) / 1000)
                     }),
                     crashReporter: wrapSafe({
                         updateCrashReporter: () => {},
