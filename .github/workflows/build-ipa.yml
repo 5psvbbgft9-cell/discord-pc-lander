@@ -2,6 +2,17 @@ name: Build Discord PC Native Rust + WebRTC IPA (iOS v8.0)
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner de macOS para compilar el IPA"
+        required: false
+        default: "macos-26-intel"
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-15-intel
+          - macos-26
+          - macos-15
   push:
 
 permissions:
@@ -10,7 +21,8 @@ permissions:
 jobs:
   build-discord-ipa:
     name: Compilar DiscordPC-Lander.ipa (v8.0 Nativo Rust + WebRTC)
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    timeout-minutes: 35
 
     steps:
       - name: Clonar repositorio Discord PC
