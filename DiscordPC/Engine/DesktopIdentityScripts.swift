@@ -2,8 +2,11 @@ import CoreGraphics
 import Foundation
 
 enum DesktopIdentityScripts {
+    // Clean Windows Desktop Chrome 138 UA (matches real Equibop/Vesktop):
+    // Ensures platform.js detects Chrome 138 on Windows so Discord enables WebRTC VIDEO (ec.g7),
+    // Go Live Screen Share (DESKTOP_CAPTURE), DAVE E2EE (RTCRtpScriptTransform), and connection state events (ec.LU).
     static let desktopUserAgent: String =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9256 Chrome/138.0.7204.243 Electron/37.6.1 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.7204.243 Safari/537.36"
 
     static let oauthUserAgent: String =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
@@ -359,7 +362,28 @@ enum DesktopIdentityScripts {
             if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
                 const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
                 navigator.mediaDevices.getUserMedia = async function (constraints) {
-                    const stream = await origGetUserMedia(constraints);
+                    let stream;
+                    try {
+                        stream = await origGetUserMedia(constraints);
+                    } catch (err) {
+                        const errName = (err && err.name) || "";
+                        const isConstraintError =
+                            errName === "OverconstrainedError" ||
+                            errName === "NotFoundError" ||
+                            errName === "TypeError";
+                        if (isConstraintError && constraints && typeof constraints === "object") {
+                            const fallback = {};
+                            if (constraints.audio) fallback.audio = true;
+                            if (constraints.video) fallback.video = { facingMode: "user" };
+                            if (fallback.audio || fallback.video) {
+                                stream = await origGetUserMedia(fallback);
+                            } else {
+                                throw err;
+                            }
+                        } else {
+                            throw err;
+                        }
+                    }
                     try {
                         if (constraints && constraints.audio) {
                             trackAudioStream(stream);
@@ -368,6 +392,221 @@ enum DesktopIdentityScripts {
                     return stream;
                 };
             }
+
+            // 4b. Native Full-Screen getDisplayMedia Bridge (Keyboard-Free + Overlay-Free Go Live Streaming!)
+            // Captures WKWebView's full virtual PC monitor from Swift GPU compositor so:
+            //   - iOS system keyboard (UIRemoteKeyboardWindow) NEVER appears in the stream
+            //   - Floating zoom pill / HUD overlays NEVER appear in the stream
+            //   - Opening the keyboard NEVER crops the full-screen broadcast
+            try {
+                if (!navigator.mediaDevices) {
+                    Object.defineProperty(navigator, "mediaDevices", {
+                        configurable: true,
+                        writable: true,
+                        value: {}
+                    });
+                }
+
+                let screenShareSeq = 1;
+                const activeScreenSessions = new Map();
+
+                function stopScreenSession(sessionId) {
+                    const session = activeScreenSessions.get(sessionId);
+                    if (!session) return;
+                    activeScreenSessions.delete(sessionId);
+                    session.active = false;
+                    try {
+                        if (session.heartbeatTimer) {
+                            clearInterval(session.heartbeatTimer);
+                            session.heartbeatTimer = null;
+                        }
+                    } catch (_) {}
+                    try {
+                        if (session.audioCtx && typeof session.audioCtx.close === "function") {
+                            session.audioCtx.close().catch(() => {});
+                        }
+                    } catch (_) {}
+                    postNative(NATIVE_HANDLER, {
+                        type: "screenShareStop",
+                        sessionId: sessionId
+                    });
+                }
+
+                window.__landerPushScreenFrame = function (sessionId, dataUrl) {
+                    const session = activeScreenSessions.get(String(sessionId));
+                    if (!session || !session.active) return;
+                    if (!dataUrl || typeof dataUrl !== "string") {
+                        postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: String(sessionId) });
+                        return;
+                    }
+
+                    const img = session.img;
+                    img.onload = () => {
+                        if (!session.active) return;
+                        try {
+                            const ctx = session.ctx;
+                            const cw = session.canvas.width;
+                            const ch = session.canvas.height;
+                            const iw = img.naturalWidth || img.width || cw;
+                            const ih = img.naturalHeight || img.height || ch;
+
+                            // Dynamically match full-screen orientation if user rotates iPhone
+                            if (iw > 0 && ih > 0) {
+                                const imgLandscape = iw >= ih;
+                                const canvasLandscape = cw >= ch;
+                                if (imgLandscape !== canvasLandscape) {
+                                    session.canvas.width = ch;
+                                    session.canvas.height = cw;
+                                }
+                            }
+
+                            const tw = session.canvas.width;
+                            const th = session.canvas.height;
+                            ctx.fillStyle = "#1e1f22";
+                            ctx.fillRect(0, 0, tw, th);
+
+                            // Contain full Discord screen cleanly with zero cropping
+                            const scale = Math.min(tw / iw, th / ih);
+                            const dw = Math.round(iw * scale);
+                            const dh = Math.round(ih * scale);
+                            const dx = Math.floor((tw - dw) * 0.5);
+                            const dy = Math.floor((th - dh) * 0.5);
+                            ctx.drawImage(img, dx, dy, dw, dh);
+                            session.lastFrameAt = Date.now();
+                        } catch (_) {}
+                        postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: String(sessionId) });
+                    };
+                    img.onerror = () => {
+                        if (session.active) {
+                            postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: String(sessionId) });
+                        }
+                    };
+                    img.src = dataUrl;
+                };
+
+                navigator.mediaDevices.getDisplayMedia = async function (constraints) {
+                    // Stop any previous stale session cleanly
+                    for (const existingId of Array.from(activeScreenSessions.keys())) {
+                        stopScreenSession(existingId);
+                    }
+
+                    const vw = Math.max(320, window.innerWidth || 1280);
+                    const vh = Math.max(320, window.innerHeight || 720);
+                    const isLandscape = vw >= vh;
+                    const aspect = vw / vh;
+                    let width = isLandscape ? 1280 : Math.max(540, Math.round(720 * aspect));
+                    let height = isLandscape ? Math.max(540, Math.round(1280 / aspect)) : 960;
+                    // Ensure even dimensions for H.264/VP8 WebRTC hardware encoders
+                    width = Math.max(320, Math.min(1280, width - (width % 2)));
+                    height = Math.max(320, Math.min(1280, height - (height % 2)));
+
+                    const canvas = document.createElement("canvas");
+                    canvas.width = width;
+                    canvas.height = height;
+                    const ctx = canvas.getContext("2d", { alpha: false });
+                    if (ctx) {
+                        ctx.fillStyle = "#1e1f22";
+                        ctx.fillRect(0, 0, width, height);
+                        // Paint subtle immediate placeholder pixel so WebRTC encoder starts on frame 0
+                        ctx.fillStyle = "#2b2d31";
+                        ctx.fillRect(0, 0, width, 2);
+                    }
+
+                    const fps = 30;
+                    const stream = typeof canvas.captureStream === "function"
+                        ? canvas.captureStream(fps)
+                        : null;
+                    if (!stream) {
+                        throw new Error("captureStream is not supported on this WebKit build");
+                    }
+
+                    const sessionId = "ss_" + (screenShareSeq++) + "_" + Date.now();
+                    const session = {
+                        id: sessionId,
+                        active: true,
+                        canvas,
+                        ctx,
+                        img: new Image(),
+                        audioCtx: null,
+                        lastFrameAt: 0,
+                        heartbeatTimer: null
+                    };
+
+                    // Keep WebRTC encoder alive with subtle repaint if frame pauses briefly
+                    session.heartbeatTimer = setInterval(() => {
+                        if (!session.active || !session.ctx) return;
+                        if (Date.now() - session.lastFrameAt > 400) {
+                            try {
+                                session.ctx.fillStyle = "#1e1f22";
+                                session.ctx.fillRect(0, 0, 1, 1);
+                            } catch (_) {}
+                        }
+                    }, 500);
+
+                    const videoTrack = stream.getVideoTracks()[0];
+                    if (videoTrack) {
+                        try {
+                            Object.defineProperty(videoTrack, "label", {
+                                configurable: true,
+                                get: () => "Pantalla completa · Discord PC"
+                            });
+                        } catch (_) {}
+
+                        const origGetSettings = typeof videoTrack.getSettings === "function"
+                            ? videoTrack.getSettings.bind(videoTrack)
+                            : () => ({});
+                        videoTrack.getSettings = () => Object.assign({}, origGetSettings(), {
+                            width: canvas.width,
+                            height: canvas.height,
+                            frameRate: 30,
+                            displaySurface: "monitor",
+                            cursor: "never"
+                        });
+
+                        const origStop = videoTrack.stop.bind(videoTrack);
+                        videoTrack.stop = function () {
+                            stopScreenSession(sessionId);
+                            return origStop();
+                        };
+                        videoTrack.addEventListener("ended", () => {
+                            stopScreenSession(sessionId);
+                        }, { once: true });
+                    }
+
+                    // If Discord requested stream audio, provide a valid silent WebAudio track so negotiation succeeds
+                    if (constraints && constraints.audio) {
+                        try {
+                            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                            if (AudioCtx) {
+                                const audioCtx = new AudioCtx();
+                                const dest = audioCtx.createMediaStreamDestination();
+                                const gain = audioCtx.createGain();
+                                gain.gain.value = 0.0;
+                                const osc = audioCtx.createOscillator();
+                                osc.connect(gain);
+                                gain.connect(dest);
+                                osc.start();
+                                session.audioCtx = audioCtx;
+                                const audioTrack = dest.stream.getAudioTracks()[0];
+                                if (audioTrack) {
+                                    stream.addTrack(audioTrack);
+                                }
+                            }
+                        } catch (_) {}
+                    }
+
+                    activeScreenSessions.set(sessionId, session);
+                    postNative(NATIVE_HANDLER, {
+                        type: "screenShareStart",
+                        sessionId: sessionId,
+                        width: width,
+                        height: height,
+                        fps: 15
+                    });
+
+                    return stream;
+                };
+            } catch (_) {}
 
             // 5. Desktop Notification API bridge -> UNUserNotificationCenter
             try {
@@ -751,22 +990,20 @@ enum DesktopIdentityScripts {
                 }
             }
 
-            // 9. Complete Crash-Proof Proxy-Wrapped window.DiscordNative Shim
-            if (ENABLE_FULL_DISCORD_NATIVE) {
-                // Prevent Windows Desktop Stable from stalling on /login waiting for a Chrome BrowserHandoff RPC server
-                try {
-                    localStorage.setItem("BrowserHandoffStore", "false");
-                } catch (_) {}
-            }
-            if (ENABLE_FULL_DISCORD_NATIVE && !window.DiscordNative) {
-                const ipcListeners = new Map();
-                const settingPrefix = "lander_dn_setting_";
-                const settingsCache = Object.assign({}, PERSISTED_SETTINGS && typeof PERSISTED_SETTINGS === "object" ? PERSISTED_SETTINGS : {});
-                const learnedWordsSent = new Set();
-                let nextPowerBlockerId = 1;
+            // 9. Real Equibop / Vesktop Runtime Bridge (WITHOUT window.DiscordNative!)
+            // CRITICAL: Just like real desktop Equibop / Vesktop, we intentionally do NOT define window.DiscordNative.
+            // Defining window.DiscordNative sets Discord's isWeb() = false, which disables DAVE E2EE on MediaEngineWebRTC
+            // (causing voice channels to loop "Autenticando" -> 4017 DAVE_DOWNGRADE_REFUSED) AND shows the red
+            // CORRUPT_INSTALLATION banner when Windows C++ discord_voice.node is absent.
+            // Without window.DiscordNative, Discord runs 100% real MediaEngineWebRTC + libdave WASM E2EE + Go Live
+            // Screen Share, while Equibop/Vesktop provides Desktop PC identity, Equicord (377+ plugins), Rich Presence,
+            // notifications, clipboard, file saving, and full-screen keyboard-free capture.
+            try {
+                localStorage.setItem("BrowserHandoffStore", "false");
+            } catch (_) {}
 
-                function wrapSafe(obj, allowNullKeys = []) {
-                    const allowSet = new Set(allowNullKeys);
+            if (!window.VesktopNative) {
+                function wrapSafe(obj) {
                     return new Proxy(obj, {
                         get(target, prop, receiver) {
                             if (prop in target) {
@@ -776,8 +1013,7 @@ enum DesktopIdentityScripts {
                                 typeof prop === "symbol" ||
                                 prop === "then" ||
                                 prop === "toJSON" ||
-                                prop === "$$typeof" ||
-                                allowSet.has(prop)
+                                prop === "$$typeof"
                             ) {
                                 return undefined;
                             }
@@ -786,419 +1022,60 @@ enum DesktopIdentityScripts {
                     });
                 }
 
-                const discordUtilsStub = wrapSafe(
-                    {
-                        isSystemDarkMode: () => true,
-                        shouldDisplayNotifications: () => true,
-                        getDiscordIsElevated: () => false,
-                        getGPUDriverVersions: async () => ({}),
-                        isWaylandGlobalShortcutsAvailable: () => false,
-                        canOpenWaylandPortalShortcutSettings: () => false,
-                        createDateFormatter: undefined,
-                        getPidFromWindowHandle: () => null,
-                        getWindowHandleFromPid: () => null,
-                        getExecutableFingerprintForProcess: (_pid, cb) => {
-                            if (typeof cb === "function") cb(null);
-                        },
-                        inputSetFocused: () => {},
-                        inputWatchAll: () => {},
-                        inputEventRegister: () => {},
-                        inputEventUnregister: () => {},
-                        setProcessPriority: () => {},
-                        nativePermssionHasAuthorization: (_type, cb) => {
-                            if (typeof cb === "function") cb(true);
-                        },
-                        isSystemServiceInstalled: async () => false,
-                        canSystemServiceBeInstalled: async () => false,
-                        initializeExitHook: () => {},
-                        initializeWERHandler: () => {},
-                        setGameCandidateOverrides: () => {}
-                    },
-                    ["createDateFormatter"]
-                );
-
-                function emitIpc(channel, ...args) {
-                    const set = ipcListeners.get(channel);
-                    if (!set) return;
-                    for (const fn of Array.from(set)) {
-                        try { fn({}, ...args); } catch (_) {}
-                    }
-                }
-
-                const dockBridge = wrapSafe({
-                    setBadge: (str) => {
-                        const parsed = parseInt(String(str || ""), 10);
-                        sendBadge(Number.isNaN(parsed) ? (str ? 1 : 0) : parsed);
-                    },
-                    bounce: async () => 0,
-                    cancelBounce: () => {}
-                });
-
-                const safeExposedModuleVersions = {
-                    discord_desktop_core: (MODULE_VERSIONS && MODULE_VERSIONS.discord_desktop_core) || DESKTOP_VERSION,
-                    discord_utils: (MODULE_VERSIONS && MODULE_VERSIONS.discord_utils) || DESKTOP_VERSION
-                };
-
-                const appBridge = wrapSafe({
-                    getVersion: () => DESKTOP_VERSION,
-                    getReleaseChannel: () => RELEASE_CHANNEL,
-                    getBuildNumber: () => 694427,
-                    // Do NOT advertise C++ discord_voice / discord_krisp .node modules so Discord immediately uses native iOS WebRTC
-                    getModuleVersions: () => Object.assign({}, safeExposedModuleVersions),
-                    getPath: () => "",
-                    getDefaultDoubleClickAction: async () => "Maximize",
-                    getOpenOnStart: async () => false,
-                    // CRITICAL: Discord 2026 calls .getPreferredSystemLanguages().then(...) at module boot
-                    getPreferredSystemLanguages: async () => Array.from(navigator.languages || ["en-US"]),
-                    getSystemUIDirection: () => "ltr",
-                    setBadgeCount: (count) => sendBadge(Number(count || 0)),
-                    dock: dockBridge,
-                    relaunch: () => postNative(NATIVE_HANDLER, { type: "relaunch" }),
-                    pauseFrameEvictor: () => {},
-                    unpauseFrameEvictor: () => {},
-                    registerUserInteractionHandler: () => () => {},
-                    isPhoenixInstalled: async () => false,
-                    canInstallPhoenix: async () => false,
-                    updatePhoenix: async () => undefined
-                });
-
-                const powerMonitorBridge = wrapSafe({
-                    on: () => {},
-                    off: () => {},
-                    removeAllListeners: () => {},
-                    getSystemIdleTimeMs: async () => 0
-                });
-
-                function readSettingSync(key, defaultValue) {
-                    const k = String(key);
-                    if (Object.prototype.hasOwnProperty.call(settingsCache, k)) {
-                        return settingsCache[k];
-                    }
-                    try {
-                        const raw = localStorage.getItem(settingPrefix + k);
-                        if (raw !== null) {
-                            const parsed = JSON.parse(raw);
-                            settingsCache[k] = parsed;
-                            return parsed;
-                        }
-                    } catch (_) {}
-                    return defaultValue;
-                }
-
-                window.DiscordNative = {
-                    isRenderer: true,
-                    process: {
-                        platform: "win32",
-                        arch: "x64",
-                        env: {}
-                    },
-                    os: {
-                        release: "10.0.22631",
-                        arch: "x64",
-                        appArch: "x64",
-                        systemVersion: "10.0.22631",
-                        buildRevision: 0
-                    },
-                    app: appBridge,
-                    remoteApp: appBridge,
-                    // CRITICAL: keep encryption unavailable so Discord stores tokens in normal localStorage
-                    safeStorage: {
-                        isEncryptionAvailable: () => false,
-                        encryptString: (s) => String(s),
-                        decryptString: (s) => String(s)
-                    },
-                    nativeModules: {
-                        canBootstrapNewUpdater: false,
-                        hasUpdater: false,
-                        requireModule: (name) => {
-                            if (name === "discord_utils") {
-                                return discordUtilsStub;
-                            }
-                            // CRITICAL: Error message MUST contain "Cannot find" (Node.js convention) because
-                            // Discord's gateway/zstd loader checks `e.message.includes("Cannot find")` before falling back.
-                            throw new Error("Cannot find module '" + String(name) + "'");
-                        },
-                        ensureModule: (name) => {
-                            if (name === "discord_utils") {
-                                return Promise.resolve();
-                            }
-                            return Promise.reject(new Error("Cannot find module '" + String(name) + "'"));
-                        }
-                    },
-                    features: wrapSafe({
-                        declareSupported: () => {},
-                        supports: (flag) => flag === "notifications"
-                    }),
-                    settings: wrapSafe({
-                        get: async (key, defaultValue) => readSettingSync(key, defaultValue),
-                        getSync: (key, defaultValue) => readSettingSync(key, defaultValue),
-                        set: async (key, value) => {
-                            const k = String(key);
-                            settingsCache[k] = value;
-                            try {
-                                localStorage.setItem(settingPrefix + k, JSON.stringify(value));
-                            } catch (_) {}
-                            postNative(NATIVE_HANDLER, {
-                                type: "settingSet",
-                                key: k,
-                                value: value === undefined ? null : value
-                            });
-                        }
-                    }),
-                    clipboard: wrapSafe({
-                        copy: async (text) => {
-                            postNative(NATIVE_HANDLER, { type: "clipboardCopy", text: String(text ?? "") });
-                        },
-                        copyImage: async (buffer, _filename) => {
-                            const b64 = bytesToBase64(buffer);
-                            if (b64) {
-                                postNative(NATIVE_HANDLER, { type: "clipboardCopyImage", base64: b64 });
-                            }
-                        },
-                        read: () => "",
-                        cut: () => {
-                            try { document.execCommand("cut"); } catch (_) {}
-                        },
-                        paste: () => {
-                            try { document.execCommand("paste"); } catch (_) {}
-                        },
-                        hasMixedContent: () => false
-                    }),
-                    fileManager: wrapSafe(
-                        {
-                            saveWithDialog: async (buffer, filename) => {
-                                const b64 = bytesToBase64(buffer);
-                                if (!b64) return null;
-                                postNative(NATIVE_HANDLER, {
-                                    type: "saveFile",
-                                    filename: String(filename || "download.bin"),
-                                    base64: b64
-                                });
-                                return "/Downloads";
-                            },
-                            saveWithDialog2: async (buffer, filename) => {
-                                const b64 = bytesToBase64(buffer);
-                                if (!b64) return { directory: "", canceledByUser: true };
-                                postNative(NATIVE_HANDLER, {
-                                    type: "saveFile",
-                                    filename: String(filename || "download.bin"),
-                                    base64: b64
-                                });
-                                return { directory: "/Downloads", canceledByUser: false };
-                            },
-                            showOpenDialog: async () => [],
-                            getModulePath: () => "",
-                            checkMLModelFilesExist: async () => false,
-                            cleanupUnusedMLModelFiles: async () => {},
-                            maybeDownloadMLModelFile: async () => false,
-                            stopMLModelDownloads: () => {},
-                            checkClipsFilesExist: async () => false,
-                            cleanupUnusedClipsFiles: async () => {},
-                            maybeDownloadClipsFile: async () => false,
-                            getClipsDataDirSync: () => "",
-                            getClipsSentryDirSync: () => "",
-                            maybeDownloadOpenH264: async () => false,
-                            cleanupUnusedOpenH264Files: async () => {},
-                            getOpenH264LibraryPathSync: () => null,
-                            readVoiceMessageRecording: null
-                        },
-                        ["readVoiceMessageRecording"]
-                    ),
-                    ipc: wrapSafe({
-                        on: (channel, listener) => {
-                            if (typeof listener !== "function") return;
-                            if (!ipcListeners.has(channel)) ipcListeners.set(channel, new Set());
-                            ipcListeners.get(channel).add(listener);
-                        },
-                        off: (channel, listener) => {
-                            ipcListeners.get(channel)?.delete(listener);
-                        },
-                        removeListener: (channel, listener) => {
-                            ipcListeners.get(channel)?.delete(listener);
-                        },
-                        once: (channel, listener) => {
-                            if (typeof listener !== "function") return;
-                            const wrapper = (...args) => {
-                                ipcListeners.get(channel)?.delete(wrapper);
-                                listener(...args);
-                            };
-                            if (!ipcListeners.has(channel)) ipcListeners.set(channel, new Set());
-                            ipcListeners.get(channel).add(wrapper);
-                        },
-                        send: (channel, ...args) => {
-                            if (channel === "APP_BADGE_SET" || channel === "DISCORD_APP_BADGE_SET") {
-                                const raw = Number(args[0] ?? 0);
-                                sendBadge(raw === -1 ? 1 : Math.max(0, raw));
-                            }
-                            emitIpc(channel, ...args);
-                        },
-                        invoke: async (_channel, ..._args) => undefined
-                    }),
-                    window: wrapSafe({
-                        USE_OSX_NATIVE_TRAFFIC_LIGHTS: false,
-                        setZoomFactor: (factor) => {
-                            const f = Number(factor);
-                            if (Number.isFinite(f) && f > 0) {
-                                postNative(NATIVE_HANDLER, { type: "setZoomFactor", factor: f });
-                            }
-                        },
-                        focus: () => {},
-                        blur: () => {},
-                        minimize: () => {},
-                        maximize: () => {},
-                        restore: () => {},
-                        fullscreen: () => {},
-                        close: () => {},
-                        isMinimized: async () => false,
-                        isMaximized: async () => true,
-                        setProgressBar: () => {},
-                        supportsPinToTaskbar: () => false,
-                        flashFrame: () => {},
-                        setAlwaysOnTop: () => {},
-                        isAlwaysOnTop: async () => false,
-                        showInactive: () => {},
-                        setMinimumSize: () => {},
-                        setBackgroundThrottling: () => {},
-                        setFocusable: () => {},
-                        setDevtoolsCallbacks: () => {},
-                        webContents: wrapSafe({
-                            setBackgroundThrottling: () => {}
+                const vesktopBridge = wrapSafe({
+                    app: wrapSafe({
+                        relaunch: () => postNative(NATIVE_HANDLER, { type: "relaunch" }),
+                        getVersion: () => "9.3.0",
+                        getGitHash: () => "equibop-ios-v9.3",
+                        isDevBuild: () => false,
+                        setBadgeCount: (count) => sendBadge(Number(count || 0)),
+                        supportsWindowsTransparency: () => false,
+                        getEnableHardwareAcceleration: () => true,
+                        isOutdated: async () => false,
+                        getPlatformSpoofInfo: () => ({
+                            spoofed: ENABLE_FULL_DISCORD_NATIVE,
+                            platform: "win32",
+                            arch: "x64"
                         })
                     }),
-                    powerSaveBlocker: wrapSafe({
-                        blockDisplaySleep: () => {
-                            postNative(NATIVE_HANDLER, { type: "powerSaveBlocker", enabled: true });
-                            return nextPowerBlockerId++;
-                        },
-                        unblockDisplaySleep: () => {
-                            postNative(NATIVE_HANDLER, { type: "powerSaveBlocker", enabled: false });
-                        },
-                        cleanupDisplaySleep: () => {
-                            postNative(NATIVE_HANDLER, { type: "powerSaveBlocker", enabled: false });
+                    clipboard: wrapSafe({
+                        copyImage: async (buffer, filename) => {
+                            const b64 = bytesToBase64(buffer);
+                            if (b64) {
+                                postNative(NATIVE_HANDLER, {
+                                    type: "clipboardCopyImage",
+                                    base64: b64,
+                                    filename: String(filename || "image.png")
+                                });
+                            }
                         }
                     }),
-                    powerMonitor: powerMonitorBridge,
-                    remotePowerMonitor: powerMonitorBridge,
-                    processUtils: wrapSafe({
-                        purgeMemory: () => {},
-                        flushCookies: async () => {},
-                        flushDNSCache: () => {},
-                        flushStorageData: async () => {},
-                        setCrashInformation: () => {},
-                        getCurrentCPUUsagePercent: () => 0,
-                        getCurrentMemoryUsageKB: () => 256000,
-                        getSystemInfo: async () => ({ electronGPUInfo: { gpuDevice: [] } }),
-                        getMainArgvSync: () => [],
-                        getLastCrash: async () => null,
-                        getCPUCoreCount: () => 6,
-                        getDiscordMemoryUsage: async () => ({}),
-                        getProcessUptime: () => Math.floor((typeof performance !== "undefined" && performance.now ? performance.now() : 0) / 1000)
-                    }),
-                    crashReporter: wrapSafe({
-                        updateCrashReporter: () => {},
-                        triggerJSException: () => {},
-                        getMetadata: () => ({})
-                    }),
-                    gpuSettings: wrapSafe({
-                        getEnableHardwareAcceleration: () => true,
-                        setEnableHardwareAcceleration: () => {},
-                        setChromiumSwitches: () => {}
-                    }),
-                    userDataCache: wrapSafe({
-                        getCached: async () => null,
-                        cacheUserData: () => {},
-                        deleteCache: () => {}
-                    }),
-                    thumbar: wrapSafe({
-                        setThumbarButtons: () => {}
-                    }),
-                    hardware: wrapSafe({
-                        getDisplayCount: async () => 1,
-                        getDeviceInfo: async () => ({ computerName: "Discord-PC", model: "PC", type: "desktop" })
-                    }),
-                    http: {
-                        makeChunkedRequest: null
-                    },
-                    spellCheck: wrapSafe({
-                        on: () => {},
-                        setLocale: async () => true,
-                        setLearnedWords: (words) => {
-                            try {
-                                const list = typeof words === "string"
-                                    ? [words]
-                                    : (words && typeof words[Symbol.iterator] === "function" ? Array.from(words) : []);
-                                for (const item of list) {
-                                    const word = String(item || "").trim();
-                                    if (!word || learnedWordsSent.has(word)) continue;
-                                    learnedWordsSent.add(word);
-                                    postNative(NATIVE_HANDLER, { type: "spellcheckLearn", word });
-                                }
-                            } catch (_) {}
-                        },
-                        replaceMisspelling: () => {},
-                        getAvailableDictionaries: () => Array.from(navigator.languages || ["en-US"])
-                    }),
-                    accessibility: wrapSafe({
-                        isAccessibilitySupportEnabled: () => false
-                    }),
-                    clips: wrapSafe({
-                        loadClipsDirectory: async () => [],
-                        deleteClip: async () => {},
-                        loadClip: async () => null,
-                        toggleRecording: () => {
-                            postNative(NATIVE_HANDLER, { type: "clipToggle" });
+                    win: wrapSafe({
+                        focus: () => {},
+                        close: () => {},
+                        minimize: () => {},
+                        maximize: () => {},
+                        setZoomFactor: (factor) => {
+                            postNative(NATIVE_HANDLER, { type: "setZoomFactor", factor: Number(factor || 1) });
                         }
-                    })
-                };
-
-                // 10. Equibop / Vesktop Native Runtime Bridge (Open-Source Desktop Client Port)
-                if (!window.VesktopNative) {
-                    const vesktopBridge = wrapSafe({
-                        app: wrapSafe({
-                            relaunch: () => postNative(NATIVE_HANDLER, { type: "relaunch" }),
-                            getVersion: () => "9.0.0",
-                            getGitHash: () => "equibop-ios-v9",
-                            isDevBuild: () => false,
-                            setBadgeCount: (count) => sendBadge(Number(count || 0)),
-                            supportsWindowsTransparency: () => false,
-                            getEnableHardwareAcceleration: () => true,
-                            isOutdated: async () => false,
-                            getPlatformSpoofInfo: () => ({
-                                spoofed: true,
-                                platform: "win32",
-                                arch: "x64"
-                            })
-                        }),
-                        clipboard: wrapSafe({
-                            copyImage: async (buffer, filename) => {
-                                const b64 = bytesToBase64(buffer);
-                                if (b64) {
-                                    postNative(NATIVE_HANDLER, { type: "clipboardCopyImage", base64: b64, filename: String(filename || "image.png") });
-                                }
-                            }
-                        }),
-                        win: wrapSafe({
-                            focus: () => {},
-                            close: () => {},
-                            minimize: () => {},
-                            maximize: () => {},
-                            setZoomFactor: (factor) => {
-                                postNative(NATIVE_HANDLER, { type: "setZoomFactor", factor: Number(factor || 1) });
-                            }
-                        }),
-                        voice: wrapSafe({
-                            hasWebRTC: () => true,
-                            engine: "WebRTC.xcframework M159 + Rust Krisp DSP"
-                        }),
-                        arrpc: wrapSafe({
-                            enabled: true,
-                            endpoint: "ws://127.0.0.1:6463"
-                        }),
-                        nativeFetch: window.__landerNativeFetch
-                    });
-                    window.VesktopNative = vesktopBridge;
-                    window.EquibopNative = vesktopBridge;
-                }
+                    }),
+                    voice: wrapSafe({
+                        hasWebRTC: () => true,
+                        hasDAVE: () => true,
+                        engine: "WebRTC + DAVE E2EE + WebRTC.xcframework M159 + Rust Krisp DSP"
+                    }),
+                    screenShare: wrapSafe({
+                        supported: () => true,
+                        keyboardHidden: () => true
+                    }),
+                    arrpc: wrapSafe({
+                        enabled: true,
+                        endpoint: "ws://127.0.0.1:6463"
+                    }),
+                    nativeFetch: window.__landerNativeFetch
+                });
+                window.VesktopNative = vesktopBridge;
+                window.EquibopNative = vesktopBridge;
             }
         })();
         """##
@@ -1495,28 +1372,61 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             }
 
-            // 5. Auto-hide false-positive "Corrupt installation" banner (appears on Desktop when WebRTC replaces Windows C++ discord_voice.node)
+            // 5. Belt-and-suspenders guard for corrupt-install banners (article 115004307527 / 360045138571)
             function hideCorruptInstallBanner() {
                 try {
-                    const notices = document.querySelectorAll("[class*='notice_'], [class*='Notice_'], [role='alert']");
-                    for (const el of notices) {
-                        if (el.dataset && el.dataset.landerHiddenCorrupt === "1") continue;
-                        const txt = (el.textContent || "").toLowerCase();
-                        const hasCorruptLink = Boolean(
-                            el.querySelector("a[href*='360045138571'], a[href*='corrupt'], a[href*='reinstall']")
-                        );
-                        const isCorruptText =
-                            txt.includes("corrupt") ||
-                            txt.includes("corrupta") ||
-                            txt.includes("dañada") ||
-                            (txt.includes("instalación") && txt.includes("arreglar")) ||
-                            (txt.includes("installation") && txt.includes("fix"));
-                        if (hasCorruptLink || isCorruptText) {
-                            el.style.setProperty("display", "none", "important");
-                            if (el.dataset) el.dataset.landerHiddenCorrupt = "1";
+                    const links = document.querySelectorAll(
+                        "a[href*='115004307527'], a[href*='360045138571'], a[href*='corrupt']"
+                    );
+                    for (const link of links) {
+                        let node = link;
+                        for (let depth = 0; depth < 6 && node && node.parentElement; depth++) {
+                            const cls = typeof node.className === "string" ? node.className.toLowerCase() : "";
+                            if (
+                                cls.includes("notice") ||
+                                cls.includes("banner") ||
+                                cls.includes("status") ||
+                                node.getAttribute("role") === "alert"
+                            ) {
+                                node.style.setProperty("display", "none", "important");
+                                break;
+                            }
+                            node = node.parentElement;
                         }
                     }
                 } catch (_) {}
+            }
+
+            // 6. Prevent iOS keyboard focus from scrolling/cropping the virtual PC monitor viewport
+            let keyboardScrollLockTimer = null;
+            function lockViewportScrollIfDesktopFit() {
+                try {
+                    if (window.__landerAllowScroll) return;
+                    if (window.scrollX !== 0 || window.scrollY !== 0) {
+                        window.scrollTo(0, 0);
+                    }
+                    if (document.documentElement) {
+                        document.documentElement.scrollTop = 0;
+                        document.documentElement.scrollLeft = 0;
+                    }
+                    if (document.body) {
+                        document.body.scrollTop = 0;
+                        document.body.scrollLeft = 0;
+                    }
+                } catch (_) {}
+            }
+
+            document.addEventListener("focusin", () => {
+                lockViewportScrollIfDesktopFit();
+                if (keyboardScrollLockTimer) clearTimeout(keyboardScrollLockTimer);
+                keyboardScrollLockTimer = setTimeout(lockViewportScrollIfDesktopFit, 80);
+                setTimeout(lockViewportScrollIfDesktopFit, 260);
+            }, true);
+
+            window.addEventListener("scroll", lockViewportScrollIfDesktopFit, { passive: true });
+            if (window.visualViewport) {
+                window.visualViewport.addEventListener("resize", lockViewportScrollIfDesktopFit);
+                window.visualViewport.addEventListener("scroll", lockViewportScrollIfDesktopFit);
             }
 
             function bootUX() {
@@ -1524,6 +1434,7 @@ enum DesktopIdentityScripts {
                 installDesktopCSS();
                 attachAppReadyDetector();
                 hideCorruptInstallBanner();
+                lockViewportScrollIfDesktopFit();
 
                 if (document.documentElement) {
                     new MutationObserver(ensureDesktopPlatformClass).observe(document.documentElement, {
@@ -1540,7 +1451,7 @@ enum DesktopIdentityScripts {
                         bannerTimer = setTimeout(() => {
                             bannerTimer = null;
                             hideCorruptInstallBanner();
-                        }, 120);
+                        }, 160);
                     }).observe(mountTarget, { childList: true, subtree: true });
                 }
             }
@@ -1581,10 +1492,12 @@ enum DesktopIdentityScripts {
         let z = String(format: "%.4f", locale: posix, min(max(cssZoom, 0.04), 1.0))
         let scrollMode = allowScroll ? "auto" : "hidden"
         let useCssZoom = cssZoom < 0.999 ? "true" : "false"
+        let allowScrollJS = allowScroll ? "true" : "false"
 
         return """
         (() => {
             "use strict";
+            window.__landerAllowScroll = \(allowScrollJS);
             const root = document.documentElement;
             const body = document.body;
             if (!root) return;
@@ -1596,6 +1509,9 @@ enum DesktopIdentityScripts {
             root.style.setProperty("overflow", "\(scrollMode)", "important");
             if (body) {
                 body.style.setProperty("overflow", "\(scrollMode)", "important");
+            }
+            if (!\(allowScrollJS)) {
+                try { window.scrollTo(0, 0); } catch (_) {}
             }
         })();
         """

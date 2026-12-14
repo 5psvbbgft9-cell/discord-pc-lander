@@ -95,7 +95,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v9.2 EQUIBOP")
+                                Text("v9.3 EQUIBOP")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -349,7 +349,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Identidad PC & Zoom 1%–500%")
                 } footer: {
-                    Text("Motor Rust ARM64 + 11 módulos nativos. Abre este panel en cualquier momento desde la barra flotante arrastrable, tocando con 3 dedos, doble toque con 2 dedos o agitando el iPhone.")
+                    Text("Motor Rust ARM64 + Voz DAVE E2EE + Transmisión sin teclado. Toca la pantalla 3 veces con 3 dedos para mostrar u ocultar la barra de zoom, o agita el iPhone para abrir este panel.")
                 }
                 .listRowBackground(discordSurface)
 
@@ -524,7 +524,7 @@ struct ControlCenterSheet: View {
                                 .foregroundColor(clipsModule.isRecording ? discordRed : discordBlurple)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(clipsModule.isRecording ? "Detener Clip (\(formattedClipDuration))" : "Grabar Clip de pantalla (ReplayKit)")
+                                Text(clipsModule.isRecording ? "Detener Clip (\(formattedClipDuration))" : "Grabar Clip pantalla completa (sin teclado)")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(clipsModule.isRecording ? discordRed : .white)
 
@@ -672,7 +672,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v9.0 · Equibop iOS Port (Rust ARM64 + WebRTC M159 + Equicord)")
+                    Text("Discord PC by lander v9.3 · Equibop iOS Port (Voz DAVE + Transmisión + Rust ARM64)")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

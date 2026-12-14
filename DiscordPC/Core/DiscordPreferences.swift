@@ -208,6 +208,7 @@ final class DiscordPreferences: ObservableObject {
         static let rpcState = "v7.rpcState"
         static let rpcActivityType = "v7.rpcActivityType"
         static let migratedV90Equibop = "v90.migratedEquibopPort"
+        static let migratedV93CleanPill = "v93.migratedCleanPill"
     }
 
     @Published var releaseChannel: DiscordReleaseChannel {
@@ -392,22 +393,30 @@ final class DiscordPreferences: ObservableObject {
         self.orientationMode = OrientationMode(rawValue: savedOrientation) ?? .auto
 
         let needsV9Migration = !defaults.bool(forKey: Keys.migratedV90Equibop)
+        let needsV93CleanPillMigration = !defaults.bool(forKey: Keys.migratedV93CleanPill)
 
         self.fullDesktopNativeShim = defaults.object(forKey: Keys.fullDesktopNativeShim) as? Bool ?? true
         if needsV9Migration {
             self.equicordEnabled = true
             self.showDesktopTitlebar = false
-            self.showFloatingControlPill = true
+            self.showFloatingControlPill = false
             self.soundEffectsEnabled = false
             defaults.set(true, forKey: Keys.equicordEnabled)
             defaults.set(false, forKey: Keys.showDesktopTitlebar)
-            defaults.set(true, forKey: Keys.showFloatingControlPill)
+            defaults.set(false, forKey: Keys.showFloatingControlPill)
             defaults.set(false, forKey: Keys.soundEffectsEnabled)
             defaults.set(true, forKey: Keys.migratedV90Equibop)
+            defaults.set(true, forKey: Keys.migratedV93CleanPill)
         } else {
             self.equicordEnabled = defaults.object(forKey: Keys.equicordEnabled) as? Bool ?? true
             self.showDesktopTitlebar = defaults.object(forKey: Keys.showDesktopTitlebar) as? Bool ?? false
-            self.showFloatingControlPill = defaults.object(forKey: Keys.showFloatingControlPill) as? Bool ?? true
+            if needsV93CleanPillMigration {
+                self.showFloatingControlPill = false
+                defaults.set(false, forKey: Keys.showFloatingControlPill)
+                defaults.set(true, forKey: Keys.migratedV93CleanPill)
+            } else {
+                self.showFloatingControlPill = defaults.object(forKey: Keys.showFloatingControlPill) as? Bool ?? false
+            }
             self.soundEffectsEnabled = defaults.object(forKey: Keys.soundEffectsEnabled) as? Bool ?? false
         }
         self.showOverlayHUD = defaults.object(forKey: Keys.showOverlayHUD) as? Bool ?? false
@@ -444,7 +453,7 @@ final class DiscordPreferences: ObservableObject {
         equicordEnabled = true
         showDesktopTitlebar = false
         showOverlayHUD = false
-        showFloatingControlPill = true
+        showFloatingControlPill = false
         callAudioMode = .voiceChat
         krispEnabled = true
         krispNoiseGateDB = -45.0

@@ -27,6 +27,7 @@ final class DesktopWebController: ObservableObject {
     @Published var effectiveDesktopHeight: Int = 740
     @Published var activeURLString: String = DiscordPreferences.shared.releaseChannel.appURL.absoluteString
     @Published var popupWebView: WKWebView? = nil
+    @Published var isScreenSharing: Bool = false
 
     fileprivate weak var containerView: DesktopContainerView?
     fileprivate var pendingDeepLinkURL: URL?
@@ -217,7 +218,7 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 
 // MARK: - DesktopContainerView
 
-final class DesktopContainerView: UIView {
+final class DesktopContainerView: UIView, UIScrollViewDelegate {
     let webView: WKWebView
 
     var scaleMode: ScaleMode = .auto {
@@ -256,14 +257,77 @@ final class DesktopContainerView: UIView {
         clipsToBounds = true
 
         // Use explicit virtual-monitor bounds + center + CGAffineTransform instead of AutoLayout
-        // so WKWebView renders genuine high-resolution PC viewports (1280px, 1920px, 2560px, 4K).
+        // so WKWebView renders genuine high-resolution PC viewports (1280px, 1920px, 2560px, 4K)
+        // and NEVER shrinks or crops when the iOS keyboard opens.
         webView.translatesAutoresizingMaskIntoConstraints = true
         webView.autoresizingMask = []
+        webView.scrollView.delegate = self
         addSubview(webView)
+        installKeyboardAntiCropObservers()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    private func installKeyboardAntiCropObservers() {
+        let nc = NotificationCenter.default
+        let names: [Notification.Name] = [
+            UIResponder.keyboardWillShowNotification,
+            UIResponder.keyboardDidShowNotification,
+            UIResponder.keyboardWillChangeFrameNotification,
+            UIResponder.keyboardWillHideNotification
+        ]
+        for name in names {
+            nc.addObserver(
+                self,
+                selector: #selector(handleKeyboardNotification),
+                name: name,
+                object: nil
+            )
+        }
+    }
+
+    @objc private func handleKeyboardNotification(_ notification: Notification) {
+        lockScrollForKeyboard()
+    }
+
+    func lockScrollForKeyboard() {
+        let sv = webView.scrollView
+        sv.contentInset = .zero
+        sv.scrollIndicatorInsets = .zero
+        sv.verticalScrollIndicatorInsets = .zero
+        sv.horizontalScrollIndicatorInsets = .zero
+
+        if lastAppliedZoom <= 1.001 {
+            if sv.contentOffset != .zero {
+                sv.setContentOffset(.zero, animated: false)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lastAppliedZoom <= 1.001 else { return }
+                let scroll = self.webView.scrollView
+                scroll.contentInset = .zero
+                scroll.scrollIndicatorInsets = .zero
+                if scroll.contentOffset != .zero {
+                    scroll.setContentOffset(.zero, animated: false)
+                }
+            }
+        }
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if lastAppliedZoom <= 1.001 {
+            if scrollView.contentInset != .zero {
+                scrollView.contentInset = .zero
+            }
+            if scrollView.contentOffset != .zero {
+                scrollView.contentOffset = .zero
+            }
+        }
     }
 
     override var canBecomeFirstResponder: Bool {
@@ -513,9 +577,14 @@ struct DesktopWebView: UIViewRepresentable {
     let equicordEnabled: Bool
     let fullDesktopNativeShim: Bool
     let onOpenControls: () -> Void
+    let onToggleZoomPill: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(controller: controller, onOpenControls: onOpenControls)
+        Coordinator(
+            controller: controller,
+            onOpenControls: onOpenControls,
+            onToggleZoomPill: onToggleZoomPill
+        )
     }
 
     func makeUIView(context: Context) -> DesktopContainerView {
@@ -596,29 +665,18 @@ struct DesktopWebView: UIViewRepresentable {
         container.scaleMode = scaleMode
         container.customZoom = customZoom
 
-        // Attach unblockable multi-touch gestures to the outer container (not just WKWebView)
-        // so Discord JS can NEVER swallow or lock out the Zoom/Controls panel after loading.
-        let threeFingerTap = UITapGestureRecognizer(
+        // Summon/hide the Zoom & Controls bar ONLY via 3 taps with 3 fingers (3 dedos × 3 toques),
+        // keeping the top of Discord PC 100% clean during normal use and full-screen streams.
+        let threeFingerTripleTap = UITapGestureRecognizer(
             target: context.coordinator,
-            action: #selector(Coordinator.handleThreeFingerTap)
+            action: #selector(Coordinator.handleThreeFingerTripleTap)
         )
-        threeFingerTap.numberOfTouchesRequired = 3
-        threeFingerTap.numberOfTapsRequired = 1
-        threeFingerTap.cancelsTouchesInView = false
-        threeFingerTap.delaysTouchesBegan = false
-        threeFingerTap.delegate = context.coordinator
-        container.addGestureRecognizer(threeFingerTap)
-
-        let twoFingerDoubleTap = UITapGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleThreeFingerTap)
-        )
-        twoFingerDoubleTap.numberOfTouchesRequired = 2
-        twoFingerDoubleTap.numberOfTapsRequired = 2
-        twoFingerDoubleTap.cancelsTouchesInView = false
-        twoFingerDoubleTap.delaysTouchesBegan = false
-        twoFingerDoubleTap.delegate = context.coordinator
-        container.addGestureRecognizer(twoFingerDoubleTap)
+        threeFingerTripleTap.numberOfTouchesRequired = 3
+        threeFingerTripleTap.numberOfTapsRequired = 3
+        threeFingerTripleTap.cancelsTouchesInView = false
+        threeFingerTripleTap.delaysTouchesBegan = false
+        threeFingerTripleTap.delegate = context.coordinator
+        container.addGestureRecognizer(threeFingerTripleTap)
 
         let capturedController = controller
         let capturedOpenControls = onOpenControls
@@ -671,6 +729,7 @@ struct DesktopWebView: UIViewRepresentable {
         controller.containerView = container
         context.coordinator.mainWebView = webView
         context.coordinator.anchorView = container
+        DiscordClipsModule.shared.attachWebView(webView)
 
         if let pendingURL = controller.pendingDeepLinkURL {
             controller.pendingDeepLinkURL = nil
@@ -703,10 +762,13 @@ struct DesktopWebView: UIViewRepresentable {
         controller.containerView = uiView
         context.coordinator.mainWebView = uiView.webView
         context.coordinator.anchorView = uiView
+        DiscordClipsModule.shared.attachWebView(uiView.webView)
     }
 
     static func dismantleUIView(_ uiView: DesktopContainerView, coordinator: Coordinator) {
         coordinator.cancelRevealFallback()
+        coordinator.stopScreenShareCapture(sessionId: nil)
+        DiscordClipsModule.shared.attachWebView(nil)
         let contentController = uiView.webView.configuration.userContentController
         contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.nativeBridgeHandlerName)
         contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.audioStateHandlerName)
@@ -731,6 +793,7 @@ struct DesktopWebView: UIViewRepresentable {
     {
         let controller: DesktopWebController
         let onOpenControls: () -> Void
+        let onToggleZoomPill: () -> Void
 
         weak var mainWebView: WKWebView?
         weak var anchorView: UIView?
@@ -741,9 +804,22 @@ struct DesktopWebView: UIViewRepresentable {
         private var recentProcessCrashDates: [Date] = []
         private var revealFallbackTask: Task<Void, Never>?
 
-        init(controller: DesktopWebController, onOpenControls: @escaping () -> Void) {
+        // Full-Screen Keyboard-Free Go Live Screen Share Capture State
+        private var activeScreenShareSessionId: String? = nil
+        private var screenShareTargetWidth: Int = 960
+        private var screenShareFrameIntervalNs: UInt64 = 66_000_000
+        private var screenShareTask: Task<Void, Never>? = nil
+        private var screenShareAwaitingAck: Bool = false
+        private var screenShareLastPushAt: CFAbsoluteTime = 0
+
+        init(
+            controller: DesktopWebController,
+            onOpenControls: @escaping () -> Void,
+            onToggleZoomPill: @escaping () -> Void
+        ) {
             self.controller = controller
             self.onOpenControls = onOpenControls
+            self.onToggleZoomPill = onToggleZoomPill
         }
 
         func cancelRevealFallback() {
@@ -764,11 +840,112 @@ struct DesktopWebView: UIViewRepresentable {
             }
         }
 
+        // MARK: Full-Screen Keyboard-Free Go Live Screen Share Engine
+
+        func startScreenShareCapture(sessionId: String, width: Int, fps: Int) {
+            stopScreenShareCapture(sessionId: nil)
+
+            activeScreenShareSessionId = sessionId
+            screenShareTargetWidth = max(480, min(960, width))
+            let clampedFps = max(8, min(20, fps))
+            screenShareFrameIntervalNs = UInt64(1_000_000_000 / clampedFps)
+            screenShareAwaitingAck = false
+            screenShareLastPushAt = 0
+            controller.isScreenSharing = true
+            UIApplication.shared.isIdleTimerDisabled = true
+
+            screenShareTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    guard let self,
+                          let currentId = self.activeScreenShareSessionId,
+                          currentId == sessionId,
+                          let webView = self.mainWebView else {
+                        break
+                    }
+
+                    // Adaptive backpressure: wait for JS canvas draw ack (with 450ms watchdog)
+                    if self.screenShareAwaitingAck && (CFAbsoluteTimeGetCurrent() - self.screenShareLastPushAt) < 0.45 {
+                        try? await Task.sleep(nanoseconds: 16_000_000)
+                        continue
+                    }
+
+                    let tickStart = CFAbsoluteTimeGetCurrent()
+                    let config = WKSnapshotConfiguration()
+                    config.afterScreenUpdates = false
+                    config.snapshotWidth = NSNumber(value: self.screenShareTargetWidth)
+
+                    // WKWebView.takeSnapshot captures ONLY the full virtual PC monitor from GPU compositor:
+                    // UIRemoteKeyboardWindow (iOS keyboard) and floating SwiftUI HUD overlays are 100% excluded!
+                    let snapshotImage: UIImage? = await withCheckedContinuation { continuation in
+                        webView.takeSnapshot(with: config) { image, _ in
+                            continuation.resume(returning: image)
+                        }
+                    }
+
+                    if Task.isCancelled || self.activeScreenShareSessionId != sessionId {
+                        break
+                    }
+
+                    if let image = snapshotImage {
+                        let base64JPEG: String? = await withCheckedContinuation { continuation in
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                if let data = image.jpegData(compressionQuality: 0.56), !data.isEmpty {
+                                    continuation.resume(returning: data.base64EncodedString())
+                                } else {
+                                    continuation.resume(returning: nil)
+                                }
+                            }
+                        }
+
+                        if Task.isCancelled || self.activeScreenShareSessionId != sessionId {
+                            break
+                        }
+
+                        if let b64 = base64JPEG {
+                            self.screenShareAwaitingAck = true
+                            self.screenShareLastPushAt = CFAbsoluteTimeGetCurrent()
+                            let encodedSession = Self.jsonEncodedString(sessionId)
+                            let js = "window.__landerPushScreenFrame&&window.__landerPushScreenFrame(\(encodedSession),'data:image/jpeg;base64,\(b64)');"
+                            webView.evaluateJavaScript(js, completionHandler: nil)
+                        }
+                    }
+
+                    let elapsedNs = UInt64(max(0.0, (CFAbsoluteTimeGetCurrent() - tickStart) * 1_000_000_000))
+                    if elapsedNs < self.screenShareFrameIntervalNs {
+                        try? await Task.sleep(nanoseconds: self.screenShareFrameIntervalNs - elapsedNs)
+                    } else {
+                        await Task.yield()
+                    }
+                }
+            }
+        }
+
+        func handleScreenShareAck(sessionId: String) {
+            if activeScreenShareSessionId == sessionId {
+                screenShareAwaitingAck = false
+            }
+        }
+
+        func stopScreenShareCapture(sessionId: String?) {
+            if let sessionId, activeScreenShareSessionId != sessionId {
+                return
+            }
+            screenShareTask?.cancel()
+            screenShareTask = nil
+            activeScreenShareSessionId = nil
+            screenShareAwaitingAck = false
+            if controller.isScreenSharing {
+                controller.isScreenSharing = false
+            }
+            UIApplication.shared.isIdleTimerDisabled =
+                DiscordPreferences.shared.keepScreenAwake || DiscordClipsModule.shared.isRecording
+        }
+
         // MARK: Gesture Handling
 
-        @objc func handleThreeFingerTap() {
+        @objc func handleThreeFingerTripleTap() {
             DiscordUtilsModule.shared.triggerContextMenuHaptic()
-            onOpenControls()
+            onToggleZoomPill()
         }
 
         func gestureRecognizer(
@@ -897,7 +1074,24 @@ struct DesktopWebView: UIViewRepresentable {
                 let enabled = (body["enabled"] as? NSNumber)?.boolValue ?? false
                 UIApplication.shared.isIdleTimerDisabled = enabled || DiscordPreferences.shared.keepScreenAwake
 
+            case "screenShareStart":
+                if let sessionId = body["sessionId"] as? String, !sessionId.isEmpty {
+                    let width = (body["width"] as? NSNumber)?.intValue ?? 960
+                    let fps = (body["fps"] as? NSNumber)?.intValue ?? 15
+                    startScreenShareCapture(sessionId: sessionId, width: width, fps: fps)
+                }
+
+            case "screenShareAck":
+                if let sessionId = body["sessionId"] as? String {
+                    handleScreenShareAck(sessionId: sessionId)
+                }
+
+            case "screenShareStop":
+                let sessionId = body["sessionId"] as? String
+                stopScreenShareCapture(sessionId: sessionId)
+
             case "relaunch":
+                stopScreenShareCapture(sessionId: nil)
                 controller.reload()
 
             default:
@@ -1228,6 +1422,7 @@ struct DesktopWebView: UIViewRepresentable {
             }
 
             cancelRevealFallback()
+            stopScreenShareCapture(sessionId: nil)
             let now = Date()
             recentProcessCrashDates = recentProcessCrashDates.filter { now.timeIntervalSince($0) < 30 }
             recentProcessCrashDates.append(now)

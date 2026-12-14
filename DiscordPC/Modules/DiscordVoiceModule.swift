@@ -463,15 +463,6 @@ final class DiscordVoiceModule: ObservableObject {
                         mode: self.activeMode,
                         speakerPreferred: self.activeSpeakerPreferred
                     )
-                case .categoryChange:
-                    let session = AVAudioSession.sharedInstance()
-                    let expectedMode: AVAudioSession.Mode = (self.activeMode == .rawMeasurement) ? .measurement : .voiceChat
-                    if session.category != .playAndRecord || session.mode != expectedMode {
-                        self.applyCallSession(
-                            mode: self.activeMode,
-                            speakerPreferred: self.activeSpeakerPreferred
-                        )
-                    }
                 default:
                     break
                 }

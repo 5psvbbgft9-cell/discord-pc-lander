@@ -88,11 +88,16 @@ struct ContentView: View {
                     fullDesktopNativeShim: preferences.fullDesktopNativeShim,
                     onOpenControls: {
                         openControlsSheet()
+                    },
+                    onToggleZoomPill: {
+                        toggleFloatingZoomPill()
                     }
                 )
                 .id(webViewIdentity)
                 .ignoresSafeArea(.container, edges: [.bottom, .horizontal])
+                .ignoresSafeArea(.keyboard, edges: .all)
             }
+            .ignoresSafeArea(.keyboard, edges: .all)
 
             if controller.isLoading && controller.loadError == nil {
                 DesktopLaunchSplash(
@@ -128,10 +133,12 @@ struct ContentView: View {
                     .zIndex(9999)
             }
         }
+        .ignoresSafeArea(.keyboard, edges: .all)
         .animation(.easeOut(duration: 0.15), value: controller.isLoading)
         .animation(.easeInOut(duration: 0.2), value: controller.loadError != nil)
         .animation(.easeInOut(duration: 0.18), value: preferences.showOverlayHUD)
         .animation(.spring(response: 0.24, dampingFraction: 0.85), value: showQuickZoomBar)
+        .animation(.spring(response: 0.24, dampingFraction: 0.85), value: preferences.showFloatingControlPill)
         .preferredColorScheme(.dark)
         .statusBarHidden(false)
         .onReceive(NotificationCenter.default.publisher(for: .discordDeepLinkReceived)) { notification in
@@ -467,6 +474,18 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Abrir centro de control completo")
+
+                    Button {
+                        toggleFloatingZoomPill()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white.opacity(0.8))
+                            .frame(width: 22, height: 24)
+                            .background(Circle().fill(Color.white.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Ocultar barra de zoom (toca 3 veces con 3 dedos para volver a mostrar)")
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 5)
@@ -609,6 +628,17 @@ struct ContentView: View {
         showQuickZoomBar = false
         showControls = true
     }
+
+    private func toggleFloatingZoomPill() {
+        DiscordUtilsModule.shared.triggerLightHaptic()
+        if preferences.showFloatingControlPill {
+            showQuickZoomBar = false
+            preferences.showFloatingControlPill = false
+        } else {
+            pillOffset = .zero
+            preferences.showFloatingControlPill = true
+        }
+    }
 }
 
 // MARK: - DesktopLaunchSplash
@@ -624,8 +654,8 @@ private struct DesktopLaunchSplash: View {
 
     private var subtitleText: String {
         let base = fullDesktopNativeShim
-            ? "Equibop iOS Port v9.0 · Rust Core + WebRTC M159"
-            : "Discord PC v9.0 · Modo Compatibilidad"
+            ? "Equibop iOS Port v9.3 · Voz DAVE + Transmisión"
+            : "Discord PC v9.3 · Modo Compatibilidad"
         return equicordEnabled ? "\(base) · Equicord" : base
     }
 

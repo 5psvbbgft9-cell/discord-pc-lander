@@ -1,35 +1,56 @@
+import AVFoundation
 import Combine
+import CoreGraphics
+import CoreMedia
+import CoreVideo
 import Foundation
-import ReplayKit
+import Photos
 import UIKit
+import WebKit
 
+/// Full-screen, keyboard-free Discord PC Clip Recorder.
+/// Captures frames directly from WKWebView's GPU compositor via `takeSnapshot`,
+/// so the iOS keyboard (UIRemoteKeyboardWindow) and floating zoom pill NEVER appear in recordings,
+/// and the recorded clip always stays 100% full-screen even while typing.
 @MainActor
 final class DiscordClipsModule: NSObject, ObservableObject {
     static let shared = DiscordClipsModule()
 
     @Published private(set) var isRecording: Bool = false
     @Published private(set) var recordingSeconds: Int = 0
-    @Published private(set) var lastStatusMessage: String = "Listo para grabar clips"
+    @Published private(set) var lastStatusMessage: String = "Listo para grabar clips (sin teclado)"
 
+    private weak var targetWebView: WKWebView?
     private var durationTask: Task<Void, Never>?
+    private var captureTask: Task<Void, Never>?
+    private var writerQueue = DispatchQueue(label: "com.lander.discordpc.clips.writer", qos: .userInitiated)
+
+    private var assetWriter: AVAssetWriter?
+    private var videoInput: AVAssetWriterInput?
+    private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var outputURL: URL?
+    private var videoWidth: Int = 1280
+    private var videoHeight: Int = 720
+    private var recordingStartTime: CFAbsoluteTime = 0
+    private var lastPresentationPts: CMTime = .invalid
+    private var isStopping: Bool = false
 
     private override init() {
         super.init()
     }
 
-    func registerModule() {
-        let available = RPScreenRecorder.shared().isAvailable
-        let status: DiscordModuleStatus = isRecording ? .active : (available ? .standby : .unavailable)
-        if !available && !isRecording {
-            lastStatusMessage = "ReplayKit no disponible en este dispositivo"
-        }
+    func attachWebView(_ webView: WKWebView?) {
+        targetWebView = webView
+    }
 
+    func registerModule() {
+        let status: DiscordModuleStatus = isRecording ? .active : .standby
         DiscordModuleRegistry.shared.register(
             DiscordModuleInfo(
                 id: "discord_clips",
-                displayName: "Discord Clips & Capture",
+                displayName: "Discord Clips & Full-Screen Capture",
                 windowsBinary: "discord_clips.node",
-                iosFramework: "ReplayKit",
+                iosFramework: "AVAssetWriter H.264 + WKWebView GPU Compositor (Sin Teclado)",
                 version: "1.0.9256",
                 status: status,
                 detail: lastStatusMessage
@@ -46,89 +67,320 @@ final class DiscordClipsModule: NSObject, ObservableObject {
     }
 
     func startRecording() {
-        guard !isRecording else { return }
-
-        let recorder = RPScreenRecorder.shared()
-        guard recorder.isAvailable else {
-            lastStatusMessage = "ReplayKit no disponible en este dispositivo"
-            syncRegistry(status: .unavailable)
+        guard !isRecording, !isStopping else { return }
+        guard let webView = targetWebView else {
+            lastStatusMessage = "Espera a que cargue Discord PC para grabar"
+            syncRegistry(status: .standby)
             return
         }
 
-        recorder.isMicrophoneEnabled = true
-        lastStatusMessage = "Iniciando grabación..."
-        syncRegistry(status: .standby)
+        let bounds = webView.bounds.size
+        let isLandscape = bounds.width >= bounds.height
+        let rawW: Double = isLandscape ? 1280.0 : 720.0
+        let aspect = max(0.4, min(2.6, Double(bounds.width / max(bounds.height, 1.0))))
+        let rawH: Double = isLandscape ? (rawW / aspect) : (rawW / aspect)
+        let evenW = max(320, min(1280, Int(rawW) - (Int(rawW) % 2)))
+        let evenH = max(320, min(1280, Int(rawH) - (Int(rawH) % 2)))
 
-        Self.startReplayKitRecording()
+        let clipsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DiscordClips", isDirectory: true)
+        try? FileManager.default.createDirectory(at: clipsDir, withIntermediateDirectories: true)
+
+        let fileName = "DiscordPC-Clip-\(Int(Date().timeIntervalSince1970)).mp4"
+        let fileURL = clipsDir.appendingPathComponent(fileName)
+        try? FileManager.default.removeItem(at: fileURL)
+
+        do {
+            let writer = try AVAssetWriter(outputURL: fileURL, fileType: .mp4)
+            let videoSettings: [String: Any] = [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: evenW,
+                AVVideoHeightKey: evenH,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: 3_200_000,
+                    AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                    AVVideoMaxKeyFrameIntervalKey: 30
+                ]
+            ]
+            let input = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+            input.expectsMediaDataInRealTime = true
+
+            let sourceAttrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: evenW,
+                kCVPixelBufferHeightKey as String: evenH,
+                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+                kCVPixelBufferCGImageCompatibilityKey as String: true
+            ]
+            let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+                assetWriterInput: input,
+                sourcePixelBufferAttributes: sourceAttrs
+            )
+
+            guard writer.canAdd(input) else {
+                lastStatusMessage = "No se pudo inicializar el codificador H.264"
+                syncRegistry(status: .standby)
+                return
+            }
+            writer.add(input)
+            guard writer.startWriting() else {
+                lastStatusMessage = "Error al iniciar escritura: \(writer.error?.localizedDescription ?? "desconocido")"
+                syncRegistry(status: .standby)
+                return
+            }
+            writer.startSession(atSourceTime: .zero)
+
+            self.assetWriter = writer
+            self.videoInput = input
+            self.pixelBufferAdaptor = adaptor
+            self.outputURL = fileURL
+            self.videoWidth = evenW
+            self.videoHeight = evenH
+            self.recordingStartTime = CFAbsoluteTimeGetCurrent()
+            self.lastPresentationPts = .invalid
+            self.isRecording = true
+            self.recordingSeconds = 0
+            self.lastStatusMessage = "Grabando pantalla completa sin teclado (00:00)"
+            UIApplication.shared.isIdleTimerDisabled = true
+            syncRegistry(status: .active)
+
+            startDurationCounter()
+            startCaptureLoop()
+        } catch {
+            lastStatusMessage = "Error al iniciar clip: \(error.localizedDescription)"
+            syncRegistry(status: .standby)
+        }
     }
 
     func stopRecording() {
-        let recorder = RPScreenRecorder.shared()
-        guard isRecording || recorder.isRecording else { return }
-
-        stopDurationCounter()
-        lastStatusMessage = "Finalizando clip..."
-
-        Self.stopReplayKitRecording()
-    }
-
-    private func handleStartRecordingResult(error: Error?) {
-        if let error {
-            isRecording = false
-            recordingSeconds = 0
-            lastStatusMessage = "Error al iniciar clip: \(error.localizedDescription)"
-            syncRegistry(status: .standby)
-            return
-        }
-
-        isRecording = true
-        recordingSeconds = 0
-        lastStatusMessage = "Grabando clip (00:00)"
-        syncRegistry(status: .active)
-        startDurationCounter()
-    }
-
-    private func handleStopRecordingResult(previewController: RPPreviewViewController?, error: Error?) {
+        guard isRecording, !isStopping else { return }
+        isStopping = true
         isRecording = false
-        recordingSeconds = 0
+        stopDurationCounter()
+        captureTask?.cancel()
+        captureTask = nil
+        lastStatusMessage = "Guardando clip MP4..."
+        syncRegistry(status: .standby)
 
-        if let error {
-            lastStatusMessage = "Error al guardar clip: \(error.localizedDescription)"
-            syncRegistry(status: .standby)
-            return
+        let writer = assetWriter
+        let input = videoInput
+        let savedURL = outputURL
+        assetWriter = nil
+        videoInput = nil
+        pixelBufferAdaptor = nil
+        outputURL = nil
+
+        UIApplication.shared.isIdleTimerDisabled = DiscordPreferences.shared.keepScreenAwake
+
+        writerQueue.async { [weak self] in
+            input?.markAsFinished()
+            guard let writer else {
+                Task { @MainActor [weak self] in
+                    self?.isStopping = false
+                    self?.lastStatusMessage = "Grabación finalizada"
+                    self?.syncRegistry(status: .standby)
+                }
+                return
+            }
+            writer.finishWriting {
+                let status = writer.status
+                let errDesc = writer.error?.localizedDescription
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isStopping = false
+                    self.recordingSeconds = 0
+                    if status == .completed, let savedURL {
+                        self.lastStatusMessage = "Clip sin teclado listo (\(savedURL.lastPathComponent))"
+                        self.syncRegistry(status: .standby)
+                        self.presentSavedClipOptions(url: savedURL)
+                    } else {
+                        self.lastStatusMessage = "Error al finalizar clip: \(errDesc ?? "cancelado")"
+                        self.syncRegistry(status: .standby)
+                    }
+                }
+            }
         }
+    }
 
-        if let previewController {
-            lastStatusMessage = "Vista previa de clip lista"
-            syncRegistry(status: .standby)
-            presentPreviewController(previewController)
+    private func startCaptureLoop() {
+        captureTask?.cancel()
+        let targetWidth = videoWidth
+        let targetHeight = videoHeight
+        let startTime = recordingStartTime
+
+        captureTask = Task { @MainActor [weak self] in
+            let frameIntervalNs: UInt64 = 66_000_000 // ~15 FPS smooth full-screen clip
+            while !Task.isCancelled {
+                guard let self, self.isRecording, let webView = self.targetWebView else { break }
+                let tickStart = CFAbsoluteTimeGetCurrent()
+
+                let config = WKSnapshotConfiguration()
+                config.afterScreenUpdates = false
+                config.snapshotWidth = NSNumber(value: targetWidth)
+
+                let snapshot: UIImage? = await withCheckedContinuation { continuation in
+                    webView.takeSnapshot(with: config) { image, _ in
+                        continuation.resume(returning: image)
+                    }
+                }
+
+                if Task.isCancelled || !self.isRecording { break }
+
+                if let cgImage = snapshot?.cgImage,
+                   let input = self.videoInput,
+                   let adaptor = self.pixelBufferAdaptor {
+                    let elapsed = max(0.0, CFAbsoluteTimeGetCurrent() - startTime)
+                    let pts = CMTime(seconds: elapsed, preferredTimescale: 600)
+                    let prevPts = self.lastPresentationPts
+                    if !prevPts.isValid || CMTimeCompare(pts, prevPts) > 0 {
+                        self.lastPresentationPts = pts
+                        self.writerQueue.async {
+                            guard input.isReadyForMoreMediaData else { return }
+                            if let buffer = Self.makePixelBuffer(
+                                from: cgImage,
+                                width: targetWidth,
+                                height: targetHeight,
+                                pool: adaptor.pixelBufferPool
+                            ) {
+                                adaptor.append(buffer, withPresentationTime: pts)
+                            }
+                        }
+                    }
+                }
+
+                let spentNs = UInt64(max(0.0, (CFAbsoluteTimeGetCurrent() - tickStart) * 1_000_000_000))
+                if spentNs < frameIntervalNs {
+                    try? await Task.sleep(nanoseconds: frameIntervalNs - spentNs)
+                } else {
+                    await Task.yield()
+                }
+            }
+        }
+    }
+
+    private nonisolated static func makePixelBuffer(
+        from cgImage: CGImage,
+        width: Int,
+        height: Int,
+        pool: CVPixelBufferPool?
+    ) -> CVPixelBuffer? {
+        var pixelBuffer: CVPixelBuffer?
+        let status: CVReturn
+        if let pool {
+            status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
         } else {
-            lastStatusMessage = "Grabación finalizada"
-            syncRegistry(status: .standby)
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true
+            ]
+            status = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                width,
+                height,
+                kCVPixelFormatType_32BGRA,
+                attrs as CFDictionary,
+                &pixelBuffer
+            )
         }
+
+        guard status == kCVReturnSuccess, let buffer = pixelBuffer else {
+            return nil
+        }
+
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(buffer) else {
+            return nil
+        }
+
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+
+        guard let context = CGContext(
+            data: baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        // Fill Discord dark background
+        context.setFillColor(red: 30.0 / 255.0, green: 31.0 / 255.0, blue: 34.0 / 255.0, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let imgW = CGFloat(max(1, cgImage.width))
+        let imgH = CGFloat(max(1, cgImage.height))
+        let targetW = CGFloat(width)
+        let targetH = CGFloat(height)
+        let scale = min(targetW / imgW, targetH / imgH)
+        let drawW = imgW * scale
+        let drawH = imgH * scale
+        let drawX = (targetW - drawW) * 0.5
+        let drawY = (targetH - drawH) * 0.5
+
+        context.interpolationQuality = .medium
+        context.draw(cgImage, in: CGRect(x: drawX, y: drawY, width: drawW, height: drawH))
+        return buffer
     }
 
-    private nonisolated static func startReplayKitRecording() {
-        RPScreenRecorder.shared().startRecording { error in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    DiscordClipsModule.shared.handleStartRecordingResult(error: error)
-                }
-            }
-        }
-    }
+    private func presentSavedClipOptions(url: URL) {
+        guard let presenter = Self.topMostViewController() else { return }
 
-    private nonisolated static func stopReplayKitRecording() {
-        RPScreenRecorder.shared().stopRecording { previewController, error in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    DiscordClipsModule.shared.handleStopRecordingResult(
-                        previewController: previewController,
-                        error: error
-                    )
+        let sheet = UIAlertController(
+            title: "Clip de Discord PC grabado",
+            message: "Video grabado en pantalla completa sin teclado.",
+            preferredStyle: .actionSheet
+        )
+        sheet.overrideUserInterfaceStyle = .dark
+
+        sheet.addAction(UIAlertAction(title: "Guardar en Fotos", style: .default) { [weak self] _ in
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { auth in
+                guard auth == .authorized || auth == .limited else {
+                    Task { @MainActor [weak self] in
+                        self?.lastStatusMessage = "Permiso de Fotos denegado"
+                        self?.syncRegistry(status: .standby)
+                    }
+                    return
+                }
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                }) { success, error in
+                    Task { @MainActor [weak self] in
+                        if success {
+                            self?.lastStatusMessage = "Clip guardado en Fotos"
+                        } else {
+                            self?.lastStatusMessage = "Error al guardar: \(error?.localizedDescription ?? "desconocido")"
+                        }
+                        self?.syncRegistry(status: .standby)
+                    }
                 }
             }
+        })
+
+        sheet.addAction(UIAlertAction(title: "Compartir / Enviar", style: .default) { _ in
+            DiscordMediaModule.shared.presentShareSheet(for: url, from: presenter.view)
+        })
+
+        sheet.addAction(UIAlertAction(title: "Cerrar", style: .cancel))
+
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(
+                x: presenter.view.bounds.midX,
+                y: presenter.view.bounds.midY,
+                width: 1,
+                height: 1
+            )
+            popover.permittedArrowDirections = []
         }
+
+        presenter.present(sheet, animated: true)
     }
 
     private func startDurationCounter() {
@@ -138,7 +390,7 @@ final class DiscordClipsModule: NSObject, ObservableObject {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled, let self, self.isRecording else { break }
                 self.recordingSeconds += 1
-                self.lastStatusMessage = "Grabando clip (\(Self.formatDuration(self.recordingSeconds)))"
+                self.lastStatusMessage = "Grabando sin teclado (\(Self.formatDuration(self.recordingSeconds)))"
                 self.syncRegistry(status: .active)
             }
         }
@@ -147,29 +399,6 @@ final class DiscordClipsModule: NSObject, ObservableObject {
     private func stopDurationCounter() {
         durationTask?.cancel()
         durationTask = nil
-    }
-
-    private func presentPreviewController(_ previewController: RPPreviewViewController) {
-        guard let topController = Self.topMostViewController() else {
-            lastStatusMessage = "No se encontró ventana activa para mostrar el clip"
-            syncRegistry(status: .standby)
-            return
-        }
-
-        previewController.previewControllerDelegate = self
-        previewController.modalPresentationStyle = .fullScreen
-        if let popover = previewController.popoverPresentationController {
-            popover.sourceView = topController.view
-            popover.sourceRect = CGRect(
-                x: topController.view.bounds.midX,
-                y: topController.view.bounds.midY,
-                width: 1,
-                height: 1
-            )
-            popover.permittedArrowDirections = []
-        }
-
-        topController.present(previewController, animated: true)
     }
 
     private func syncRegistry(status: DiscordModuleStatus) {
@@ -201,32 +430,5 @@ final class DiscordClipsModule: NSObject, ObservableObject {
             top = presented
         }
         return top
-    }
-}
-
-extension DiscordClipsModule: RPPreviewViewControllerDelegate {
-    nonisolated func previewControllerDidFinish(_ previewController: RPPreviewViewController) {
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                previewController.dismiss(animated: true)
-                DiscordClipsModule.shared.lastStatusMessage = "Listo para grabar clips"
-                DiscordClipsModule.shared.syncRegistry(status: .standby)
-            }
-        }
-    }
-
-    nonisolated func previewController(
-        _ previewController: RPPreviewViewController,
-        didFinishWithActivityTypes activityTypes: Set<String>
-    ) {
-        let savedToPhotos = activityTypes.contains(UIActivity.ActivityType.saveToCameraRoll.rawValue)
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                if savedToPhotos {
-                    DiscordClipsModule.shared.lastStatusMessage = "Clip guardado en Fotos"
-                    DiscordClipsModule.shared.syncRegistry(status: .standby)
-                }
-            }
-        }
     }
 }
