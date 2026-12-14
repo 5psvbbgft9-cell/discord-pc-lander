@@ -4,14 +4,13 @@ import WebKit
 struct ContentView: View {
     @StateObject private var controller = DesktopWebController()
     @ObservedObject private var preferences: DiscordPreferences
-    @ObservedObject private var clipsModule: DiscordClipsModule
-    @ObservedObject private var voiceModule: DiscordVoiceModule
 
     @State private var webViewRevision: Int = 0
     @State private var showControls: Bool = false
     @State private var showQuickZoomBar: Bool = false
     @State private var pillOffset: CGSize = .zero
     @GestureState private var pillDragDelta: CGSize = .zero
+    @State private var modalDragOffset: CGFloat = 0
 
     private let discordDarkBG = Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255)
     private let discordSurface = Color(red: 43 / 255, green: 45 / 255, blue: 49 / 255)
@@ -29,8 +28,6 @@ struct ContentView: View {
     @MainActor
     init() {
         self._preferences = ObservedObject(wrappedValue: DiscordPreferences.shared)
-        self._clipsModule = ObservedObject(wrappedValue: DiscordClipsModule.shared)
-        self._voiceModule = ObservedObject(wrappedValue: DiscordVoiceModule.shared)
     }
 
     private var webViewIdentity: String {
@@ -46,12 +43,6 @@ struct ContentView: View {
                 }
             }
         )
-    }
-
-    private var formattedClipSeconds: String {
-        let mins = clipsModule.recordingSeconds / 60
-        let secs = clipsModule.recordingSeconds % 60
-        return String(format: "%02d:%02d", mins, secs)
     }
 
     private var liveZoomBinding: Binding<Double> {
@@ -119,19 +110,35 @@ struct ContentView: View {
             }
 
             if preferences.showOverlayHUD && !controller.isLoading && controller.loadError == nil {
-                DiscordOverlayHUDView(
-                    controller: controller,
-                    onOpenControls: {
-                        openControlsSheet()
-                    }
-                )
+                SecureStealthOverlay(passThroughTransparent: true) {
+                    DiscordOverlayHUDView(
+                        controller: controller,
+                        onOpenControls: {
+                            openControlsSheet()
+                        }
+                    )
+                }
+                .ignoresSafeArea()
                 .transition(.opacity)
                 .zIndex(40)
             }
 
             if preferences.showFloatingControlPill {
-                floatingControlPillOverlay
-                    .zIndex(9999)
+                SecureStealthOverlay(passThroughTransparent: true) {
+                    floatingControlPillOverlay
+                }
+                .ignoresSafeArea()
+                .transition(.opacity)
+                .zIndex(9999)
+            }
+
+            if showControls {
+                SecureStealthOverlay(passThroughTransparent: false) {
+                    stealthControlCenterModal
+                }
+                .ignoresSafeArea()
+                .transition(.opacity)
+                .zIndex(10000)
             }
         }
         .ignoresSafeArea(.keyboard, edges: .all)
@@ -140,6 +147,7 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.18), value: preferences.showOverlayHUD)
         .animation(.spring(response: 0.24, dampingFraction: 0.85), value: showQuickZoomBar)
         .animation(.spring(response: 0.24, dampingFraction: 0.85), value: preferences.showFloatingControlPill)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: showControls)
         .preferredColorScheme(.dark)
         .statusBarHidden(false)
         .onReceive(NotificationCenter.default.publisher(for: .discordDeepLinkReceived)) { notification in
@@ -162,17 +170,6 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordDeviceDidShake)) { _ in
             openControlsSheet()
-        }
-        .sheet(isPresented: $showControls) {
-            ControlCenterSheet(
-                preferences: preferences,
-                controller: controller,
-                onRequireWebViewReload: {
-                    webViewRevision += 1
-                }
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: popupSheetPresented) {
             if let popup = controller.popupWebView {
@@ -208,97 +205,12 @@ struct ContentView: View {
     // MARK: - Windows Discord PC Titlebar (Authentic — □ × Caption Controls)
 
     private var windowsDesktopTitlebar: some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Text("Discord")
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                    .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
-
-                if voiceModule.isCallActive {
-                    HStack(spacing: 3) {
-                        Circle()
-                            .fill(discordGreen)
-                            .frame(width: 6, height: 6)
-                        Text("Yeti X")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundColor(discordGreen)
-                    }
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(discordGreen.opacity(0.14)))
-                }
-
-                if controller.isStreamStealthActive {
-                    HStack(spacing: 3) {
-                        Image(systemName: "eye.slash.fill")
-                            .font(.system(size: 8, weight: .bold))
-                        Text("STREAM")
-                            .font(.system(size: 8, weight: .heavy, design: .monospaced))
-                    }
-                    .foregroundColor(discordBlurple)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(discordBlurple.opacity(0.16)))
-                }
-            }
+        HStack(spacing: 0) {
+            Text("Discord")
+                .font(.system(size: 12, weight: .bold, design: .rounded))
+                .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
             Spacer(minLength: 4)
-
-            // Compact quick utility triggers (Zoom, Hook visibility, Control Center)
-            HStack(spacing: 4) {
-                Button {
-                    toggleFloatingZoomPill()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "display")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text("\(activeZoomPercent)%")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    }
-                    .foregroundColor(preferences.showFloatingControlPill ? .white : Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(preferences.showFloatingControlPill ? discordBlurple.opacity(0.75) : Color.white.opacity(0.06))
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Mostrar u ocultar barra de zoom y resolución")
-
-                if preferences.hookEnabled {
-                    Button {
-                        DiscordUtilsModule.shared.triggerLightHaptic()
-                        preferences.hookVisible.toggle()
-                    } label: {
-                        Image(systemName: preferences.hookVisible ? "waveform" : "waveform.slash")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(preferences.hookVisible ? discordGreen : Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
-                            .frame(width: 24, height: 20)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.white.opacity(0.06))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Mostrar u ocultar panel del Audio Hook")
-                }
-
-                Button {
-                    openControlsSheet()
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255))
-                        .frame(width: 24, height: 20)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.white.opacity(0.06))
-                        )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Abrir centro de control de Discord PC")
-            }
 
             // Authentic Windows PC Caption Buttons (—  □  ×)
             HStack(spacing: 0) {
@@ -354,6 +266,75 @@ struct ContentView: View {
             Rectangle()
                 .fill(Color.white.opacity(0.05))
                 .frame(height: 0.75)
+        }
+    }
+
+    // MARK: - Hardware-Invisible Control Center Modal
+
+    private var stealthControlCenterModal: some View {
+        GeometryReader { geo in
+            let maxCardWidth = max(0, min(geo.size.width - 16, 560))
+            let maxCardHeight = max(0, min(geo.size.height - max(geo.safeAreaInsets.top, 24) - 24, 760))
+
+            ZStack(alignment: .bottom) {
+                Color.black.opacity(0.62)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        closeControlsSheet()
+                    }
+
+                VStack(spacing: 0) {
+                    // Drag handle bar
+                    VStack(spacing: 0) {
+                        Capsule(style: .continuous)
+                            .fill(Color.white.opacity(0.28))
+                            .frame(width: 40, height: 4)
+                            .padding(.top, 9)
+                            .padding(.bottom, 6)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .background(discordDarkBG)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 6)
+                            .onChanged { value in
+                                modalDragOffset = max(0, value.translation.height)
+                            }
+                            .onEnded { value in
+                                if value.translation.height > 90 || value.predictedEndTranslation.height > 180 {
+                                    closeControlsSheet()
+                                } else {
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                        modalDragOffset = 0
+                                    }
+                                }
+                            }
+                    )
+
+                    ControlCenterSheet(
+                        preferences: preferences,
+                        controller: controller,
+                        onRequireWebViewReload: {
+                            webViewRevision += 1
+                        },
+                        onClose: {
+                            closeControlsSheet()
+                        }
+                    )
+                }
+                .frame(width: maxCardWidth, height: maxCardHeight)
+                .background(discordDarkBG)
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.65), radius: 28, x: 0, y: 12)
+                .offset(y: modalDragOffset)
+                .padding(.bottom, max(geo.safeAreaInsets.bottom, 10))
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -439,33 +420,29 @@ struct ContentView: View {
         VStack(alignment: .trailing, spacing: 8) {
             HStack {
                 Spacer()
-                StreamProofWrapper(isProtected: preferences.streamProofMode) {
-                    floatingPillBody
-                }
-                .fixedSize()
-                .offset(
-                    x: pillOffset.width + pillDragDelta.width,
-                    y: pillOffset.height + pillDragDelta.height
-                )
-                .gesture(
-                    DragGesture(minimumDistance: 6)
-                        .updating($pillDragDelta) { value, state, _ in
-                            state = value.translation
-                        }
-                        .onEnded { value in
-                            pillOffset.width += value.translation.width
-                            pillOffset.height += value.translation.height
-                        }
-                )
+                floatingPillBody
+                    .fixedSize()
+                    .offset(
+                        x: pillOffset.width + pillDragDelta.width,
+                        y: pillOffset.height + pillDragDelta.height
+                    )
+                    .gesture(
+                        DragGesture(minimumDistance: 6)
+                            .updating($pillDragDelta) { value, state, _ in
+                                state = value.translation
+                            }
+                            .onEnded { value in
+                                pillOffset.width += value.translation.width
+                                pillOffset.height += value.translation.height
+                            }
+                    )
             }
 
             if showQuickZoomBar {
-                StreamProofWrapper(isProtected: preferences.streamProofMode) {
-                    quickZoomCardBody
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 340)
-                .transition(.move(edge: .top).combined(with: .opacity))
+                quickZoomCardBody
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 340)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             Spacer()
@@ -660,7 +637,14 @@ struct ContentView: View {
     private func openControlsSheet() {
         DiscordUtilsModule.shared.triggerLightHaptic()
         showQuickZoomBar = false
+        modalDragOffset = 0
         showControls = true
+    }
+
+    private func closeControlsSheet() {
+        DiscordUtilsModule.shared.triggerLightHaptic()
+        modalDragOffset = 0
+        showControls = false
     }
 
     private func toggleFloatingZoomPill() {
@@ -688,8 +672,8 @@ private struct DesktopLaunchSplash: View {
 
     private var subtitleText: String {
         let base = fullDesktopNativeShim
-            ? "Equibop iOS v9.5 · Voice x10b + Yeti X + Modo Stream"
-            : "Discord PC v9.5 · Modo Compatibilidad"
+            ? "Equibop iOS v9.6 · Stealth UI + Voice x10b + Yeti X"
+            : "Discord PC v9.6 · Modo Compatibilidad"
         return equicordEnabled ? "\(base) · Equicord" : base
     }
 
@@ -757,69 +741,5 @@ private struct DesktopLaunchSplash: View {
                 isPulsing = true
             }
         }
-    }
-}
-
-// MARK: - Hardware Stream-Proof Overlay Container (Invisible on iOS Screen Recording & AirPlay)
-
-private struct StreamProofWrapper<Content: View>: UIViewRepresentable {
-    let isProtected: Bool
-    @ViewBuilder let content: () -> Content
-
-    @MainActor
-    final class Coordinator {
-        let textField = UITextField()
-        let hostingController: UIHostingController<Content>
-
-        init(rootView: Content) {
-            self.hostingController = UIHostingController(rootView: rootView)
-            self.hostingController.view.backgroundColor = .clear
-            self.hostingController.sizingOptions = [.intrinsicContentSize]
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(rootView: content())
-    }
-
-    func makeUIView(context: Context) -> UIView {
-        let tf = context.coordinator.textField
-        // Toggle secure entry ON first so UIKit materializes the protected canvas layer even if isProtected starts false
-        tf.isSecureTextEntry = true
-        tf.backgroundColor = .clear
-        tf.isUserInteractionEnabled = true
-
-        let secureCanvas = tf.subviews.first ?? tf
-        tf.isSecureTextEntry = isProtected
-        secureCanvas.isUserInteractionEnabled = true
-        secureCanvas.backgroundColor = .clear
-        secureCanvas.subviews.forEach { $0.removeFromSuperview() }
-
-        let hostView = context.coordinator.hostingController.view!
-        hostView.translatesAutoresizingMaskIntoConstraints = false
-        secureCanvas.addSubview(hostView)
-
-        NSLayoutConstraint.activate([
-            hostView.topAnchor.constraint(equalTo: secureCanvas.topAnchor),
-            hostView.bottomAnchor.constraint(equalTo: secureCanvas.bottomAnchor),
-            hostView.leadingAnchor.constraint(equalTo: secureCanvas.leadingAnchor),
-            hostView.trailingAnchor.constraint(equalTo: secureCanvas.trailingAnchor)
-        ])
-
-        return secureCanvas
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.textField.isSecureTextEntry = isProtected
-        context.coordinator.hostingController.rootView = content()
-        context.coordinator.hostingController.view.invalidateIntrinsicContentSize()
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIView, context: Context) -> CGSize? {
-        let target = CGSize(
-            width: proposal.width ?? UIView.layoutFittingExpandedSize.width,
-            height: proposal.height ?? UIView.layoutFittingExpandedSize.height
-        )
-        return context.coordinator.hostingController.sizeThatFits(in: target)
     }
 }

@@ -2,9 +2,10 @@ use serde::Serialize;
 
 pub const MIN_ZOOM: f64 = 0.01; // 1%
 pub const MAX_ZOOM: f64 = 5.00; // 500%
-// Use native WKWebView.pageZoom (0.25..5.0) on a 1:1 screen-sized WebView frame to cut Retina GPU
-// VRAM by ~5x-6x (stopping iOS Jetsam reloads) while delegating ultra-wide zooms (<25%) to CSS zoom.
-const WK_MIN_PAGE_ZOOM: f64 = 0.25;
+// For zoom <= 1.0, page_zoom represents the UIKit CGAffineTransform scale (>= 0.40 to keep
+// Retina backing-store VRAM compact and prevent iOS Jetsam reloads) while delegating ultra-wide
+// zooms (<40%) to CSS zoom. For zoom > 1.0, native WKWebView.pageZoom scales up to 500% with scroll.
+const WK_MIN_NATIVE_SCALE: f64 = 0.40;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,17 +58,20 @@ pub fn compute_zoom(
         1.0
     };
 
-    // Keep native UIKit virtual canvas scale >= 0.45 so iOS Retina backing-store textures stay compact
-    // and never trigger Jetsam OOM kills; below 45% combine native 0.45 scale with lightweight CSS zoom.
-    let (page_zoom, css_zoom) = if zoom < WK_MIN_PAGE_ZOOM {
-        (WK_MIN_PAGE_ZOOM, (zoom / WK_MIN_PAGE_ZOOM).clamp(0.02, 1.0))
+    let (page_zoom, css_zoom, allow_scroll) = if zoom > 1.001 {
+        (zoom, 1.0, true)
+    } else if zoom < WK_MIN_NATIVE_SCALE {
+        (
+            WK_MIN_NATIVE_SCALE,
+            (zoom / WK_MIN_NATIVE_SCALE).clamp(0.025, 1.0),
+            false,
+        )
     } else {
-        (zoom, 1.0)
+        (zoom, 1.0, false)
     };
 
     let effective_width = (safe_width / zoom).round().clamp(64.0, 40000.0) as i32;
     let percent = (zoom * 100.0).round().clamp(1.0, 500.0) as i32;
-    let allow_scroll = zoom > 1.02;
 
     ZoomComputation {
         zoom,

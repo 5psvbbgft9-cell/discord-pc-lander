@@ -10,12 +10,14 @@ struct ControlCenterSheet: View {
     @ObservedObject private var moduleRegistry: DiscordModuleRegistry
 
     let onRequireWebViewReload: () -> Void
+    let onClose: () -> Void
 
     @MainActor
     init(
         preferences: DiscordPreferences,
         controller: DesktopWebController,
-        onRequireWebViewReload: @escaping () -> Void
+        onRequireWebViewReload: @escaping () -> Void,
+        onClose: @escaping () -> Void = {}
     ) {
         self._preferences = ObservedObject(wrappedValue: preferences)
         self._controller = ObservedObject(wrappedValue: controller)
@@ -25,6 +27,7 @@ struct ControlCenterSheet: View {
         self._equicordManager = ObservedObject(wrappedValue: DiscordUpdaterModule.shared)
         self._moduleRegistry = ObservedObject(wrappedValue: DiscordModuleRegistry.shared)
         self.onRequireWebViewReload = onRequireWebViewReload
+        self.onClose = onClose
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -43,10 +46,9 @@ struct ControlCenterSheet: View {
     private let discordRed = Color(red: 242 / 255, green: 63 / 255, blue: 66 / 255)
     private let zoomPresets: [Int] = [25, 35, 45, 60, 75, 100, 150, 250, 500]
     private let monitorPresets: [(label: String, width: Double)] = [
-        ("HD 720p", 1280),
-        ("Full HD", 1920),
-        ("2K QHD", 2560),
-        ("4K UHD", 3400)
+        ("HD 1280", 1280),
+        ("1080p", 1920),
+        ("2K", 2560)
     ]
 
     private var liveZoomBinding: Binding<Double> {
@@ -75,10 +77,15 @@ struct ControlCenterSheet: View {
         return String(format: "%02d:%02d", mins, secs)
     }
 
+    private func closeSheet() {
+        onClose()
+        dismiss()
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                // MARK: Header v9.0 Equibop iOS Port (Rust Core + WebRTC M159)
+                // MARK: Header v9.6 Stealth + Rust Core + WebRTC M159
                 Section {
                     HStack(spacing: 12) {
                         ZStack {
@@ -95,7 +102,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v9.5 Hook")
+                                Text("v9.6 Stealth")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -131,55 +138,62 @@ struct ControlCenterSheet: View {
                 }
                 .listRowBackground(discordSurface)
 
-                // MARK: Identidad PC & Zoom 1%-500%
+                // MARK: Zoom PC (1% – 500%)
                 Section {
-                    HStack {
-                        Text("Identidad activa")
-                            .foregroundColor(.white.opacity(0.85))
-                        Spacer()
-                        identityBadgeView
-                    }
-
-                    Toggle("Modo DiscordNative completo", isOn: $preferences.fullDesktopNativeShim)
-                        .tint(discordBlurple)
-
-                    Picker("Canal de lanzamiento", selection: $preferences.releaseChannel) {
-                        ForEach(DiscordReleaseChannel.allCases) { channel in
-                            Text(channel.title).tag(channel)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    HStack {
-                        Text("Servidor activo")
-                            .foregroundColor(.white.opacity(0.8))
-                        Spacer()
-                        Text(preferences.releaseChannel.appURL.host ?? "discord.com")
-                            .font(.system(.footnote, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    }
-
-                    Picker("Escala de escritorio", selection: $preferences.scaleMode) {
-                        ForEach(ScaleMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("Monitor Virtual y Zoom (1% – 500%)")
+                            Text("Zoom actual")
                                 .font(.subheadline)
                                 .fontWeight(.semibold)
+                                .foregroundColor(.white)
                             Spacer()
-                            Text("\(controller.effectiveDesktopWidth)×\(controller.effectiveDesktopHeight) · \(Int(round(liveZoomBinding.wrappedValue * 100)))%")
+                            Text("\(Int(round(liveZoomBinding.wrappedValue * 100)))% · \(controller.effectiveDesktopWidth)×\(controller.effectiveDesktopHeight)")
                                 .font(.system(.footnote, design: .monospaced))
+                                .fontWeight(.bold)
                                 .foregroundColor(discordGreen)
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                DiscordUtilsModule.shared.triggerLightHaptic()
+                                let next = min(max(liveZoomBinding.wrappedValue - 0.05, 0.01), 5.00)
+                                preferences.scaleMode = .custom
+                                preferences.customZoom = next
+                                controller.applyZoom()
+                            } label: {
+                                Text("-5%")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 6)
+                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(discordDarkBG))
+                            }
+                            .buttonStyle(.plain)
+
+                            Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01)
+                                .tint(discordBlurple)
+
+                            Button {
+                                DiscordUtilsModule.shared.triggerLightHaptic()
+                                let next = min(max(liveZoomBinding.wrappedValue + 0.05, 0.01), 5.00)
+                                preferences.scaleMode = .custom
+                                preferences.customZoom = next
+                                controller.applyZoom()
+                            } label: {
+                                Text("+5%")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 6)
+                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(discordDarkBG))
+                            }
+                            .buttonStyle(.plain)
                         }
 
                         HStack(spacing: 6) {
                             ForEach(monitorPresets, id: \.label) { preset in
-                                let isNear = abs(controller.effectiveDesktopWidth - Int(preset.width)) < 90
+                                let isNear = preferences.scaleMode == .custom
+                                    && abs(controller.effectiveDesktopWidth - Int(preset.width)) < 90
                                 Button {
                                     DiscordUtilsModule.shared.triggerLightHaptic()
                                     controller.setTargetVirtualResolution(widthPixels: preset.width)
@@ -201,41 +215,26 @@ struct ControlCenterSheet: View {
                                 }
                                 .buttonStyle(.plain)
                             }
-                        }
-
-                        HStack(spacing: 10) {
-                            Button {
-                                DiscordUtilsModule.shared.triggerLightHaptic()
-                                let next = min(max(liveZoomBinding.wrappedValue - 0.05, 0.01), 5.00)
-                                preferences.scaleMode = .custom
-                                preferences.customZoom = next
-                                controller.applyZoom()
-                            } label: {
-                                Text("-5%")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(RoundedRectangle(cornerRadius: 7).fill(discordDarkBG))
-                            }
-                            .buttonStyle(.plain)
-
-                            Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01)
-                                .tint(discordBlurple)
 
                             Button {
                                 DiscordUtilsModule.shared.triggerLightHaptic()
-                                let next = min(max(liveZoomBinding.wrappedValue + 0.05, 0.01), 5.00)
-                                preferences.scaleMode = .custom
-                                preferences.customZoom = next
+                                preferences.scaleMode = .auto
                                 controller.applyZoom()
                             } label: {
-                                Text("+5%")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(RoundedRectangle(cornerRadius: 7).fill(discordDarkBG))
+                                VStack(spacing: 2) {
+                                    Text("Auto")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text("Ajustar")
+                                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                        .opacity(0.75)
+                                }
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(preferences.scaleMode == .auto ? discordBlurple : discordDarkBG)
+                                )
                             }
                             .buttonStyle(.plain)
                         }
@@ -282,6 +281,90 @@ struct ControlCenterSheet: View {
                         }
                     }
                     .padding(.vertical, 2)
+                } header: {
+                    Text("Zoom PC (1% – 500%)")
+                } footer: {
+                    Text("Toca 3 veces seguidas la pantalla (o agita el iPhone) para abrir este panel invisible")
+                }
+                .listRowBackground(discordSurface)
+
+                // MARK: Modo Invisible (Anti-Capturas y Transmisiones)
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: "eye.slash.fill")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(discordGreen)
+                            .frame(width: 28, height: 28)
+                            .background(
+                                Circle()
+                                    .fill(discordGreen.opacity(0.16))
+                            )
+
+                        Text("Esta interfaz es 100% invisible en capturas, grabaciones y transmisiones")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(discordGreen)
+                    }
+                    .padding(.vertical, 2)
+
+                    Toggle("Ocultar teclado al grabar/transmitir", isOn: $preferences.hideKeyboardWhileRecording)
+                        .tint(discordBlurple)
+
+                    Toggle(isOn: $preferences.hookVisible) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Mostrar panel flotante del Hook en pantalla")
+                            Text("Desactivado por defecto · el motor de audio sigue activo en segundo plano")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(discordBlurple)
+
+                    Toggle("Mostrar barra flotante de Zoom", isOn: $preferences.showFloatingControlPill)
+                        .tint(discordBlurple)
+
+                    Toggle(isOn: $preferences.streamProofMode) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Protección Stream-Proof activa")
+                            Text(controller.isStreamStealthActive
+                                 ? "Captura/transmisión detectada · modo sigilo activo"
+                                 : "Oculta automáticamente overlays en capturas, AirPlay y Go Live")
+                                .font(.caption)
+                                .foregroundColor(controller.isStreamStealthActive ? discordGreen : .secondary)
+                        }
+                    }
+                    .tint(discordBlurple)
+                } header: {
+                    Text("Modo Invisible (Anti-Capturas y Transmisiones)")
+                }
+                .listRowBackground(discordSurface)
+
+                // MARK: Identidad PC & Interfaz
+                Section {
+                    HStack {
+                        Text("Identidad activa")
+                            .foregroundColor(.white.opacity(0.85))
+                        Spacer()
+                        identityBadgeView
+                    }
+
+                    Toggle("Modo DiscordNative completo", isOn: $preferences.fullDesktopNativeShim)
+                        .tint(discordBlurple)
+
+                    Picker("Canal de lanzamiento", selection: $preferences.releaseChannel) {
+                        ForEach(DiscordReleaseChannel.allCases) { channel in
+                            Text(channel.title).tag(channel)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack {
+                        Text("Servidor activo")
+                            .foregroundColor(.white.opacity(0.8))
+                        Spacer()
+                        Text(preferences.releaseChannel.appURL.host ?? "discord.com")
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
 
                     Picker("Orientación", selection: $preferences.orientationMode) {
                         ForEach(OrientationMode.allCases) { mode in
@@ -294,9 +377,6 @@ struct ControlCenterSheet: View {
                         .tint(discordBlurple)
 
                     Toggle("Overlay HUD (FPS / RAM / Accesos)", isOn: $preferences.showOverlayHUD)
-                        .tint(discordBlurple)
-
-                    Toggle("Barra flotante de Zoom y Controles", isOn: $preferences.showFloatingControlPill)
                         .tint(discordBlurple)
 
                     Toggle("Mantener pantalla encendida", isOn: $preferences.keepScreenAwake)
@@ -315,7 +395,7 @@ struct ControlCenterSheet: View {
                             systemImage: "magnifyingglass"
                         ) {
                             controller.sendShortcut(key: "k", ctrl: true, shift: false, alt: false)
-                            dismiss()
+                            closeSheet()
                         }
 
                         shortcutButton(
@@ -324,7 +404,7 @@ struct ControlCenterSheet: View {
                             systemImage: "escape"
                         ) {
                             controller.sendShortcut(key: "Escape", ctrl: false, shift: false, alt: false)
-                            dismiss()
+                            closeSheet()
                         }
 
                         shortcutButton(
@@ -342,63 +422,23 @@ struct ControlCenterSheet: View {
                             systemImage: "arrow.clockwise"
                         ) {
                             controller.reload()
-                            dismiss()
+                            closeSheet()
                         }
                     }
                     .padding(.vertical, 4)
                 } header: {
-                    Text("Identidad PC & Zoom 1%–500%")
-                } footer: {
-                    Text("Motor Rust ARM64 Anti-Jetsam + Voz DAVE E2EE + Transmisión sin teclado. Toca con 3 dedos (1 toque) o 2 dedos (doble toque) para mostrar u ocultar la barra de zoom, o usa el botón de zoom en la barra PC superior.")
+                    Text("Identidad PC & Interfaz")
                 }
                 .listRowBackground(discordSurface)
 
-                // MARK: Audio Hook (Safari WebKit) & Modo Stream + Voice Modules x10b
+                // MARK: Voice Modules x10b (Sin Límites) & Audio Hook DSP
                 Section {
-                    Toggle(isOn: $preferences.hookEnabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text("Audio Hook DSP (WebKit)")
-                                    .fontWeight(.semibold)
-                                Text("YETI X")
-                                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        Capsule().fill(preferences.hookEnabled ? discordBlurple : Color.gray.opacity(0.5))
-                                    )
-                            }
-                            Text("Hook adaptado a WebKit iOS · Micrófono (Yeti X) + Control de entrada sin cortes")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .tint(discordBlurple)
-
-                    if preferences.hookEnabled {
-                        Toggle("Mostrar ventana del Hook en pantalla", isOn: $preferences.hookVisible)
-                            .tint(discordBlurple)
-
-                        Toggle(isOn: $preferences.streamProofMode) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Modo Stream (Oculto en Transmisión y Grabación)")
-                                Text(controller.isStreamStealthActive
-                                     ? "Ocultando Hook automáticamente (captura detectada)"
-                                     : "Invisible al transmitir Go Live o grabar pantalla en iOS")
-                                    .font(.caption)
-                                    .foregroundColor(controller.isStreamStealthActive ? discordGreen : .secondary)
-                            }
-                        }
-                        .tint(discordBlurple)
-                    }
-
                     Toggle(isOn: $preferences.voiceX10Enabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text("Voice Modules x10b")
                                     .fontWeight(.semibold)
-                                Text("ACTIVO")
+                                Text("SIN LÍMITES")
                                     .font(.system(size: 9, weight: .heavy, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 5)
@@ -407,7 +447,7 @@ struct ControlCenterSheet: View {
                                         Capsule().fill(preferences.voiceX10Enabled ? discordGreen : Color.gray.opacity(0.5))
                                     )
                             }
-                            Text("Ganancia real hasta x10 + Opus Stereo 510kbps sincronizado con el Hook")
+                            Text("Ganancia real 1x–10x + Opus 510 kbps CBR Stereo sin limitador")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -417,7 +457,7 @@ struct ControlCenterSheet: View {
                     if preferences.voiceX10Enabled {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Text("Potencia del módulo x10b")
+                                Text("Ganancia x10b (1x – 10x)")
                                     .font(.subheadline)
                                     .fontWeight(.semibold)
                                 Spacer()
@@ -452,15 +492,36 @@ struct ControlCenterSheet: View {
                         }
                         .padding(.vertical, 2)
 
-                        Toggle("Opus Stereo 510 kbps (CBR · Sin DTX)", isOn: $preferences.voiceX10Stereo)
+                        Toggle("510 kbps CBR Stereo (Opus sin DTX)", isOn: $preferences.voiceX10Stereo)
                             .tint(discordBlurple)
 
-                        Toggle("Bypass AEC / NS / AGC (Raw sin limitador)", isOn: $preferences.voiceX10BypassProcessing)
+                        Toggle("Sin AGC / Sin Limitador (Bypass AEC / NS / AGC)", isOn: $preferences.voiceX10BypassProcessing)
                             .tint(discordBlurple)
 
-                        Toggle("Saturación Overdrive x10b", isOn: $preferences.voiceX10Overdrive)
+                        Toggle("Overdrive x10b", isOn: $preferences.voiceX10Overdrive)
                             .tint(discordBlurple)
                     }
+
+                    Toggle(isOn: $preferences.hookEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("Audio Hook DSP (WebKit)")
+                                    .fontWeight(.semibold)
+                                Text("YETI X")
+                                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule().fill(preferences.hookEnabled ? discordBlurple : Color.gray.opacity(0.5))
+                                    )
+                            }
+                            Text("Motor de audio en segundo plano · Micrófono (Yeti X) sin ventana visible")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(discordBlurple)
 
                     Picker("Modo de micrófono iOS", selection: $preferences.callAudioMode) {
                         ForEach(CallAudioMode.allCases) { mode in
@@ -514,9 +575,9 @@ struct ControlCenterSheet: View {
                             .foregroundColor(voiceModule.isCallActive ? discordGreen : .secondary)
                     }
                 } header: {
-                    Text("Voice Modules x10b (discord_voice x10b + Krisp)")
+                    Text("Voice Modules x10b (Sin Límites)")
                 } footer: {
-                    Text("Reemplazado con el motor nativo iOS del paquete あくびしたモジュール x10b: amplificación real hasta x10 en vivo, Opus Stereo 510 kbps y modo Raw sin limitador de iOS.")
+                    Text("Motor nativo iOS del paquete あくびしたモジュール x10b: amplificación real 1x–10x, Opus 510 kbps CBR Stereo y modo Raw sin AGC ni limitador de iOS.")
                 }
                 .listRowBackground(discordSurface)
 
@@ -740,7 +801,7 @@ struct ControlCenterSheet: View {
                     Button {
                         DiscordUtilsModule.shared.triggerLightHaptic()
                         controller.loadCurrentChannel()
-                        dismiss()
+                        closeSheet()
                     } label: {
                         Label("Ir al inicio del canal", systemImage: "house")
                     }
@@ -750,7 +811,7 @@ struct ControlCenterSheet: View {
                         equicordManager.clearDiskCache()
                         diskCacheSummaryText = equicordManager.diskCacheSummary()
                         controller.clearCacheAndReload()
-                        dismiss()
+                        closeSheet()
                     } label: {
                         Label("Limpiar caché (mantiene sesión)", systemImage: "sparkles")
                     }
@@ -767,7 +828,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v9.5 · Audio Hook + Modo Stream + Voice x10b + Anti-Jetsam")
+                    Text("Discord PC by lander v9.6")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
@@ -782,10 +843,16 @@ struct ControlCenterSheet: View {
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Listo") {
-                        dismiss()
+                    Button {
+                        closeSheet()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Cerrar")
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                        .fontWeight(.semibold)
                     }
-                    .fontWeight(.semibold)
                 }
             }
         }

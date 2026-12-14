@@ -61,6 +61,7 @@ final class DiscordVoiceModule: ObservableObject {
 
     private var activeMode: CallAudioMode = .voiceChat
     private var activeSpeakerPreferred: Bool = true
+    private var lastAppliedRawMeasurement: Bool = false
     private var hasActivatedSession: Bool = false
     private var isApplyingSession: Bool = false
 
@@ -93,7 +94,7 @@ final class DiscordVoiceModule: ObservableObject {
                 displayName: "Voice Modules x10b + Yeti X Hook",
                 windowsBinary: "discord_voice.node (x10b)",
                 iosFramework: "WebKit DSP Hook + x10b + Opus Stereo 510k + WebRTC M159",
-                version: "x10b · 9.5",
+                version: "x10b (1.0.9001)",
                 status: status,
                 detail: detail
             )
@@ -158,7 +159,9 @@ final class DiscordVoiceModule: ObservableObject {
         if isMicTestActive {
             stopMicLevelTest()
         }
-        if isCallActive && activeMode == mode && activeSpeakerPreferred == speakerPreferred {
+        let prefs = DiscordPreferences.shared
+        let desiredRaw = (mode == .rawMeasurement) || (prefs.voiceX10Enabled && prefs.voiceX10BypassProcessing)
+        if isCallActive && activeMode == mode && activeSpeakerPreferred == speakerPreferred && lastAppliedRawMeasurement == desiredRaw {
             return
         }
         isCallActive = true
@@ -344,7 +347,15 @@ final class DiscordVoiceModule: ObservableObject {
 
         do {
             try session.setCategory(.playAndRecord, mode: sessionMode, options: options)
+            if useRawMeasurement {
+                try? session.setPreferredSampleRate(48_000.0)
+                try? session.setPreferredIOBufferDuration(0.010)
+            }
             try session.setActive(true, options: [])
+            if useRawMeasurement && session.isInputGainSettable {
+                try? session.setInputGain(1.0)
+            }
+            lastAppliedRawMeasurement = useRawMeasurement
             hasActivatedSession = true
             if !hasExternalAudioRoute(session: session) {
                 try? session.overrideOutputAudioPort(speakerPreferred ? .speaker : .none)

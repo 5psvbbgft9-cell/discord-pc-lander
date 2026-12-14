@@ -711,63 +711,134 @@ enum DesktopIdentityScripts {
                 }
             }
 
-            // Opus Stereo + 510kbps High-Bitrate SDP patcher matching x10b
+            // Opus Stereo + 510kbps High-Bitrate SDP patcher matching PC discord_voice x10b
             function mungeOpusStereoSDP(sdp) {
-                if (typeof sdp !== "string" || !sdp || !VOICE_X10_CONFIG || !VOICE_X10_CONFIG.enabled || !VOICE_X10_CONFIG.stereo) {
+                if (typeof sdp !== "string" || !sdp || !VOICE_X10_CONFIG || !VOICE_X10_CONFIG.enabled) {
                     return sdp;
                 }
-                const lines = sdp.split("\r\n");
-                let opusPayload = null;
+                const sep = sdp.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+                const lines = sdp.split(sep);
+                const opusPayloads = [];
                 for (let i = 0; i < lines.length; i++) {
-                    const m = lines[i].match(/^a=rtpmap:(\d+)\s+opus\/48000\/2/i);
-                    if (m) {
-                        opusPayload = m[1];
-                        break;
+                    const m = lines[i].match(/^a=rtpmap:(\d+)\s+opus\/48000(?:\/2)?(?:\s|$)/i);
+                    if (m && opusPayloads.indexOf(m[1]) === -1) {
+                        opusPayloads.push(m[1]);
                     }
                 }
-                if (!opusPayload) return sdp;
 
-                const bitrateBps = Math.max(64000, Math.min(510000, Number(VOICE_X10_CONFIG.bitrateKbps || 510) * 1000));
+                const bitrateKbps = Math.max(64, Math.min(510, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510))));
+                const bitrateBps = bitrateKbps * 1000;
+                const wantStereo = VOICE_X10_CONFIG.stereo !== false;
                 const desiredParams = {
                     "minptime": "10",
                     "useinbandfec": "1",
-                    "stereo": "1",
-                    "sprop-stereo": "1",
+                    "stereo": wantStereo ? "1" : "0",
+                    "sprop-stereo": wantStereo ? "1" : "0",
                     "maxaveragebitrate": String(bitrateBps),
                     "maxplaybackrate": "48000",
                     "cbr": "1",
                     "usedtx": "0"
                 };
 
-                let foundFmtp = false;
-                const fmtpPrefix = "a=fmtp:" + opusPayload + " ";
-                for (let i = 0; i < lines.length; i++) {
-                    if (lines[i].startsWith(fmtpPrefix)) {
-                        foundFmtp = true;
-                        const existing = lines[i].slice(fmtpPrefix.length).split(";").filter(Boolean);
-                        const map = {};
-                        for (const kv of existing) {
-                            const idx = kv.indexOf("=");
-                            if (idx > 0) {
-                                map[kv.slice(0, idx).trim()] = kv.slice(idx + 1).trim();
+                for (const opusPayload of opusPayloads) {
+                    let foundFmtp = false;
+                    const fmtpPrefix = "a=fmtp:" + opusPayload + " ";
+                    for (let i = 0; i < lines.length; i++) {
+                        if (lines[i].startsWith(fmtpPrefix)) {
+                            foundFmtp = true;
+                            const existing = lines[i].slice(fmtpPrefix.length).split(";").filter(Boolean);
+                            const map = {};
+                            for (const kv of existing) {
+                                const idx = kv.indexOf("=");
+                                if (idx > 0) {
+                                    map[kv.slice(0, idx).trim()] = kv.slice(idx + 1).trim();
+                                }
                             }
+                            Object.assign(map, desiredParams);
+                            lines[i] = fmtpPrefix + Object.entries(map).map(([k, v]) => k + "=" + v).join(";");
+                            break;
                         }
-                        Object.assign(map, desiredParams);
-                        lines[i] = fmtpPrefix + Object.entries(map).map(([k, v]) => k + "=" + v).join(";");
-                        break;
+                    }
+                    if (!foundFmtp) {
+                        const rtpmapIdx = lines.findIndex((l) => l.startsWith("a=rtpmap:" + opusPayload + " "));
+                        if (rtpmapIdx !== -1) {
+                            lines.splice(
+                                rtpmapIdx + 1,
+                                0,
+                                fmtpPrefix + Object.entries(desiredParams).map(([k, v]) => k + "=" + v).join(";")
+                            );
+                        }
                     }
                 }
-                if (!foundFmtp) {
-                    const rtpmapIdx = lines.findIndex((l) => l.startsWith("a=rtpmap:" + opusPayload + " "));
-                    if (rtpmapIdx !== -1) {
-                        lines.splice(
-                            rtpmapIdx + 1,
-                            0,
-                            fmtpPrefix + Object.entries(desiredParams).map(([k, v]) => k + "=" + v).join(";")
-                        );
+
+                // Inject / replace b=AS:510 and b=TIAS:510000 inside the m=audio section so WebRTC cannot cap bandwidth
+                const audioStart = lines.findIndex((l) => l.startsWith("m=audio "));
+                if (audioStart !== -1) {
+                    let audioEnd = lines.length;
+                    for (let i = audioStart + 1; i < lines.length; i++) {
+                        if (lines[i].startsWith("m=")) {
+                            audioEnd = i;
+                            break;
+                        }
                     }
+                    for (let i = audioEnd - 1; i > audioStart; i--) {
+                        if (/^b=(AS|TIAS):/i.test(lines[i])) {
+                            lines.splice(i, 1);
+                            audioEnd--;
+                        }
+                    }
+                    let insertIdx = audioStart + 1;
+                    for (let i = audioStart + 1; i < audioEnd; i++) {
+                        if (lines[i].startsWith("c=")) {
+                            insertIdx = i + 1;
+                        }
+                    }
+                    lines.splice(insertIdx, 0, "b=AS:" + bitrateKbps, "b=TIAS:" + bitrateBps);
                 }
-                return lines.join("\r\n");
+
+                return lines.join(sep);
+            }
+
+            // Intercept RTCRtpSender.prototype.setParameters to strip Discord's 64kbps audio throttle
+            if (typeof RTCRtpSender !== "undefined" && RTCRtpSender.prototype && typeof RTCRtpSender.prototype.setParameters === "function" && !RTCRtpSender.prototype.__landerX10ParamsWrapped) {
+                RTCRtpSender.prototype.__landerX10ParamsWrapped = true;
+                const origSetParameters = RTCRtpSender.prototype.setParameters;
+                RTCRtpSender.prototype.setParameters = function (params, ...rest) {
+                    try {
+                        if (
+                            VOICE_X10_CONFIG &&
+                            VOICE_X10_CONFIG.enabled &&
+                            this &&
+                            this.track &&
+                            this.track.kind === "audio" &&
+                            params &&
+                            typeof params === "object"
+                        ) {
+                            const bitrateBps = Math.max(64000, Math.min(510000, Number(VOICE_X10_CONFIG.bitrateKbps || 510) * 1000));
+                            const encodings = Array.isArray(params.encodings) && params.encodings.length > 0
+                                ? params.encodings
+                                : [{}];
+                            const patchedEncodings = encodings.map((enc) => Object.assign({}, enc || {}, {
+                                maxBitrate: bitrateBps,
+                                dtx: "disabled",
+                                ptime: 10
+                            }));
+                            const patchedParams = Object.assign({}, params, { encodings: patchedEncodings });
+                            const result = origSetParameters.call(this, patchedParams, ...rest);
+                            if (result && typeof result.catch === "function") {
+                                return result.catch(() => {
+                                    const safeEncodings = encodings.map((enc) => Object.assign({}, enc || {}, {
+                                        maxBitrate: bitrateBps
+                                    }));
+                                    const safeParams = Object.assign({}, params, { encodings: safeEncodings });
+                                    return origSetParameters.call(this, safeParams, ...rest).catch(() => origSetParameters.call(this, params, ...rest));
+                                });
+                            }
+                            return result;
+                        }
+                    } catch (_) {}
+                    return origSetParameters.call(this, params, ...rest);
+                };
             }
 
             if (typeof RTCPeerConnection !== "undefined" && RTCPeerConnection.prototype && !RTCPeerConnection.prototype.__landerX10SDPWrapped) {
@@ -777,7 +848,7 @@ enum DesktopIdentityScripts {
                     if (typeof origFn !== "function") continue;
                     RTCPeerConnection.prototype[methodName] = function (desc, ...rest) {
                         try {
-                            if (desc && typeof desc.sdp === "string" && VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && VOICE_X10_CONFIG.stereo) {
+                            if (desc && typeof desc.sdp === "string" && VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled) {
                                 const patchedSdp = mungeOpusStereoSDP(desc.sdp);
                                 if (patchedSdp && patchedSdp !== desc.sdp) {
                                     const nextDesc = { type: desc.type, sdp: patchedSdp };
@@ -790,33 +861,37 @@ enum DesktopIdentityScripts {
                 }
             }
 
+            function buildUncappedAudioConstraints(constraints) {
+                if (
+                    !constraints ||
+                    !constraints.audio ||
+                    !VOICE_X10_CONFIG ||
+                    !VOICE_X10_CONFIG.enabled ||
+                    !VOICE_X10_CONFIG.bypassProcessing
+                ) {
+                    return constraints;
+                }
+                const rawAudio = typeof constraints.audio === "object" ? Object.assign({}, constraints.audio) : {};
+                rawAudio.echoCancellation = false;
+                rawAudio.noiseSuppression = false;
+                rawAudio.autoGainControl = false;
+                rawAudio.googAutoGainControl = false;
+                rawAudio.googNoiseSuppression = false;
+                rawAudio.googHighpassFilter = false;
+                rawAudio.googTypingNoiseDetection = false;
+                rawAudio.channelCount = VOICE_X10_CONFIG.stereo !== false ? 2 : 1;
+                rawAudio.sampleRate = 48000;
+                rawAudio.sampleSize = 16;
+                return Object.assign({}, constraints, { audio: rawAudio });
+            }
+
             if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
                 const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-                // Expose true raw getUserMedia so the bundled Safari WebKit Hook builds ONE unified AudioContext
-                window.__landerRawGetUserMedia = origGetUserMedia;
 
-                navigator.mediaDevices.getUserMedia = async function (constraints) {
-                    let effectiveConstraints = constraints;
-                    if (
-                        constraints &&
-                        constraints.audio &&
-                        VOICE_X10_CONFIG &&
-                        VOICE_X10_CONFIG.enabled &&
-                        VOICE_X10_CONFIG.bypassProcessing
-                    ) {
-                        const rawAudio = typeof constraints.audio === "object" ? Object.assign({}, constraints.audio) : {};
-                        rawAudio.echoCancellation = false;
-                        rawAudio.noiseSuppression = false;
-                        rawAudio.autoGainControl = false;
-                        if (VOICE_X10_CONFIG.stereo) {
-                            rawAudio.channelCount = { ideal: 2 };
-                        }
-                        effectiveConstraints = Object.assign({}, constraints, { audio: rawAudio });
-                    }
-
-                    let stream;
+                async function acquireRawUncappedMedia(constraints) {
+                    const effectiveConstraints = buildUncappedAudioConstraints(constraints);
                     try {
-                        stream = await origGetUserMedia(effectiveConstraints);
+                        return await origGetUserMedia(effectiveConstraints);
                     } catch (err) {
                         const errName = (err && err.name) || "";
                         const isConstraintError =
@@ -824,19 +899,38 @@ enum DesktopIdentityScripts {
                             errName === "NotFoundError" ||
                             errName === "TypeError";
                         if (isConstraintError && constraints && typeof constraints === "object") {
+                            if (constraints.audio) {
+                                try {
+                                    const softAudio = {
+                                        echoCancellation: false,
+                                        noiseSuppression: false,
+                                        autoGainControl: false,
+                                        channelCount: { ideal: VOICE_X10_CONFIG && VOICE_X10_CONFIG.stereo !== false ? 2 : 1 },
+                                        sampleRate: { ideal: 48000 }
+                                    };
+                                    if (typeof constraints.audio === "object" && constraints.audio.deviceId) {
+                                        softAudio.deviceId = constraints.audio.deviceId;
+                                    }
+                                    return await origGetUserMedia(Object.assign({}, constraints, { audio: softAudio }));
+                                } catch (_) {}
+                            }
                             const fallback = {};
                             if (constraints.audio) fallback.audio = true;
                             if (constraints.video) fallback.video = { facingMode: "user" };
                             if (fallback.audio || fallback.video) {
-                                stream = await origGetUserMedia(fallback);
-                            } else {
-                                throw err;
+                                return await origGetUserMedia(fallback);
                             }
-                        } else {
-                            throw err;
                         }
+                        throw err;
                     }
+                }
 
+                // Expose uncapped raw getUserMedia so the bundled Safari WebKit Hook builds ONE unified AudioContext
+                // with all Discord/WebRTC mic limiters already stripped (zero double-processing).
+                window.__landerRawGetUserMedia = acquireRawUncappedMedia;
+
+                navigator.mediaDevices.getUserMedia = async function (constraints) {
+                    let stream = await acquireRawUncappedMedia(constraints);
                     try {
                         if (constraints && constraints.audio) {
                             stream = processStreamWithVoiceX10(stream);
@@ -1476,11 +1570,16 @@ enum DesktopIdentityScripts {
                     });
                 }
 
+                const moduleVersionsReport = () => Object.assign({}, MODULE_VERSIONS, {
+                    discord_voice: "x10b (1.0.9001)"
+                });
+
                 const vesktopBridge = wrapSafe({
                     app: wrapSafe({
                         relaunch: () => postNative(NATIVE_HANDLER, { type: "relaunch" }),
-                        getVersion: () => "9.4.0",
-                        getGitHash: () => "equibop-ios-v9.4-x10b",
+                        getVersion: () => "9.6.0",
+                        getGitHash: () => "equibop-ios-v9.6-x10b",
+                        getModuleVersions: moduleVersionsReport,
                         isDevBuild: () => false,
                         setBadgeCount: (count) => sendBadge(Number(count || 0)),
                         supportsWindowsTransparency: () => false,
@@ -1518,6 +1617,7 @@ enum DesktopIdentityScripts {
                         hasDAVE: () => true,
                         hasVoiceX10: () => Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled),
                         getVoiceX10Config: () => Object.assign({}, VOICE_X10_CONFIG),
+                        getModuleVersion: () => "x10b (1.0.9001)",
                         engine: "Voice Modules x10b (あくびしたモジュール x10b) + Opus Stereo 510k + DAVE E2EE + Rust DSP"
                     }),
                     screenShare: wrapSafe({
@@ -1532,6 +1632,14 @@ enum DesktopIdentityScripts {
                 });
                 window.VesktopNative = vesktopBridge;
                 window.EquibopNative = vesktopBridge;
+                window.__landerGetModuleVersions = moduleVersionsReport;
+                // Keep window.DiscordNative undefined so Discord's isWeb() stays true and libdave WASM E2EE
+                // works without 4017 DAVE_DOWNGRADE_REFUSED; if another layer defines it, expose x10b version.
+                if (window.DiscordNative && window.DiscordNative.app) {
+                    try {
+                        window.DiscordNative.app.getModuleVersions = moduleVersionsReport;
+                    } catch (_) {}
+                }
             }
         })();
         """##
@@ -2003,7 +2111,7 @@ enum DesktopIdentityScripts {
 
     static func applyZoomCSSJS(cssZoom: Double, allowScroll: Bool) -> String {
         let posix = Locale(identifier: "en_US_POSIX")
-        let z = String(format: "%.4f", locale: posix, min(max(cssZoom, 0.02), 1.0))
+        let z = String(format: "%.4f", locale: posix, min(max(cssZoom, 0.025), 1.0))
         let scrollMode = allowScroll ? "auto" : "hidden"
         let useCssZoom = cssZoom < 0.999 ? "true" : "false"
         let allowScrollJS = allowScroll ? "true" : "false"
@@ -2014,11 +2122,46 @@ enum DesktopIdentityScripts {
             window.__landerAllowScroll = \(allowScrollJS);
             const root = document.documentElement;
             const body = document.body;
+            const mount = document.getElementById("app-mount");
             if (!root) return;
+            const existingStyle = document.getElementById("lander-css-zoom-override");
             if (\(useCssZoom)) {
-                root.style.zoom = "\(z)";
+                const zVal = "\(z)";
+                const wExpr = "calc(100vw / " + zVal + ")";
+                const hExpr = "calc(100vh / " + zVal + ")";
+                root.style.zoom = zVal;
+                root.style.setProperty("width", wExpr, "important");
+                root.style.setProperty("height", hExpr, "important");
+                if (body) {
+                    body.style.setProperty("width", wExpr, "important");
+                    body.style.setProperty("height", hExpr, "important");
+                }
+                if (mount) {
+                    mount.style.setProperty("width", wExpr, "important");
+                    mount.style.setProperty("height", hExpr, "important");
+                }
+                let zStyle = existingStyle;
+                if (!zStyle) {
+                    zStyle = document.createElement("style");
+                    zStyle.id = "lander-css-zoom-override";
+                    (document.head || root).appendChild(zStyle);
+                }
+                zStyle.textContent = "html, body, #app-mount { width: " + wExpr + " !important; height: " + hExpr + " !important; }";
             } else {
                 root.style.zoom = "";
+                root.style.removeProperty("width");
+                root.style.removeProperty("height");
+                if (body) {
+                    body.style.removeProperty("width");
+                    body.style.removeProperty("height");
+                }
+                if (mount) {
+                    mount.style.removeProperty("width");
+                    mount.style.removeProperty("height");
+                }
+                if (existingStyle) {
+                    existingStyle.remove();
+                }
             }
             root.style.setProperty("overflow", "\(scrollMode)", "important");
             if (body) {

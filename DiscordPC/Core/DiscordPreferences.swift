@@ -218,10 +218,12 @@ final class DiscordPreferences: ObservableObject {
         static let hookEnabled = "v95.hookEnabled"
         static let hookVisible = "v95.hookVisible"
         static let streamProofMode = "v95.streamProofMode"
+        static let hideKeyboardWhileRecording = "v96.hideKeyboardWhileRecording"
         static let migratedV90Equibop = "v90.migratedEquibopPort"
         static let migratedV93CleanPill = "v93.migratedCleanPill"
         static let migratedV94VoiceX10 = "v94.migratedVoiceX10"
         static let migratedV95PCBarAndHook = "v95.migratedPCBarAndHook"
+        static let migratedV96StealthClean = "v96.migratedStealthClean"
     }
 
     @Published var releaseChannel: DiscordReleaseChannel {
@@ -341,6 +343,10 @@ final class DiscordPreferences: ObservableObject {
         didSet {
             defaults.set(voiceX10Enabled, forKey: Keys.voiceX10Enabled)
             NotificationCenter.default.post(name: .discordVoiceX10DidChange, object: nil)
+            DiscordVoiceModule.shared.updateActiveCallPreferences(
+                mode: callAudioMode,
+                speakerPreferred: speakerRoutePreferred
+            )
             DiscordVoiceModule.shared.syncX10ModuleStatus()
         }
     }
@@ -402,6 +408,13 @@ final class DiscordPreferences: ObservableObject {
     @Published var streamProofMode: Bool {
         didSet {
             defaults.set(streamProofMode, forKey: Keys.streamProofMode)
+            NotificationCenter.default.post(name: .discordStreamModeDidChange, object: nil)
+        }
+    }
+
+    @Published var hideKeyboardWhileRecording: Bool {
+        didSet {
+            defaults.set(hideKeyboardWhileRecording, forKey: Keys.hideKeyboardWhileRecording)
             NotificationCenter.default.post(name: .discordStreamModeDidChange, object: nil)
         }
     }
@@ -476,8 +489,8 @@ final class DiscordPreferences: ObservableObject {
 
         let needsV9Migration = !defaults.bool(forKey: Keys.migratedV90Equibop)
         let needsV93CleanPillMigration = !defaults.bool(forKey: Keys.migratedV93CleanPill)
-
         let needsV95Migration = !defaults.bool(forKey: Keys.migratedV95PCBarAndHook)
+        let needsV96Migration = !defaults.bool(forKey: Keys.migratedV96StealthClean)
 
         self.fullDesktopNativeShim = defaults.object(forKey: Keys.fullDesktopNativeShim) as? Bool ?? true
         if needsV9Migration {
@@ -499,7 +512,7 @@ final class DiscordPreferences: ObservableObject {
             } else {
                 self.showDesktopTitlebar = defaults.object(forKey: Keys.showDesktopTitlebar) as? Bool ?? true
             }
-            if needsV93CleanPillMigration {
+            if needsV93CleanPillMigration || needsV96Migration {
                 self.showFloatingControlPill = false
                 defaults.set(false, forKey: Keys.showFloatingControlPill)
                 defaults.set(true, forKey: Keys.migratedV93CleanPill)
@@ -511,16 +524,24 @@ final class DiscordPreferences: ObservableObject {
 
         if needsV95Migration {
             self.hookEnabled = true
-            self.hookVisible = true
-            self.streamProofMode = true
             defaults.set(true, forKey: Keys.hookEnabled)
-            defaults.set(true, forKey: Keys.hookVisible)
-            defaults.set(true, forKey: Keys.streamProofMode)
             defaults.set(true, forKey: Keys.migratedV95PCBarAndHook)
         } else {
             self.hookEnabled = defaults.object(forKey: Keys.hookEnabled) as? Bool ?? true
-            self.hookVisible = defaults.object(forKey: Keys.hookVisible) as? Bool ?? true
+        }
+
+        if needsV96Migration {
+            self.hookVisible = false
+            self.streamProofMode = true
+            self.hideKeyboardWhileRecording = true
+            defaults.set(false, forKey: Keys.hookVisible)
+            defaults.set(true, forKey: Keys.streamProofMode)
+            defaults.set(true, forKey: Keys.hideKeyboardWhileRecording)
+            defaults.set(true, forKey: Keys.migratedV96StealthClean)
+        } else {
+            self.hookVisible = defaults.object(forKey: Keys.hookVisible) as? Bool ?? false
             self.streamProofMode = defaults.object(forKey: Keys.streamProofMode) as? Bool ?? true
+            self.hideKeyboardWhileRecording = defaults.object(forKey: Keys.hideKeyboardWhileRecording) as? Bool ?? true
         }
         self.showOverlayHUD = defaults.object(forKey: Keys.showOverlayHUD) as? Bool ?? false
 
@@ -605,8 +626,9 @@ final class DiscordPreferences: ObservableObject {
         voiceX10BypassProcessing = true
         voiceX10Overdrive = true
         hookEnabled = true
-        hookVisible = true
+        hookVisible = false
         streamProofMode = true
+        hideKeyboardWhileRecording = true
         krispEnabled = false
         krispNoiseGateDB = -45.0
         micInputGain = 1.0

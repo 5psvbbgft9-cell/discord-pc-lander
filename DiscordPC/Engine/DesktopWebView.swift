@@ -123,10 +123,16 @@ final class DesktopWebController: ObservableObject {
     func pushHookStreamModeUpdate() {
         let js = DesktopIdentityScripts.setHookStreamHiddenJS(hidden: isStreamStealthActive)
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+        containerView?.applyKeyboardStealthState()
     }
 
     func pushHookVisibilityUpdate() {
         let js = DesktopIdentityScripts.setHookUserVisibleJS(visible: DiscordPreferences.shared.hookVisible)
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func blurFocusedWebInput() {
+        let js = "try{ if(document.activeElement && document.activeElement.blur) document.activeElement.blur(); }catch(_){}"
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
@@ -263,6 +269,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
+    weak var controller: DesktopWebController?
+
     var onZoomUpdated: ((Double, Int, Int) -> Void)?
     var onOpenControls: (() -> Void)?
     var onSendShortcut: ((String, Bool, Bool, Bool) -> Void)?
@@ -273,6 +281,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     private var lastAppliedSize: CGSize = .zero
     private var lastAppliedSafeArea: UIEdgeInsets = .zero
     private var lastAppliedZoom: Double = -1
+    private static var keyboardWindowsHidden: Bool = false
 
     init(webView: WKWebView) {
         self.webView = webView
@@ -294,6 +303,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        Task { @MainActor in
+            DesktopContainerView.restoreKeyboardWindowsIfInactive()
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -306,7 +318,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             UIResponder.keyboardWillShowNotification,
             UIResponder.keyboardDidShowNotification,
             UIResponder.keyboardWillChangeFrameNotification,
-            UIResponder.keyboardWillHideNotification
+            UIResponder.keyboardWillHideNotification,
+            UIScreen.capturedDidChangeNotification,
+            .discordStreamModeDidChange
         ]
         for name in names {
             nc.addObserver(
@@ -318,8 +332,67 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
+    private func isKeyboardStealthActive() -> Bool {
+        guard DiscordPreferences.shared.hideKeyboardWhileRecording else { return false }
+        return UIScreen.main.isCaptured
+            || DiscordClipsModule.shared.isRecording
+            || (controller?.isScreenSharing ?? false)
+    }
+
+    @MainActor
+    private static func setSystemKeyboardWindowsHidden(_ hidden: Bool) {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for win in windowScene.windows {
+                let className = NSStringFromClass(type(of: win))
+                if className.contains("UIRemoteKeyboardWindow") || className.contains("UITextEffectsWindow") {
+                    let targetAlpha: CGFloat = hidden ? 0.0 : 1.0
+                    if abs(win.alpha - targetAlpha) > 0.001 {
+                        win.alpha = targetAlpha
+                    }
+                }
+            }
+        }
+        keyboardWindowsHidden = hidden
+    }
+
+    @MainActor
+    static func restoreKeyboardWindowsIfInactive() {
+        guard keyboardWindowsHidden else { return }
+        let stealthStillActive = DiscordPreferences.shared.hideKeyboardWhileRecording && (
+            UIScreen.main.isCaptured || DiscordClipsModule.shared.isRecording
+        )
+        if !stealthStillActive {
+            setSystemKeyboardWindowsHidden(false)
+        }
+    }
+
+    func applyKeyboardStealthState() {
+        if isKeyboardStealthActive() {
+            endEditing(true)
+            window?.endEditing(true)
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            controller?.blurFocusedWebInput()
+            Self.setSystemKeyboardWindowsHidden(true)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.isKeyboardStealthActive() {
+                    Self.setSystemKeyboardWindowsHidden(true)
+                }
+            }
+        } else if Self.keyboardWindowsHidden {
+            Self.setSystemKeyboardWindowsHidden(false)
+        }
+    }
+
     @objc private func handleKeyboardNotification(_ notification: Notification) {
         lockScrollForKeyboard()
+        if notification.name == UIResponder.keyboardWillShowNotification
+            || notification.name == UIResponder.keyboardDidShowNotification
+            || notification.name == UIScreen.capturedDidChangeNotification
+            || notification.name == .discordStreamModeDidChange {
+            applyKeyboardStealthState()
+        }
     }
 
     func lockScrollForKeyboard() {
@@ -532,24 +605,42 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         lastAppliedSafeArea = safeAreaInsets
         lastAppliedZoom = result.zoom
 
-        // ANTI-JETSAM 1:1 FRAME + NATIVE WKWebView.pageZoom:
-        // Keeps the WebView GPU backing store strictly at 1:1 screen dimensions (5x-6x less VRAM than
-        // oversized scaled-down bounds, eliminating iOS Jetsam reloads) while supporting full 1%..500%
-        // virtual PC monitor resolution via native pageZoom (0.25..5.0) + zero-VRAM CSS zoom (<25%).
-        let targetPageZoom = CGFloat(min(max(result.pageZoom, 0.25), 5.0))
-        if webView.transform != .identity {
+        let effectiveSafeDivisor: CGFloat
+        if result.zoom <= 1.001 {
+            // Edge-to-edge virtual desktop monitor: NEVER use WKWebView.pageZoom < 1.0 on iOS
+            // (which shrinks Discord's 100vw x 100vh into the top-left corner leaving gray gaps).
+            // Clamp native UIKit scale to >= 0.40 for safe Retina VRAM (zero Jetsam), delegating
+            // ultra-wide zooms (<40%) to CSS zoom + expanded viewport dimensions.
+            let nativeScale = CGFloat(min(max(result.pageZoom, 0.40), 1.0))
+            if abs(webView.pageZoom - 1.0) > 0.001 {
+                webView.pageZoom = 1.0
+            }
             webView.transform = .identity
+            webView.bounds = CGRect(
+                x: 0,
+                y: 0,
+                width: viewWidth / nativeScale,
+                height: viewHeight / nativeScale
+            )
+            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+            webView.transform = CGAffineTransform(scaleX: nativeScale, y: nativeScale)
+            webView.scrollView.isScrollEnabled = false
+            if webView.scrollView.contentOffset != .zero {
+                webView.scrollView.contentOffset = .zero
+            }
+            effectiveSafeDivisor = CGFloat(max(result.zoom, 0.01))
+        } else {
+            // Zoomed IN (>100% up to 500%): 1:1 bounds + native WKWebView.pageZoom with scrolling
+            let targetPageZoom = CGFloat(min(result.zoom, 5.0))
+            webView.transform = .identity
+            webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
+            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+            if abs(webView.pageZoom - targetPageZoom) > 0.001 {
+                webView.pageZoom = targetPageZoom
+            }
+            webView.scrollView.isScrollEnabled = true
+            effectiveSafeDivisor = targetPageZoom
         }
-        webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
-        webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
-        if abs(webView.pageZoom - targetPageZoom) > 0.001 {
-            webView.pageZoom = targetPageZoom
-        }
-        webView.scrollView.isScrollEnabled = result.allowScroll
-        if !result.allowScroll && webView.scrollView.contentOffset != .zero {
-            webView.scrollView.contentOffset = .zero
-        }
-        let effectiveSafeDivisor = max(targetPageZoom, 0.25)
 
         if force || zoomChanged || widthChanged || heightChanged {
             let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
@@ -662,20 +753,48 @@ struct DesktopWebView: UIViewRepresentable {
             }
         }
 
-        // 4. Adapted Safari WebKit Audio DSP Hook (with automatic Stream Mode stealth)
-        if hookEnabled {
-            let prefs = DiscordPreferences.shared
-            let initialHidden = prefs.streamProofMode && (
-                UIScreen.main.isCaptured ||
-                controller.isScreenSharing ||
-                DiscordClipsModule.shared.isRecording
+        // 4. Adapted Safari WebKit Audio DSP Hook (with automatic Stream Mode stealth & zero-flash initial visibility)
+        let hookPrefs = DiscordPreferences.shared
+        let initialStreamHidden = hookPrefs.streamProofMode && (
+            UIScreen.main.isCaptured ||
+            controller.isScreenSharing ||
+            DiscordClipsModule.shared.isRecording
+        )
+        userContent.addUserScript(
+            WKUserScript(
+                source: DesktopIdentityScripts.setHookUserVisibleJS(visible: hookPrefs.hookVisible),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
             )
+        )
+        userContent.addUserScript(
+            WKUserScript(
+                source: DesktopIdentityScripts.setHookStreamHiddenJS(hidden: initialStreamHidden),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        if hookEnabled {
             if let hookScript = DiscordUpdaterModule.shared.hookUserScript(
-                streamHiddenInitially: initialHidden,
-                userVisibleInitially: prefs.hookVisible
+                streamHiddenInitially: initialStreamHidden,
+                userVisibleInitially: hookPrefs.hookVisible
             ) {
                 userContent.addUserScript(hookScript)
             }
+            userContent.addUserScript(
+                WKUserScript(
+                    source: DesktopIdentityScripts.setHookUserVisibleJS(visible: hookPrefs.hookVisible),
+                    injectionTime: .atDocumentEnd,
+                    forMainFrameOnly: true
+                )
+            )
+            userContent.addUserScript(
+                WKUserScript(
+                    source: DesktopIdentityScripts.setHookStreamHiddenJS(hidden: initialStreamHidden),
+                    injectionTime: .atDocumentEnd,
+                    forMainFrameOnly: true
+                )
+            )
         }
 
         config.userContentController = userContent
@@ -696,15 +815,27 @@ struct DesktopWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
 
         let container = DesktopContainerView(webView: webView)
+        container.controller = controller
         container.scaleMode = scaleMode
         container.customZoom = customZoom
 
-        // Reliable multi-touch gestures to summon/hide the Zoom & Resolution bar on iPhone:
-        // 1) 3-finger SINGLE tap (avoids iOS 17+ 3-finger triple-tap system gesture conflict)
-        // 2) 2-finger DOUBLE tap fallback
+        // Reliable stealth gestures to open the Configuration UI directly:
+        // 1) 1-finger TRIPLE tap (primary — works effortlessly one-handed anywhere on screen)
+        // 2) 3-finger SINGLE tap fallback
+        let oneFingerTripleTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleOpenControlsGesture)
+        )
+        oneFingerTripleTap.numberOfTouchesRequired = 1
+        oneFingerTripleTap.numberOfTapsRequired = 3
+        oneFingerTripleTap.cancelsTouchesInView = false
+        oneFingerTripleTap.delaysTouchesBegan = false
+        oneFingerTripleTap.delegate = context.coordinator
+        container.addGestureRecognizer(oneFingerTripleTap)
+
         let threeFingerTap = UITapGestureRecognizer(
             target: context.coordinator,
-            action: #selector(Coordinator.handleZoomPillToggleGesture)
+            action: #selector(Coordinator.handleOpenControlsGesture)
         )
         threeFingerTap.numberOfTouchesRequired = 3
         threeFingerTap.numberOfTapsRequired = 1
@@ -712,17 +843,6 @@ struct DesktopWebView: UIViewRepresentable {
         threeFingerTap.delaysTouchesBegan = false
         threeFingerTap.delegate = context.coordinator
         container.addGestureRecognizer(threeFingerTap)
-
-        let twoFingerDoubleTap = UITapGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleZoomPillToggleGesture)
-        )
-        twoFingerDoubleTap.numberOfTouchesRequired = 2
-        twoFingerDoubleTap.numberOfTapsRequired = 2
-        twoFingerDoubleTap.cancelsTouchesInView = false
-        twoFingerDoubleTap.delaysTouchesBegan = false
-        twoFingerDoubleTap.delegate = context.coordinator
-        container.addGestureRecognizer(twoFingerDoubleTap)
 
         let capturedController = controller
         let capturedOpenControls = onOpenControls
@@ -776,6 +896,7 @@ struct DesktopWebView: UIViewRepresentable {
         context.coordinator.mainWebView = webView
         context.coordinator.anchorView = container
         DiscordClipsModule.shared.attachWebView(webView)
+        container.applyKeyboardStealthState()
 
         if let pendingURL = controller.pendingDeepLinkURL {
             controller.pendingDeepLinkURL = nil
@@ -803,18 +924,21 @@ struct DesktopWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: DesktopContainerView, context: Context) {
+        uiView.controller = controller
         uiView.scaleMode = scaleMode
         uiView.customZoom = customZoom
         controller.containerView = uiView
         context.coordinator.mainWebView = uiView.webView
         context.coordinator.anchorView = uiView
         DiscordClipsModule.shared.attachWebView(uiView.webView)
+        uiView.applyKeyboardStealthState()
     }
 
     static func dismantleUIView(_ uiView: DesktopContainerView, coordinator: Coordinator) {
         coordinator.cancelRevealFallback()
         coordinator.removeLifecycleObservers()
         coordinator.stopScreenShareCapture(sessionId: nil)
+        DesktopContainerView.restoreKeyboardWindowsIfInactive()
         DiscordClipsModule.shared.attachWebView(nil)
         let contentController = uiView.webView.configuration.userContentController
         contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.nativeBridgeHandlerName)
@@ -1050,6 +1174,11 @@ struct DesktopWebView: UIViewRepresentable {
 
         // MARK: Gesture Handling
 
+        @objc func handleOpenControlsGesture() {
+            DiscordUtilsModule.shared.triggerContextMenuHaptic()
+            onOpenControls()
+        }
+
         @objc func handleZoomPillToggleGesture() {
             DiscordUtilsModule.shared.triggerContextMenuHaptic()
             onToggleZoomPill()
@@ -1097,6 +1226,8 @@ struct DesktopWebView: UIViewRepresentable {
                     controller.isLoading = false
                 }
                 controller.applyZoom()
+                controller.pushHookVisibilityUpdate()
+                controller.pushHookStreamModeUpdate()
                 if DiscordPreferences.shared.rpcEnabled {
                     controller.pushRPCUpdate()
                 }
@@ -1481,6 +1612,8 @@ struct DesktopWebView: UIViewRepresentable {
             }
             controller.loadError = nil
             controller.applyZoom()
+            controller.pushHookVisibilityUpdate()
+            controller.pushHookStreamModeUpdate()
             if controller.isLoading {
                 scheduleRevealFallback()
             }
