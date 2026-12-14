@@ -18,7 +18,13 @@ struct ContentView: View {
     private let discordBlurple = Color(red: 88 / 255, green: 101 / 255, blue: 242 / 255)
     private let discordGreen = Color(red: 35 / 255, green: 165 / 255, blue: 90 / 255)
     private let discordRed = Color(red: 242 / 255, green: 63 / 255, blue: 66 / 255)
-    private let quickZoomPresets: [Int] = [10, 25, 50, 75, 100, 150, 250, 500]
+    private let quickZoomPresets: [Int] = [25, 35, 45, 60, 75, 100, 150, 250, 500]
+    private let monitorPresets: [(label: String, width: Double)] = [
+        ("HD", 1280),
+        ("1080p", 1920),
+        ("2K", 2560),
+        ("4K", 3400)
+    ]
 
     @MainActor
     init() {
@@ -408,7 +414,7 @@ struct ContentView: View {
                 Spacer()
                 HStack(spacing: 4) {
                     Button {
-                        stepZoom(by: -0.10)
+                        stepZoom(by: -0.05)
                     } label: {
                         Image(systemName: "minus")
                             .font(.system(size: 11, weight: .bold))
@@ -417,14 +423,14 @@ struct ContentView: View {
                             .background(Circle().fill(Color.white.opacity(0.10)))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Reducir zoom 10%")
+                    .accessibilityLabel("Más resolución (reducir escala 5%)")
 
                     Button {
                         DiscordUtilsModule.shared.triggerLightHaptic()
                         showQuickZoomBar.toggle()
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "magnifyingglass")
+                            Image(systemName: "display")
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundColor(showQuickZoomBar ? discordGreen : discordBlurple)
 
@@ -436,10 +442,10 @@ struct ContentView: View {
                         .padding(.vertical, 5)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Abrir barra rápida de zoom 1% a 500%")
+                    .accessibilityLabel("Abrir barra rápida de resolución y zoom 1% a 500%")
 
                     Button {
-                        stepZoom(by: 0.10)
+                        stepZoom(by: 0.05)
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 11, weight: .bold))
@@ -448,7 +454,7 @@ struct ContentView: View {
                             .background(Circle().fill(Color.white.opacity(0.10)))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Aumentar zoom 10%")
+                    .accessibilityLabel("Acercar zoom 5%")
 
                     Button {
                         openControlsSheet()
@@ -492,13 +498,13 @@ struct ContentView: View {
             if showQuickZoomBar {
                 VStack(spacing: 8) {
                     HStack {
-                        Text("Zoom Libre (1% – 500%)")
+                        Text("Monitor Virtual PC")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(.white)
                         Spacer()
-                        Text("\(activeZoomPercent)% · \(controller.effectiveDesktopWidth)px")
+                        Text("\(controller.effectiveDesktopWidth)×\(controller.effectiveDesktopHeight) · \(activeZoomPercent)%")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundColor(discordBlurple)
+                            .foregroundColor(discordGreen)
                         Button {
                             DiscordUtilsModule.shared.triggerLightHaptic()
                             preferences.scaleMode = .auto
@@ -514,15 +520,41 @@ struct ContentView: View {
                         .buttonStyle(.plain)
                     }
 
+                    HStack(spacing: 6) {
+                        ForEach(monitorPresets, id: \.label) { preset in
+                            let isNear = abs(controller.effectiveDesktopWidth - Int(preset.width)) < 90
+                            Button {
+                                DiscordUtilsModule.shared.triggerLightHaptic()
+                                controller.setTargetVirtualResolution(widthPixels: preset.width)
+                            } label: {
+                                VStack(spacing: 1) {
+                                    Text(preset.label)
+                                        .font(.system(size: 10, weight: .heavy))
+                                    Text("\(Int(preset.width))px")
+                                        .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                                        .opacity(0.8)
+                                }
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(isNear ? discordBlurple : discordDarkBG)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
                     HStack(spacing: 8) {
-                        Text("1%")
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.6))
+                        Text("+Res")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(discordGreen)
                         Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01)
                             .tint(discordBlurple)
-                        Text("500%")
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.6))
+                        Text("+Zoom")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.75))
                     }
 
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -550,7 +582,7 @@ struct ContentView: View {
                     }
                 }
                 .padding(10)
-                .frame(maxWidth: 330)
+                .frame(maxWidth: 340)
                 .background(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(discordSurface.opacity(0.97))

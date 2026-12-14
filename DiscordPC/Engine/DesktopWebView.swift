@@ -22,8 +22,9 @@ extension UIWindow {
 final class DesktopWebController: ObservableObject {
     @Published var isLoading: Bool = true
     @Published var loadError: String? = nil
-    @Published var currentZoom: Double = 0.65
-    @Published var effectiveDesktopWidth: Int = 980
+    @Published var currentZoom: Double = 0.53
+    @Published var effectiveDesktopWidth: Int = 1600
+    @Published var effectiveDesktopHeight: Int = 740
     @Published var activeURLString: String = DiscordPreferences.shared.releaseChannel.appURL.absoluteString
     @Published var popupWebView: WKWebView? = nil
 
@@ -67,6 +68,24 @@ final class DesktopWebController: ObservableObject {
 
     func applyZoom() {
         containerView?.applyLayoutAndZoom(force: true)
+    }
+
+    /// Sets customZoom so the virtual PC monitor width equals `targetPixels` (e.g., 1280, 1920, 2560, 3400)
+    /// regardless of iPhone screen size or orientation.
+    func setTargetVirtualResolution(widthPixels: Double) {
+        let safeTarget = max(320.0, min(widthPixels, 12000.0))
+        let screenW: Double
+        if let container = containerView, container.bounds.width > 50 {
+            screenW = Double(container.bounds.width)
+        } else {
+            let bounds = UIScreen.main.bounds
+            screenW = Double(max(bounds.width, 320))
+        }
+        let targetZoom = min(max(screenW / safeTarget, 0.01), 5.00)
+        let prefs = DiscordPreferences.shared
+        prefs.scaleMode = .custom
+        prefs.customZoom = targetZoom
+        applyZoom()
     }
 
     func sendShortcut(key: String, ctrl: Bool = false, shift: Bool = false, alt: Bool = false) {
@@ -217,7 +236,7 @@ final class DesktopContainerView: UIView {
         }
     }
 
-    var onZoomUpdated: ((Double, Int) -> Void)?
+    var onZoomUpdated: ((Double, Int, Int) -> Void)?
     var onOpenControls: (() -> Void)?
     var onSendShortcut: ((String, Bool, Bool, Bool) -> Void)?
     var onReload: (() -> Void)?
@@ -234,15 +253,13 @@ final class DesktopContainerView: UIView {
 
         let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
         backgroundColor = discordDark
+        clipsToBounds = true
 
-        webView.translatesAutoresizingMaskIntoConstraints = false
+        // Use explicit virtual-monitor bounds + center + CGAffineTransform instead of AutoLayout
+        // so WKWebView renders genuine high-resolution PC viewports (1280px, 1920px, 2560px, 4K).
+        webView.translatesAutoresizingMaskIntoConstraints = true
+        webView.autoresizingMask = []
         addSubview(webView)
-        NSLayoutConstraint.activate([
-            webView.topAnchor.constraint(equalTo: topAnchor),
-            webView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            webView.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
     }
 
     required init?(coder: NSCoder) {
@@ -415,18 +432,48 @@ final class DesktopContainerView: UIView {
         )
 
         let widthChanged = abs(viewWidth - lastAppliedSize.width) > 1.5
+        let heightChanged = abs(viewHeight - lastAppliedSize.height) > 1.5
         let safeChanged = safeAreaInsets != lastAppliedSafeArea
         let zoomChanged = abs(result.zoom - lastAppliedZoom) > 0.002
 
-        guard force || widthChanged || safeChanged || zoomChanged else { return }
+        guard force || widthChanged || heightChanged || safeChanged || zoomChanged else { return }
 
         lastAppliedSize = bounds.size
         lastAppliedSafeArea = safeAreaInsets
         lastAppliedZoom = result.zoom
 
-        if force || zoomChanged {
-            webView.pageZoom = CGFloat(result.pageZoom)
-            webView.scrollView.isScrollEnabled = result.allowScroll
+        let effectiveSafeDivisor: CGFloat
+
+        if result.zoom <= 1.001 {
+            // TRUE VIRTUAL PC MONITOR MODE (1% .. 100%):
+            // Give WKWebView an expanded high-resolution desktop canvas (e.g., 1920x885 or 2560x1180)
+            // and GPU-scale it cleanly onto the iPhone Retina screen. Touch coordinates are mapped
+            // automatically by UIKit and Discord's Flexbox/modals/popouts behave like a real PC monitor.
+            let nativeScale = CGFloat(max(result.zoom, 0.25))
+            let virtualWidth = ceil(viewWidth / nativeScale)
+            let virtualHeight = ceil(viewHeight / nativeScale)
+
+            webView.pageZoom = 1.0
+            webView.transform = .identity
+            webView.bounds = CGRect(x: 0, y: 0, width: virtualWidth, height: virtualHeight)
+            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+            webView.transform = CGAffineTransform(scaleX: nativeScale, y: nativeScale)
+            webView.scrollView.isScrollEnabled = false
+            webView.scrollView.contentOffset = .zero
+            effectiveSafeDivisor = nativeScale
+        } else {
+            // ZOOM-IN MODE (101% .. 500%):
+            // Keep 1:1 frame and let WKWebView.pageZoom magnify up to 500% with free touch panning.
+            let zoomInFactor = CGFloat(min(result.zoom, 5.0))
+            webView.transform = .identity
+            webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
+            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+            webView.pageZoom = zoomInFactor
+            webView.scrollView.isScrollEnabled = true
+            effectiveSafeDivisor = zoomInFactor
+        }
+
+        if force || zoomChanged || widthChanged || heightChanged {
             let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
                 cssZoom: result.cssZoom,
                 allowScroll: result.allowScroll
@@ -434,12 +481,11 @@ final class DesktopContainerView: UIView {
             webView.evaluateJavaScript(zoomCSS, completionHandler: nil)
         }
 
-        if force || safeChanged || zoomChanged {
-            let zoomCG = CGFloat(max(result.pageZoom, 0.25))
-            let topInset = safeAreaInsets.top / zoomCG
-            let bottomInset = safeAreaInsets.bottom / zoomCG
-            let leftInset = safeAreaInsets.left / zoomCG
-            let rightInset = safeAreaInsets.right / zoomCG
+        if force || safeChanged || zoomChanged || widthChanged || heightChanged {
+            let topInset = safeAreaInsets.top / effectiveSafeDivisor
+            let bottomInset = safeAreaInsets.bottom / effectiveSafeDivisor
+            let leftInset = safeAreaInsets.left / effectiveSafeDivisor
+            let rightInset = safeAreaInsets.right / effectiveSafeDivisor
 
             let safeAreaJS = DesktopIdentityScripts.updateSafeAreaJS(
                 top: topInset,
@@ -450,7 +496,8 @@ final class DesktopContainerView: UIView {
             webView.evaluateJavaScript(safeAreaJS, completionHandler: nil)
         }
 
-        onZoomUpdated?(result.zoom, result.effectiveWidth)
+        let effectiveHeight = max(64, Int(round(Double(viewHeight) / result.zoom)))
+        onZoomUpdated?(result.zoom, result.effectiveWidth, effectiveHeight)
     }
 }
 
@@ -575,13 +622,16 @@ struct DesktopWebView: UIViewRepresentable {
 
         let capturedController = controller
         let capturedOpenControls = onOpenControls
-        container.onZoomUpdated = { zoom, effectiveWidth in
+        container.onZoomUpdated = { zoom, effectiveWidth, effectiveHeight in
             Task { @MainActor in
                 if abs(capturedController.currentZoom - zoom) > 0.001 {
                     capturedController.currentZoom = zoom
                 }
                 if capturedController.effectiveDesktopWidth != effectiveWidth {
                     capturedController.effectiveDesktopWidth = effectiveWidth
+                }
+                if capturedController.effectiveDesktopHeight != effectiveHeight {
+                    capturedController.effectiveDesktopHeight = effectiveHeight
                 }
             }
         }

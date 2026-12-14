@@ -157,10 +157,10 @@ enum DesktopIdentityScripts {
                 const origAW = Object.getOwnPropertyDescriptor(screenProto, "availWidth")?.get;
                 const origAH = Object.getOwnPropertyDescriptor(screenProto, "availHeight")?.get;
 
-                const desktopW = () => Math.max(origW ? origW.call(window.screen) : 0, window.innerWidth || 0, 1280);
-                const desktopH = () => Math.max(origH ? origH.call(window.screen) : 0, window.innerHeight || 0, 720);
-                const desktopAW = () => Math.max(origAW ? origAW.call(window.screen) : 0, window.innerWidth || 0, 1280);
-                const desktopAH = () => Math.max(origAH ? origAH.call(window.screen) : 0, window.innerHeight || 0, 720);
+                const desktopW = () => Math.max(origW ? origW.call(window.screen) : 0, window.innerWidth || 0, 1920);
+                const desktopH = () => Math.max(origH ? origH.call(window.screen) : 0, window.innerHeight || 0, 1080);
+                const desktopAW = () => Math.max(origAW ? origAW.call(window.screen) : 0, window.innerWidth || 0, 1920);
+                const desktopAH = () => Math.max(origAH ? origAH.call(window.screen) : 0, window.innerHeight || 0, 1080);
 
                 Object.defineProperty(screenProto, "width", { configurable: true, get: desktopW });
                 Object.defineProperty(screenProto, "height", { configurable: true, get: desktopH });
@@ -1495,16 +1495,53 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             }
 
+            // 5. Auto-hide false-positive "Corrupt installation" banner (appears on Desktop when WebRTC replaces Windows C++ discord_voice.node)
+            function hideCorruptInstallBanner() {
+                try {
+                    const notices = document.querySelectorAll("[class*='notice_'], [class*='Notice_'], [role='alert']");
+                    for (const el of notices) {
+                        if (el.dataset && el.dataset.landerHiddenCorrupt === "1") continue;
+                        const txt = (el.textContent || "").toLowerCase();
+                        const hasCorruptLink = Boolean(
+                            el.querySelector("a[href*='360045138571'], a[href*='corrupt'], a[href*='reinstall']")
+                        );
+                        const isCorruptText =
+                            txt.includes("corrupt") ||
+                            txt.includes("corrupta") ||
+                            txt.includes("dañada") ||
+                            (txt.includes("instalación") && txt.includes("arreglar")) ||
+                            (txt.includes("installation") && txt.includes("fix"));
+                        if (hasCorruptLink || isCorruptText) {
+                            el.style.setProperty("display", "none", "important");
+                            if (el.dataset) el.dataset.landerHiddenCorrupt = "1";
+                        }
+                    }
+                } catch (_) {}
+            }
+
             function bootUX() {
                 ensureDesktopPlatformClass();
                 installDesktopCSS();
                 attachAppReadyDetector();
+                hideCorruptInstallBanner();
 
                 if (document.documentElement) {
                     new MutationObserver(ensureDesktopPlatformClass).observe(document.documentElement, {
                         attributes: true,
                         attributeFilter: ["class"]
                     });
+                }
+
+                const mountTarget = document.getElementById("app-mount") || document.body || document.documentElement;
+                if (mountTarget && typeof MutationObserver !== "undefined") {
+                    let bannerTimer = null;
+                    new MutationObserver(() => {
+                        if (bannerTimer !== null) return;
+                        bannerTimer = setTimeout(() => {
+                            bannerTimer = null;
+                            hideCorruptInstallBanner();
+                        }, 120);
+                    }).observe(mountTarget, { childList: true, subtree: true });
                 }
             }
 

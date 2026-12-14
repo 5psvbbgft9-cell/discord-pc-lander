@@ -60,26 +60,26 @@ enum ScaleMode: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .auto:
-            return "Automática"
+            return "Auto HD"
         case .compact:
             return "Compacta"
         case .desktop1280:
-            return "1280px"
+            return "1080p"
         case .custom:
-            return "Manual"
+            return "Libre"
         }
     }
 
     var subtitle: String {
         switch self {
         case .auto:
-            return "820px vertical / 1180px horizontal"
+            return "Monitor virtual 1040px vertical / 1600px horizontal"
         case .compact:
-            return "740px vertical / 1020px horizontal"
+            return "820px vertical / 1280px horizontal (texto más grande)"
         case .desktop1280:
-            return "Escritorio completo 1280px siempre"
+            return "Monitor Full HD 1920px real siempre"
         case .custom:
-            return "Zoom libre 1% – 500% controlado por Rust"
+            return "Resolución y zoom libre 1% – 500% por GPU + Rust"
         }
     }
 
@@ -99,13 +99,13 @@ enum ScaleMode: String, CaseIterable, Identifiable {
     func targetDesktopWidth(isLandscape: Bool) -> CGFloat {
         switch self {
         case .auto:
-            return isLandscape ? 1180 : 820
+            return isLandscape ? 1600 : 1040
         case .compact:
-            return isLandscape ? 1020 : 740
+            return isLandscape ? 1280 : 820
         case .desktop1280:
-            return 1280
+            return 1920
         case .custom:
-            return 1280
+            return 1920
         }
     }
 }

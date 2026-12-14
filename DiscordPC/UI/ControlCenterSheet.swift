@@ -41,7 +41,13 @@ struct ControlCenterSheet: View {
     private let discordBlurple = Color(red: 88 / 255, green: 101 / 255, blue: 242 / 255)
     private let discordGreen = Color(red: 35 / 255, green: 165 / 255, blue: 90 / 255)
     private let discordRed = Color(red: 242 / 255, green: 63 / 255, blue: 66 / 255)
-    private let zoomPresets: [Int] = [10, 25, 50, 75, 100, 150, 200, 300, 500]
+    private let zoomPresets: [Int] = [25, 35, 45, 60, 75, 100, 150, 250, 500]
+    private let monitorPresets: [(label: String, width: Double)] = [
+        ("HD 720p", 1280),
+        ("Full HD", 1920),
+        ("2K QHD", 2560),
+        ("4K UHD", 3400)
+    ]
 
     private var liveZoomBinding: Binding<Double> {
         Binding(
@@ -89,7 +95,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v9.0 EQUIBOP")
+                                Text("v9.2 EQUIBOP")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -162,24 +168,50 @@ struct ControlCenterSheet: View {
 
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("Zoom Rust (1% – 500%)")
+                            Text("Monitor Virtual y Zoom (1% – 500%)")
                                 .font(.subheadline)
                                 .fontWeight(.semibold)
                             Spacer()
-                            Text("\(Int(round(liveZoomBinding.wrappedValue * 100)))% · \(controller.effectiveDesktopWidth) px")
+                            Text("\(controller.effectiveDesktopWidth)×\(controller.effectiveDesktopHeight) · \(Int(round(liveZoomBinding.wrappedValue * 100)))%")
                                 .font(.system(.footnote, design: .monospaced))
-                                .foregroundColor(discordBlurple)
+                                .foregroundColor(discordGreen)
+                        }
+
+                        HStack(spacing: 6) {
+                            ForEach(monitorPresets, id: \.label) { preset in
+                                let isNear = abs(controller.effectiveDesktopWidth - Int(preset.width)) < 90
+                                Button {
+                                    DiscordUtilsModule.shared.triggerLightHaptic()
+                                    controller.setTargetVirtualResolution(widthPixels: preset.width)
+                                } label: {
+                                    VStack(spacing: 2) {
+                                        Text(preset.label)
+                                            .font(.system(size: 10, weight: .bold))
+                                        Text("\(Int(preset.width))px")
+                                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                            .opacity(0.75)
+                                    }
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(isNear ? discordBlurple : discordDarkBG)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
 
                         HStack(spacing: 10) {
                             Button {
                                 DiscordUtilsModule.shared.triggerLightHaptic()
-                                let next = min(max(liveZoomBinding.wrappedValue - 0.10, 0.01), 5.00)
+                                let next = min(max(liveZoomBinding.wrappedValue - 0.05, 0.01), 5.00)
                                 preferences.scaleMode = .custom
                                 preferences.customZoom = next
                                 controller.applyZoom()
                             } label: {
-                                Text("-10%")
+                                Text("-5%")
                                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 8)
@@ -193,12 +225,12 @@ struct ControlCenterSheet: View {
 
                             Button {
                                 DiscordUtilsModule.shared.triggerLightHaptic()
-                                let next = min(max(liveZoomBinding.wrappedValue + 0.10, 0.01), 5.00)
+                                let next = min(max(liveZoomBinding.wrappedValue + 0.05, 0.01), 5.00)
                                 preferences.scaleMode = .custom
                                 preferences.customZoom = next
                                 controller.applyZoom()
                             } label: {
-                                Text("+10%")
+                                Text("+5%")
                                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 8)

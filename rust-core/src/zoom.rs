@@ -33,18 +33,18 @@ pub fn compute_zoom(
     };
 
     let raw_zoom = match scale_mode {
-        // Auto adaptive PC scale
+        // Auto high-res PC monitor scale
         0 => {
-            let target = if is_landscape { 1180.0 } else { 820.0 };
+            let target = if is_landscape { 1600.0 } else { 1040.0 };
             safe_width / target
         }
         // Compact PC scale (larger text)
         1 => {
-            let target = if is_landscape { 1020.0 } else { 740.0 };
+            let target = if is_landscape { 1280.0 } else { 820.0 };
             safe_width / target
         }
-        // Fixed 1280px monitor
-        2 => safe_width / 1280.0,
+        // Fixed 1920px Full HD monitor
+        2 => safe_width / 1920.0,
         // Manual 1% - 500%
         _ => custom_zoom,
     };
