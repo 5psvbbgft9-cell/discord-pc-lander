@@ -2,9 +2,9 @@ use serde::Serialize;
 
 pub const MIN_ZOOM: f64 = 0.01; // 1%
 pub const MAX_ZOOM: f64 = 5.00; // 500%
-// Keep native GPU WebView tile backing store bounded (cuts Retina VRAM by ~70% to stop iOS Jetsam reloads)
-// while handing ultra-high virtual resolutions (<45%) smoothly to zero-VRAM CSS zoom.
-const WK_MIN_PAGE_ZOOM: f64 = 0.45;
+// Use native WKWebView.pageZoom (0.25..5.0) on a 1:1 screen-sized WebView frame to cut Retina GPU
+// VRAM by ~5x-6x (stopping iOS Jetsam reloads) while delegating ultra-wide zooms (<25%) to CSS zoom.
+const WK_MIN_PAGE_ZOOM: f64 = 0.25;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

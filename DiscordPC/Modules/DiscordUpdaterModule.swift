@@ -251,6 +251,46 @@ final class DiscordUpdaterModule: ObservableObject {
         return scripts
     }
 
+    @MainActor
+    func hookUserScript(streamHiddenInitially: Bool, userVisibleInitially: Bool) -> WKUserScript? {
+        guard let hookURL = Bundle.main.url(forResource: "lander_hook", withExtension: "js", subdirectory: "Hook"),
+              let rawJS = try? String(contentsOf: hookURL, encoding: .utf8),
+              rawJS.utf8.count > 10_000 else {
+            return nil
+        }
+
+        let streamFlag = streamHiddenInitially ? "true" : "false"
+        let visibleFlag = userVisibleInitially ? "true" : "false"
+
+        let guardedHook = """
+        if ((function() {
+            var h = (window.location && window.location.hostname || "").toLowerCase();
+            var isDiscord =
+                h === "discord.com" ||
+                h.endsWith(".discord.com") ||
+                h === "discordapp.com" ||
+                h.endsWith(".discordapp.com");
+            if (!isDiscord || window.__landerHookBootstrapped) return false;
+            window.__landerHookBootstrapped = true;
+            window.__landerHookStreamHidden = \(streamFlag);
+            window.__landerHookUserVisible = \(visibleFlag);
+            return true;
+        })()) {
+            try {
+        \(rawJS)
+            } catch (err) {
+                console.error("[DiscordPC] Audio Hook bootstrap error:", err);
+            }
+        }
+        """
+
+        return WKUserScript(
+            source: guardedHook,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        )
+    }
+
     func updateEquicordFromGitHub() async throws -> String {
         await MainActor.run {
             self.isUpdating = true

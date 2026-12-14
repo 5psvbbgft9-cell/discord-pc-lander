@@ -7,6 +7,8 @@ extension Notification.Name {
     static let discordRPCDidChange = Notification.Name("DiscordPC.rpcDidChange")
     static let discordDeviceDidShake = Notification.Name("DiscordPC.deviceDidShake")
     static let discordVoiceX10DidChange = Notification.Name("DiscordPC.voiceX10DidChange")
+    static let discordHookVisibilityDidChange = Notification.Name("DiscordPC.hookVisibilityDidChange")
+    static let discordStreamModeDidChange = Notification.Name("DiscordPC.streamModeDidChange")
 }
 
 enum DiscordReleaseChannel: String, CaseIterable, Identifiable {
@@ -213,9 +215,13 @@ final class DiscordPreferences: ObservableObject {
         static let voiceX10Stereo = "v94.voiceX10Stereo"
         static let voiceX10BypassProcessing = "v94.voiceX10BypassProcessing"
         static let voiceX10Overdrive = "v94.voiceX10Overdrive"
+        static let hookEnabled = "v95.hookEnabled"
+        static let hookVisible = "v95.hookVisible"
+        static let streamProofMode = "v95.streamProofMode"
         static let migratedV90Equibop = "v90.migratedEquibopPort"
         static let migratedV93CleanPill = "v93.migratedCleanPill"
         static let migratedV94VoiceX10 = "v94.migratedVoiceX10"
+        static let migratedV95PCBarAndHook = "v95.migratedPCBarAndHook"
     }
 
     @Published var releaseChannel: DiscordReleaseChannel {
@@ -380,6 +386,26 @@ final class DiscordPreferences: ObservableObject {
         }
     }
 
+    @Published var hookEnabled: Bool {
+        didSet {
+            defaults.set(hookEnabled, forKey: Keys.hookEnabled)
+        }
+    }
+
+    @Published var hookVisible: Bool {
+        didSet {
+            defaults.set(hookVisible, forKey: Keys.hookVisible)
+            NotificationCenter.default.post(name: .discordHookVisibilityDidChange, object: nil)
+        }
+    }
+
+    @Published var streamProofMode: Bool {
+        didSet {
+            defaults.set(streamProofMode, forKey: Keys.streamProofMode)
+            NotificationCenter.default.post(name: .discordStreamModeDidChange, object: nil)
+        }
+    }
+
     @Published var soundEffectsEnabled: Bool {
         didSet {
             defaults.set(soundEffectsEnabled, forKey: Keys.soundEffectsEnabled)
@@ -451,21 +477,28 @@ final class DiscordPreferences: ObservableObject {
         let needsV9Migration = !defaults.bool(forKey: Keys.migratedV90Equibop)
         let needsV93CleanPillMigration = !defaults.bool(forKey: Keys.migratedV93CleanPill)
 
+        let needsV95Migration = !defaults.bool(forKey: Keys.migratedV95PCBarAndHook)
+
         self.fullDesktopNativeShim = defaults.object(forKey: Keys.fullDesktopNativeShim) as? Bool ?? true
         if needsV9Migration {
             self.equicordEnabled = true
-            self.showDesktopTitlebar = false
+            self.showDesktopTitlebar = true
             self.showFloatingControlPill = false
             self.soundEffectsEnabled = false
             defaults.set(true, forKey: Keys.equicordEnabled)
-            defaults.set(false, forKey: Keys.showDesktopTitlebar)
+            defaults.set(true, forKey: Keys.showDesktopTitlebar)
             defaults.set(false, forKey: Keys.showFloatingControlPill)
             defaults.set(false, forKey: Keys.soundEffectsEnabled)
             defaults.set(true, forKey: Keys.migratedV90Equibop)
             defaults.set(true, forKey: Keys.migratedV93CleanPill)
         } else {
             self.equicordEnabled = defaults.object(forKey: Keys.equicordEnabled) as? Bool ?? true
-            self.showDesktopTitlebar = defaults.object(forKey: Keys.showDesktopTitlebar) as? Bool ?? false
+            if needsV95Migration {
+                self.showDesktopTitlebar = true
+                defaults.set(true, forKey: Keys.showDesktopTitlebar)
+            } else {
+                self.showDesktopTitlebar = defaults.object(forKey: Keys.showDesktopTitlebar) as? Bool ?? true
+            }
             if needsV93CleanPillMigration {
                 self.showFloatingControlPill = false
                 defaults.set(false, forKey: Keys.showFloatingControlPill)
@@ -474,6 +507,20 @@ final class DiscordPreferences: ObservableObject {
                 self.showFloatingControlPill = defaults.object(forKey: Keys.showFloatingControlPill) as? Bool ?? false
             }
             self.soundEffectsEnabled = defaults.object(forKey: Keys.soundEffectsEnabled) as? Bool ?? false
+        }
+
+        if needsV95Migration {
+            self.hookEnabled = true
+            self.hookVisible = true
+            self.streamProofMode = true
+            defaults.set(true, forKey: Keys.hookEnabled)
+            defaults.set(true, forKey: Keys.hookVisible)
+            defaults.set(true, forKey: Keys.streamProofMode)
+            defaults.set(true, forKey: Keys.migratedV95PCBarAndHook)
+        } else {
+            self.hookEnabled = defaults.object(forKey: Keys.hookEnabled) as? Bool ?? true
+            self.hookVisible = defaults.object(forKey: Keys.hookVisible) as? Bool ?? true
+            self.streamProofMode = defaults.object(forKey: Keys.streamProofMode) as? Bool ?? true
         }
         self.showOverlayHUD = defaults.object(forKey: Keys.showOverlayHUD) as? Bool ?? false
 
@@ -548,7 +595,7 @@ final class DiscordPreferences: ObservableObject {
         orientationMode = .auto
         fullDesktopNativeShim = true
         equicordEnabled = true
-        showDesktopTitlebar = false
+        showDesktopTitlebar = true
         showOverlayHUD = false
         showFloatingControlPill = false
         callAudioMode = .rawMeasurement
@@ -557,6 +604,9 @@ final class DiscordPreferences: ObservableObject {
         voiceX10Stereo = true
         voiceX10BypassProcessing = true
         voiceX10Overdrive = true
+        hookEnabled = true
+        hookVisible = true
+        streamProofMode = true
         krispEnabled = false
         krispNoiseGateDB = -45.0
         micInputGain = 1.0

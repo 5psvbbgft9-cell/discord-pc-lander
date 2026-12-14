@@ -34,7 +34,7 @@ struct ContentView: View {
     }
 
     private var webViewIdentity: String {
-        "\(preferences.equicordEnabled)-\(preferences.fullDesktopNativeShim)-\(preferences.releaseChannel.rawValue)-\(webViewRevision)"
+        "\(preferences.equicordEnabled)-\(preferences.hookEnabled)-\(preferences.fullDesktopNativeShim)-\(preferences.releaseChannel.rawValue)-\(webViewRevision)"
     }
 
     private var popupSheetPresented: Binding<Bool> {
@@ -85,6 +85,7 @@ struct ContentView: View {
                     customZoom: preferences.customZoom,
                     releaseChannel: preferences.releaseChannel,
                     equicordEnabled: preferences.equicordEnabled,
+                    hookEnabled: preferences.hookEnabled,
                     fullDesktopNativeShim: preferences.fullDesktopNativeShim,
                     onOpenControls: {
                         openControlsSheet()
@@ -153,6 +154,12 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .discordVoiceX10DidChange)) { _ in
             controller.pushVoiceX10Update()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .discordHookVisibilityDidChange)) { _ in
+            controller.pushHookVisibilityUpdate()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .discordStreamModeDidChange)) { _ in
+            controller.pushHookStreamModeUpdate()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .discordDeviceDidShake)) { _ in
             openControlsSheet()
         }
@@ -198,145 +205,155 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Windows Discord PC Titlebar
+    // MARK: - Windows Discord PC Titlebar (Authentic — □ × Caption Controls)
 
     private var windowsDesktopTitlebar: some View {
-        let isNativePC = preferences.fullDesktopNativeShim
-        let identityAccent = isNativePC ? discordGreen : Color.orange
-        let identityLabel = isNativePC ? "EQUIBOP PC" : "WEB"
-
-        return HStack(spacing: 8) {
+        HStack(spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(discordBlurple)
-
-                Text("DISCORD")
-                    .font(.system(size: 11, weight: .heavy, design: .rounded))
-                    .tracking(0.8)
-                    .foregroundColor(.white.opacity(0.92))
-
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(identityAccent)
-                        .frame(width: 6, height: 6)
-
-                    Text("\(identityLabel) · \(preferences.releaseChannel.title.uppercased())")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.78))
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(discordSurface)
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                        )
-                )
+                Text("Discord")
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
                 if voiceModule.isCallActive {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(discordGreen)
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(discordGreen)
+                            .frame(width: 6, height: 6)
+                        Text("Yeti X")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(discordGreen)
+                    }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(discordGreen.opacity(0.14)))
+                }
+
+                if controller.isStreamStealthActive {
+                    HStack(spacing: 3) {
+                        Image(systemName: "eye.slash.fill")
+                            .font(.system(size: 8, weight: .bold))
+                        Text("STREAM")
+                            .font(.system(size: 8, weight: .heavy, design: .monospaced))
+                    }
+                    .foregroundColor(discordBlurple)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(discordBlurple.opacity(0.16)))
                 }
             }
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 6) {
+            // Compact quick utility triggers (Zoom, Hook visibility, Control Center)
+            HStack(spacing: 4) {
                 Button {
-                    DiscordUtilsModule.shared.triggerLightHaptic()
-                    controller.sendShortcut(key: "k", ctrl: true, shift: false, alt: false)
+                    toggleFloatingZoomPill()
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "magnifyingglass")
+                        Image(systemName: "display")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text("\(activeZoomPercent)%")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundColor(preferences.showFloatingControlPill ? .white : Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(preferences.showFloatingControlPill ? discordBlurple.opacity(0.75) : Color.white.opacity(0.06))
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Mostrar u ocultar barra de zoom y resolución")
+
+                if preferences.hookEnabled {
+                    Button {
+                        DiscordUtilsModule.shared.triggerLightHaptic()
+                        preferences.hookVisible.toggle()
+                    } label: {
+                        Image(systemName: preferences.hookVisible ? "waveform" : "waveform.slash")
                             .font(.system(size: 10, weight: .semibold))
-                        Text("Ctrl+K")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    }
-                    .foregroundColor(.white.opacity(0.85))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(discordSurface)
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Buscador rápido Ctrl+K")
-
-                Button {
-                    DiscordUtilsModule.shared.triggerLightHaptic()
-                    clipsModule.toggleRecording()
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(clipsModule.isRecording ? discordRed : Color.white.opacity(0.55))
-                            .frame(width: 7, height: 7)
-
-                        if clipsModule.isRecording {
-                            Text(formattedClipSeconds)
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(discordRed)
-                        }
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(clipsModule.isRecording ? discordRed.opacity(0.2) : discordSurface)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(clipsModule.isRecording ? discordRed.opacity(0.5) : Color.clear, lineWidth: 1)
+                            .foregroundColor(preferences.hookVisible ? discordGreen : Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
+                            .frame(width: 24, height: 20)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(Color.white.opacity(0.06))
                             )
-                    )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Mostrar u ocultar panel del Audio Hook")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(clipsModule.isRecording ? "Detener grabación de clip" : "Grabar clip")
-
-                Button {
-                    DiscordUtilsModule.shared.triggerLightHaptic()
-                    preferences.showOverlayHUD.toggle()
-                } label: {
-                    Image(systemName: "gauge.with.dots.needle.67percent")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(preferences.showOverlayHUD ? .white : .white.opacity(0.75))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(preferences.showOverlayHUD ? discordBlurple : discordSurface)
-                        )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Mostrar u ocultar Overlay HUD")
 
                 Button {
                     openControlsSheet()
                 } label: {
                     Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.9))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255))
+                        .frame(width: 24, height: 20)
                         .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(discordSurface)
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
                         )
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Abrir centro de control de Discord PC")
             }
+
+            // Authentic Windows PC Caption Buttons (—  □  ×)
+            HStack(spacing: 0) {
+                Button {
+                    DiscordUtilsModule.shared.triggerLightHaptic()
+                } label: {
+                    Rectangle()
+                        .fill(Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255))
+                        .frame(width: 10, height: 1.2)
+                        .frame(width: 30, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Minimizar ventana PC")
+
+                Button {
+                    DiscordUtilsModule.shared.triggerLightHaptic()
+                } label: {
+                    Rectangle()
+                        .stroke(Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255), lineWidth: 1.1)
+                        .frame(width: 9, height: 9)
+                        .frame(width: 30, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Maximizar ventana PC")
+
+                Button {
+                    DiscordUtilsModule.shared.triggerLightHaptic()
+                } label: {
+                    ZStack {
+                        Rectangle()
+                            .fill(Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255))
+                            .frame(width: 11, height: 1.2)
+                            .rotationEffect(.degrees(45))
+                        Rectangle()
+                            .fill(Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255))
+                            .frame(width: 11, height: 1.2)
+                            .rotationEffect(.degrees(-45))
+                    }
+                    .frame(width: 30, height: 26)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cerrar ventana PC")
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.leading, 10)
+        .padding(.trailing, 2)
+        .frame(height: 28)
         .background(discordDarkBG)
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(Color.white.opacity(0.06))
-                .frame(height: 1)
+                .fill(Color.white.opacity(0.05))
+                .frame(height: 0.75)
         }
     }
 
@@ -422,85 +439,10 @@ struct ContentView: View {
         VStack(alignment: .trailing, spacing: 8) {
             HStack {
                 Spacer()
-                HStack(spacing: 4) {
-                    Button {
-                        stepZoom(by: -0.05)
-                    } label: {
-                        Image(systemName: "minus")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.white.opacity(0.9))
-                            .frame(width: 24, height: 24)
-                            .background(Circle().fill(Color.white.opacity(0.10)))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Más resolución (reducir escala 5%)")
-
-                    Button {
-                        DiscordUtilsModule.shared.triggerLightHaptic()
-                        showQuickZoomBar.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "display")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(showQuickZoomBar ? discordGreen : discordBlurple)
-
-                            Text("\(activeZoomPercent)%")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white)
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 5)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Abrir barra rápida de resolución y zoom 1% a 500%")
-
-                    Button {
-                        stepZoom(by: 0.05)
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.white.opacity(0.9))
-                            .frame(width: 24, height: 24)
-                            .background(Circle().fill(Color.white.opacity(0.10)))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Acercar zoom 5%")
-
-                    Button {
-                        openControlsSheet()
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.white)
-                            .frame(width: 26, height: 24)
-                            .background(Capsule(style: .continuous).fill(discordBlurple))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Abrir centro de control completo")
-
-                    Button {
-                        toggleFloatingZoomPill()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.white.opacity(0.8))
-                            .frame(width: 22, height: 24)
-                            .background(Circle().fill(Color.white.opacity(0.10)))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Ocultar barra de zoom (toca 3 veces con 3 dedos para volver a mostrar)")
+                StreamProofWrapper(isProtected: preferences.streamProofMode) {
+                    floatingPillBody
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(discordSurface.opacity(0.95))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(discordBlurple.opacity(0.55), lineWidth: 1.2)
-                        )
-                )
-                .shadow(color: .black.opacity(0.5), radius: 10, x: 0, y: 4)
+                .fixedSize()
                 .offset(
                     x: pillOffset.width + pillDragDelta.width,
                     y: pillOffset.height + pillDragDelta.height
@@ -518,110 +460,199 @@ struct ContentView: View {
             }
 
             if showQuickZoomBar {
-                VStack(spacing: 8) {
-                    HStack {
-                        Text("Monitor Virtual PC")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.white)
-                        Spacer()
-                        Text("\(controller.effectiveDesktopWidth)×\(controller.effectiveDesktopHeight) · \(activeZoomPercent)%")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundColor(discordGreen)
-                        Button {
-                            DiscordUtilsModule.shared.triggerLightHaptic()
-                            preferences.scaleMode = .auto
-                            controller.applyZoom()
-                        } label: {
-                            Text("Auto")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(discordBlurple.opacity(0.85)))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    HStack(spacing: 6) {
-                        ForEach(monitorPresets, id: \.label) { preset in
-                            let isNear = abs(controller.effectiveDesktopWidth - Int(preset.width)) < 90
-                            Button {
-                                DiscordUtilsModule.shared.triggerLightHaptic()
-                                controller.setTargetVirtualResolution(widthPixels: preset.width)
-                            } label: {
-                                VStack(spacing: 1) {
-                                    Text(preset.label)
-                                        .font(.system(size: 10, weight: .heavy))
-                                    Text("\(Int(preset.width))px")
-                                        .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                                        .opacity(0.8)
-                                }
-                                .foregroundColor(.white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(isNear ? discordBlurple : discordDarkBG)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        Text("+Res")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundColor(discordGreen)
-                        Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01)
-                            .tint(discordBlurple)
-                        Text("+Zoom")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.75))
-                    }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
-                            ForEach(quickZoomPresets, id: \.self) { pct in
-                                let selected = preferences.scaleMode == .custom && activeZoomPercent == pct
-                                Button {
-                                    DiscordUtilsModule.shared.triggerLightHaptic()
-                                    preferences.scaleMode = .custom
-                                    preferences.customZoom = Double(pct) / 100.0
-                                    controller.applyZoom()
-                                } label: {
-                                    Text("\(pct)%")
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .foregroundColor(selected ? .white : .white.opacity(0.8))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(
-                                            Capsule().fill(selected ? discordBlurple : discordDarkBG)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
+                StreamProofWrapper(isProtected: preferences.streamProofMode) {
+                    quickZoomCardBody
                 }
-                .padding(10)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 340)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(discordSurface.opacity(0.97))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(discordBlurple.opacity(0.45), lineWidth: 1)
-                        )
-                )
-                .shadow(color: .black.opacity(0.55), radius: 14, x: 0, y: 6)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             Spacer()
         }
-        .padding(.top, preferences.showDesktopTitlebar ? 42 : 8)
+        .padding(.top, preferences.showDesktopTitlebar ? 34 : 8)
         .padding(.trailing, 10)
         .padding(.leading, 10)
+    }
+
+    private var floatingPillBody: some View {
+        HStack(spacing: 4) {
+            Button {
+                stepZoom(by: -0.05)
+            } label: {
+                Image(systemName: "minus")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.white.opacity(0.10)))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Más resolución (reducir escala 5%)")
+
+            Button {
+                DiscordUtilsModule.shared.triggerLightHaptic()
+                showQuickZoomBar.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "display")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(showQuickZoomBar ? discordGreen : discordBlurple)
+
+                    Text("\(activeZoomPercent)%")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Abrir barra rápida de resolución y zoom 1% a 500%")
+
+            Button {
+                stepZoom(by: 0.05)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.white.opacity(0.10)))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Acercar zoom 5%")
+
+            Button {
+                openControlsSheet()
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 26, height: 24)
+                    .background(Capsule(style: .continuous).fill(discordBlurple))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Abrir centro de control completo")
+
+            Button {
+                toggleFloatingZoomPill()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white.opacity(0.8))
+                    .frame(width: 22, height: 24)
+                    .background(Circle().fill(Color.white.opacity(0.10)))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Ocultar barra de zoom")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background(
+            Capsule(style: .continuous)
+                .fill(discordSurface.opacity(0.95))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(discordBlurple.opacity(0.55), lineWidth: 1.2)
+                )
+        )
+        .shadow(color: .black.opacity(0.5), radius: 10, x: 0, y: 4)
+    }
+
+    private var quickZoomCardBody: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("Monitor Virtual PC")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white)
+                Spacer()
+                Text("\(controller.effectiveDesktopWidth)×\(controller.effectiveDesktopHeight) · \(activeZoomPercent)%")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(discordGreen)
+                Button {
+                    DiscordUtilsModule.shared.triggerLightHaptic()
+                    preferences.scaleMode = .auto
+                    controller.applyZoom()
+                } label: {
+                    Text("Auto")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(discordBlurple.opacity(0.85)))
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(monitorPresets, id: \.label) { preset in
+                    let isNear = abs(controller.effectiveDesktopWidth - Int(preset.width)) < 90
+                    Button {
+                        DiscordUtilsModule.shared.triggerLightHaptic()
+                        controller.setTargetVirtualResolution(widthPixels: preset.width)
+                    } label: {
+                        VStack(spacing: 1) {
+                            Text(preset.label)
+                                .font(.system(size: 10, weight: .heavy))
+                            Text("\(Int(preset.width))px")
+                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                                .opacity(0.8)
+                        }
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(isNear ? discordBlurple : discordDarkBG)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("+Res")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(discordGreen)
+                Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01)
+                    .tint(discordBlurple)
+                Text("+Zoom")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.75))
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(quickZoomPresets, id: \.self) { pct in
+                        let selected = preferences.scaleMode == .custom && activeZoomPercent == pct
+                        Button {
+                            DiscordUtilsModule.shared.triggerLightHaptic()
+                            preferences.scaleMode = .custom
+                            preferences.customZoom = Double(pct) / 100.0
+                            controller.applyZoom()
+                        } label: {
+                            Text("\(pct)%")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(selected ? .white : .white.opacity(0.8))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule().fill(selected ? discordBlurple : discordDarkBG)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(discordSurface.opacity(0.97))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(discordBlurple.opacity(0.45), lineWidth: 1)
+                )
+        )
+        .shadow(color: .black.opacity(0.55), radius: 14, x: 0, y: 6)
     }
 
     // MARK: - Helpers
@@ -657,8 +688,8 @@ private struct DesktopLaunchSplash: View {
 
     private var subtitleText: String {
         let base = fullDesktopNativeShim
-            ? "Equibop iOS v9.4 · Voice x10b + Arranque Rápido"
-            : "Discord PC v9.4 · Modo Compatibilidad"
+            ? "Equibop iOS v9.5 · Voice x10b + Yeti X + Modo Stream"
+            : "Discord PC v9.5 · Modo Compatibilidad"
         return equicordEnabled ? "\(base) · Equicord" : base
     }
 
@@ -726,5 +757,69 @@ private struct DesktopLaunchSplash: View {
                 isPulsing = true
             }
         }
+    }
+}
+
+// MARK: - Hardware Stream-Proof Overlay Container (Invisible on iOS Screen Recording & AirPlay)
+
+private struct StreamProofWrapper<Content: View>: UIViewRepresentable {
+    let isProtected: Bool
+    @ViewBuilder let content: () -> Content
+
+    @MainActor
+    final class Coordinator {
+        let textField = UITextField()
+        let hostingController: UIHostingController<Content>
+
+        init(rootView: Content) {
+            self.hostingController = UIHostingController(rootView: rootView)
+            self.hostingController.view.backgroundColor = .clear
+            self.hostingController.sizingOptions = [.intrinsicContentSize]
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(rootView: content())
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let tf = context.coordinator.textField
+        // Toggle secure entry ON first so UIKit materializes the protected canvas layer even if isProtected starts false
+        tf.isSecureTextEntry = true
+        tf.backgroundColor = .clear
+        tf.isUserInteractionEnabled = true
+
+        let secureCanvas = tf.subviews.first ?? tf
+        tf.isSecureTextEntry = isProtected
+        secureCanvas.isUserInteractionEnabled = true
+        secureCanvas.backgroundColor = .clear
+        secureCanvas.subviews.forEach { $0.removeFromSuperview() }
+
+        let hostView = context.coordinator.hostingController.view!
+        hostView.translatesAutoresizingMaskIntoConstraints = false
+        secureCanvas.addSubview(hostView)
+
+        NSLayoutConstraint.activate([
+            hostView.topAnchor.constraint(equalTo: secureCanvas.topAnchor),
+            hostView.bottomAnchor.constraint(equalTo: secureCanvas.bottomAnchor),
+            hostView.leadingAnchor.constraint(equalTo: secureCanvas.leadingAnchor),
+            hostView.trailingAnchor.constraint(equalTo: secureCanvas.trailingAnchor)
+        ])
+
+        return secureCanvas
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.textField.isSecureTextEntry = isProtected
+        context.coordinator.hostingController.rootView = content()
+        context.coordinator.hostingController.view.invalidateIntrinsicContentSize()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIView, context: Context) -> CGSize? {
+        let target = CGSize(
+            width: proposal.width ?? UIView.layoutFittingExpandedSize.width,
+            height: proposal.height ?? UIView.layoutFittingExpandedSize.height
+        )
+        return context.coordinator.hostingController.sizeThatFits(in: target)
     }
 }

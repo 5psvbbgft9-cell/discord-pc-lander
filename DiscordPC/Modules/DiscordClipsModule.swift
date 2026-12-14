@@ -142,6 +142,7 @@ final class DiscordClipsModule: NSObject, ObservableObject {
             self.recordingSeconds = 0
             self.lastStatusMessage = "Grabando pantalla completa sin teclado (00:00)"
             UIApplication.shared.isIdleTimerDisabled = true
+            NotificationCenter.default.post(name: .discordStreamModeDidChange, object: nil)
             syncRegistry(status: .active)
 
             startDurationCounter()
@@ -156,6 +157,7 @@ final class DiscordClipsModule: NSObject, ObservableObject {
         guard isRecording, !isStopping else { return }
         isStopping = true
         isRecording = false
+        NotificationCenter.default.post(name: .discordStreamModeDidChange, object: nil)
         stopDurationCounter()
         captureTask?.cancel()
         captureTask = nil

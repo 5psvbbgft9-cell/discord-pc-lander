@@ -95,7 +95,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v9.4 x10b")
+                                Text("v9.5 Hook")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -349,12 +349,50 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Identidad PC & Zoom 1%–500%")
                 } footer: {
-                    Text("Motor Rust ARM64 + Voz DAVE E2EE + Transmisión sin teclado. Toca la pantalla 3 veces con 3 dedos para mostrar u ocultar la barra de zoom, o agita el iPhone para abrir este panel.")
+                    Text("Motor Rust ARM64 Anti-Jetsam + Voz DAVE E2EE + Transmisión sin teclado. Toca con 3 dedos (1 toque) o 2 dedos (doble toque) para mostrar u ocultar la barra de zoom, o usa el botón de zoom en la barra PC superior.")
                 }
                 .listRowBackground(discordSurface)
 
-                // MARK: Voice Modules x10b (あくびしたモジュール x10b) & Krisp
+                // MARK: Audio Hook (Safari WebKit) & Modo Stream + Voice Modules x10b
                 Section {
+                    Toggle(isOn: $preferences.hookEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("Audio Hook DSP (WebKit)")
+                                    .fontWeight(.semibold)
+                                Text("YETI X")
+                                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule().fill(preferences.hookEnabled ? discordBlurple : Color.gray.opacity(0.5))
+                                    )
+                            }
+                            Text("Hook adaptado a WebKit iOS · Micrófono (Yeti X) + Control de entrada sin cortes")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(discordBlurple)
+
+                    if preferences.hookEnabled {
+                        Toggle("Mostrar ventana del Hook en pantalla", isOn: $preferences.hookVisible)
+                            .tint(discordBlurple)
+
+                        Toggle(isOn: $preferences.streamProofMode) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Modo Stream (Oculto en Transmisión y Grabación)")
+                                Text(controller.isStreamStealthActive
+                                     ? "Ocultando Hook automáticamente (captura detectada)"
+                                     : "Invisible al transmitir Go Live o grabar pantalla en iOS")
+                                    .font(.caption)
+                                    .foregroundColor(controller.isStreamStealthActive ? discordGreen : .secondary)
+                            }
+                        }
+                        .tint(discordBlurple)
+                    }
+
                     Toggle(isOn: $preferences.voiceX10Enabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
@@ -369,7 +407,7 @@ struct ControlCenterSheet: View {
                                         Capsule().fill(preferences.voiceX10Enabled ? discordGreen : Color.gray.opacity(0.5))
                                     )
                             }
-                            Text("あくびしたモジュール x10b · Ganancia hasta x10 + Stereo 510kbps")
+                            Text("Ganancia real hasta x10 + Opus Stereo 510kbps sincronizado con el Hook")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -729,7 +767,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v9.4 · Voice x10b + Anti-Jetsam + Rust ARM64")
+                    Text("Discord PC by lander v9.5 · Audio Hook + Modo Stream + Voice x10b + Anti-Jetsam")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

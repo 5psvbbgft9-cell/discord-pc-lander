@@ -64,7 +64,7 @@ final class DiscordRustBridge: @unchecked Sendable {
     }
 
     func version() -> String {
-        takeRustString(discord_rs_version()) ?? "discord-core-rs 9.4.0"
+        takeRustString(discord_rs_version()) ?? "discord-core-rs 9.5.0"
     }
 
     @discardableResult
@@ -94,8 +94,8 @@ final class DiscordRustBridge: @unchecked Sendable {
         ),
               let data = json.data(using: .utf8),
               let parsed = try? decoder.decode(RustZoomComputation.self, from: data) else {
-            let pageZ = max(fallbackZoom, 0.45)
-            let cssZ = fallbackZoom < 0.45 ? max(0.02, fallbackZoom / 0.45) : 1.0
+            let pageZ = max(fallbackZoom, 0.25)
+            let cssZ = fallbackZoom < 0.25 ? max(0.04, fallbackZoom / 0.25) : 1.0
             let safeW = max(viewWidth, 320.0)
             return RustZoomComputation(
                 zoom: fallbackZoom,

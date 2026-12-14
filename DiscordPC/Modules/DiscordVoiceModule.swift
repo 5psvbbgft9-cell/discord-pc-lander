@@ -90,10 +90,10 @@ final class DiscordVoiceModule: ObservableObject {
         DiscordModuleRegistry.shared.register(
             DiscordModuleInfo(
                 id: "discord_voice",
-                displayName: "Voice Modules x10b (あくびしたモジュール x10b)",
+                displayName: "Voice Modules x10b + Yeti X Hook",
                 windowsBinary: "discord_voice.node (x10b)",
-                iosFramework: "WebAudio x10b + Opus Stereo 510k + WebRTC M159 + Rust DSP",
-                version: "x10b · 9.4",
+                iosFramework: "WebKit DSP Hook + x10b + Opus Stereo 510k + WebRTC M159",
+                version: "x10b · 9.5",
                 status: status,
                 detail: detail
             )

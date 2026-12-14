@@ -28,6 +28,15 @@ final class DesktopWebController: ObservableObject {
     @Published var activeURLString: String = DiscordPreferences.shared.releaseChannel.appURL.absoluteString
     @Published var popupWebView: WKWebView? = nil
     @Published var isScreenSharing: Bool = false
+    @Published var isScreenCaptured: Bool = UIScreen.main.isCaptured
+
+    var isStreamStealthActive: Bool {
+        DiscordPreferences.shared.streamProofMode && (
+            isScreenSharing ||
+            isScreenCaptured ||
+            DiscordClipsModule.shared.isRecording
+        )
+    }
 
     fileprivate weak var containerView: DesktopContainerView?
     fileprivate var pendingDeepLinkURL: URL?
@@ -108,6 +117,16 @@ final class DesktopWebController: ObservableObject {
         let js = DesktopIdentityScripts.updateVoiceX10JS(
             configJSON: DiscordPreferences.shared.voiceX10ConfigJSON()
         )
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func pushHookStreamModeUpdate() {
+        let js = DesktopIdentityScripts.setHookStreamHiddenJS(hidden: isStreamStealthActive)
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func pushHookVisibilityUpdate() {
+        let js = DesktopIdentityScripts.setHookUserVisibleJS(visible: DiscordPreferences.shared.hookVisible)
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
@@ -513,35 +532,24 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         lastAppliedSafeArea = safeAreaInsets
         lastAppliedZoom = result.zoom
 
-        let effectiveSafeDivisor: CGFloat
-
-        if result.zoom <= 1.001 {
-            // TRUE VIRTUAL PC MONITOR MODE (1% .. 100%):
-            // Keep native UIKit canvas scale >= 0.45 so Retina GPU tile memory stays compact (~70% less VRAM,
-            // stopping iOS Jetsam reloads) while handing ultra-wide resolutions (<45%) smoothly to CSS zoom.
-            let nativeScale = CGFloat(max(result.zoom, 0.45))
-            let virtualWidth = ceil(viewWidth / nativeScale)
-            let virtualHeight = ceil(viewHeight / nativeScale)
-
-            webView.pageZoom = 1.0
+        // ANTI-JETSAM 1:1 FRAME + NATIVE WKWebView.pageZoom:
+        // Keeps the WebView GPU backing store strictly at 1:1 screen dimensions (5x-6x less VRAM than
+        // oversized scaled-down bounds, eliminating iOS Jetsam reloads) while supporting full 1%..500%
+        // virtual PC monitor resolution via native pageZoom (0.25..5.0) + zero-VRAM CSS zoom (<25%).
+        let targetPageZoom = CGFloat(min(max(result.pageZoom, 0.25), 5.0))
+        if webView.transform != .identity {
             webView.transform = .identity
-            webView.bounds = CGRect(x: 0, y: 0, width: virtualWidth, height: virtualHeight)
-            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
-            webView.transform = CGAffineTransform(scaleX: nativeScale, y: nativeScale)
-            webView.scrollView.isScrollEnabled = false
-            webView.scrollView.contentOffset = .zero
-            effectiveSafeDivisor = nativeScale
-        } else {
-            // ZOOM-IN MODE (101% .. 500%):
-            // Keep 1:1 frame and let WKWebView.pageZoom magnify up to 500% with free touch panning.
-            let zoomInFactor = CGFloat(min(result.zoom, 5.0))
-            webView.transform = .identity
-            webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
-            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
-            webView.pageZoom = zoomInFactor
-            webView.scrollView.isScrollEnabled = true
-            effectiveSafeDivisor = zoomInFactor
         }
+        webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
+        webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+        if abs(webView.pageZoom - targetPageZoom) > 0.001 {
+            webView.pageZoom = targetPageZoom
+        }
+        webView.scrollView.isScrollEnabled = result.allowScroll
+        if !result.allowScroll && webView.scrollView.contentOffset != .zero {
+            webView.scrollView.contentOffset = .zero
+        }
+        let effectiveSafeDivisor = max(targetPageZoom, 0.25)
 
         if force || zoomChanged || widthChanged || heightChanged {
             let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
@@ -581,6 +589,7 @@ struct DesktopWebView: UIViewRepresentable {
     let customZoom: Double
     let releaseChannel: DiscordReleaseChannel
     let equicordEnabled: Bool
+    let hookEnabled: Bool
     let fullDesktopNativeShim: Bool
     let onOpenControls: () -> Void
     let onToggleZoomPill: () -> Void
@@ -653,6 +662,22 @@ struct DesktopWebView: UIViewRepresentable {
             }
         }
 
+        // 4. Adapted Safari WebKit Audio DSP Hook (with automatic Stream Mode stealth)
+        if hookEnabled {
+            let prefs = DiscordPreferences.shared
+            let initialHidden = prefs.streamProofMode && (
+                UIScreen.main.isCaptured ||
+                controller.isScreenSharing ||
+                DiscordClipsModule.shared.isRecording
+            )
+            if let hookScript = DiscordUpdaterModule.shared.hookUserScript(
+                streamHiddenInitially: initialHidden,
+                userVisibleInitially: prefs.hookVisible
+            ) {
+                userContent.addUserScript(hookScript)
+            }
+        }
+
         config.userContentController = userContent
 
         let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
@@ -674,18 +699,30 @@ struct DesktopWebView: UIViewRepresentable {
         container.scaleMode = scaleMode
         container.customZoom = customZoom
 
-        // Summon/hide the Zoom & Controls bar ONLY via 3 taps with 3 fingers (3 dedos × 3 toques),
-        // keeping the top of Discord PC 100% clean during normal use and full-screen streams.
-        let threeFingerTripleTap = UITapGestureRecognizer(
+        // Reliable multi-touch gestures to summon/hide the Zoom & Resolution bar on iPhone:
+        // 1) 3-finger SINGLE tap (avoids iOS 17+ 3-finger triple-tap system gesture conflict)
+        // 2) 2-finger DOUBLE tap fallback
+        let threeFingerTap = UITapGestureRecognizer(
             target: context.coordinator,
-            action: #selector(Coordinator.handleThreeFingerTripleTap)
+            action: #selector(Coordinator.handleZoomPillToggleGesture)
         )
-        threeFingerTripleTap.numberOfTouchesRequired = 3
-        threeFingerTripleTap.numberOfTapsRequired = 3
-        threeFingerTripleTap.cancelsTouchesInView = false
-        threeFingerTripleTap.delaysTouchesBegan = false
-        threeFingerTripleTap.delegate = context.coordinator
-        container.addGestureRecognizer(threeFingerTripleTap)
+        threeFingerTap.numberOfTouchesRequired = 3
+        threeFingerTap.numberOfTapsRequired = 1
+        threeFingerTap.cancelsTouchesInView = false
+        threeFingerTap.delaysTouchesBegan = false
+        threeFingerTap.delegate = context.coordinator
+        container.addGestureRecognizer(threeFingerTap)
+
+        let twoFingerDoubleTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleZoomPillToggleGesture)
+        )
+        twoFingerDoubleTap.numberOfTouchesRequired = 2
+        twoFingerDoubleTap.numberOfTapsRequired = 2
+        twoFingerDoubleTap.cancelsTouchesInView = false
+        twoFingerDoubleTap.delaysTouchesBegan = false
+        twoFingerDoubleTap.delegate = context.coordinator
+        container.addGestureRecognizer(twoFingerDoubleTap)
 
         let capturedController = controller
         let capturedOpenControls = onOpenControls
@@ -816,6 +853,7 @@ struct DesktopWebView: UIViewRepresentable {
         private var lastStableURL: URL? = nil
         private var pendingBackgroundRecoveryURL: URL? = nil
         private var foregroundObserver: NSObjectProtocol? = nil
+        private var screenCaptureObserver: NSObjectProtocol? = nil
 
         // Full-Screen Keyboard-Free Go Live Screen Share Capture State
         private var activeScreenShareSessionId: String? = nil
@@ -844,7 +882,22 @@ struct DesktopWebView: UIViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.resumeAfterBackgroundTerminationIfNeeded()
+                    guard let self else { return }
+                    self.controller.isScreenCaptured = UIScreen.main.isCaptured
+                    self.controller.pushHookStreamModeUpdate()
+                    self.resumeAfterBackgroundTerminationIfNeeded()
+                }
+            }
+
+            screenCaptureObserver = NotificationCenter.default.addObserver(
+                forName: UIScreen.capturedDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.controller.isScreenCaptured = UIScreen.main.isCaptured
+                    self.controller.pushHookStreamModeUpdate()
                 }
             }
         }
@@ -853,6 +906,10 @@ struct DesktopWebView: UIViewRepresentable {
             if let obs = foregroundObserver {
                 NotificationCenter.default.removeObserver(obs)
                 foregroundObserver = nil
+            }
+            if let obs = screenCaptureObserver {
+                NotificationCenter.default.removeObserver(obs)
+                screenCaptureObserver = nil
             }
         }
 
@@ -898,9 +955,12 @@ struct DesktopWebView: UIViewRepresentable {
             screenShareAwaitingAck = false
             screenShareLastPushAt = 0
             controller.isScreenSharing = true
+            controller.pushHookStreamModeUpdate()
             UIApplication.shared.isIdleTimerDisabled = true
 
             screenShareTask = Task { @MainActor [weak self] in
+                // Allow stealth CSS to hide Hook overlays before frame 0 is captured
+                try? await Task.sleep(nanoseconds: 35_000_000)
                 while !Task.isCancelled {
                     guard let self,
                           let currentId = self.activeScreenShareSessionId,
@@ -983,13 +1043,14 @@ struct DesktopWebView: UIViewRepresentable {
             if controller.isScreenSharing {
                 controller.isScreenSharing = false
             }
+            controller.pushHookStreamModeUpdate()
             UIApplication.shared.isIdleTimerDisabled =
                 DiscordPreferences.shared.keepScreenAwake || DiscordClipsModule.shared.isRecording
         }
 
         // MARK: Gesture Handling
 
-        @objc func handleThreeFingerTripleTap() {
+        @objc func handleZoomPillToggleGesture() {
             DiscordUtilsModule.shared.triggerContextMenuHaptic()
             onToggleZoomPill()
         }
@@ -1436,6 +1497,8 @@ struct DesktopWebView: UIViewRepresentable {
             controller.isLoading = false
             controller.applyZoom()
             controller.pushVoiceX10Update()
+            controller.pushHookVisibilityUpdate()
+            controller.pushHookStreamModeUpdate()
 
             if DiscordPreferences.shared.rpcEnabled {
                 controller.pushRPCUpdate()

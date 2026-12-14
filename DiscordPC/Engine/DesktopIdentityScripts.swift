@@ -326,19 +326,170 @@ enum DesktopIdentityScripts {
                 });
             };
 
-            // 4. Voice Modules x10b (あくびしたモジュール x10b) Real-Time WebAudio + Opus 510kbps Stereo Engine
+            // 4. Voice Modules x10b + Yeti X Spoofing + Input Volume Dropout Guard + Opus 510kbps Stereo Engine
+            const YETI_X_LABEL = "Micrófono (Yeti X)";
             const activeAudioTracks = new Set();
             const activeX10Pipelines = new Set();
+            const trackedAudioContexts = new Set();
+            let sharedX10Ctx = null;
             let callNotifiedActive = false;
+            let audioWatchdogTimer = null;
+
+            function resumeAllAudioContexts() {
+                for (const ctx of Array.from(trackedAudioContexts)) {
+                    if (!ctx || ctx.state === "closed") {
+                        trackedAudioContexts.delete(ctx);
+                        continue;
+                    }
+                    if (ctx.state === "suspended" || ctx.state === "interrupted") {
+                        try { ctx.resume().catch(() => {}); } catch (_) {}
+                    }
+                }
+                try {
+                    if (window.__landerHookBridge && typeof window.__landerHookBridge.resumeAudio === "function") {
+                        window.__landerHookBridge.resumeAudio();
+                    }
+                } catch (_) {}
+            }
+
+            // Track WebKit AudioContexts & guard AudioParam against NaN/Infinity on slider drags
+            try {
+                const NativeAudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (NativeAudioCtx && !NativeAudioCtx.__landerTracked) {
+                    const TrackedAudioCtx = function (...args) {
+                        let instance;
+                        try {
+                            instance = new NativeAudioCtx(...args);
+                        } catch (_) {
+                            instance = new NativeAudioCtx();
+                        }
+                        try {
+                            trackedAudioContexts.add(instance);
+                            instance.addEventListener("statechange", () => {
+                                if (instance.state === "closed") {
+                                    trackedAudioContexts.delete(instance);
+                                } else if (
+                                    activeAudioTracks.size > 0 &&
+                                    (instance.state === "suspended" || instance.state === "interrupted")
+                                ) {
+                                    instance.resume().catch(() => {});
+                                }
+                            });
+                        } catch (_) {}
+                        return instance;
+                    };
+                    TrackedAudioCtx.prototype = NativeAudioCtx.prototype;
+                    Object.setPrototypeOf(TrackedAudioCtx, NativeAudioCtx);
+                    TrackedAudioCtx.__landerTracked = true;
+                    window.AudioContext = TrackedAudioCtx;
+                    if (window.webkitAudioContext) {
+                        window.webkitAudioContext = TrackedAudioCtx;
+                    }
+                }
+            } catch (_) {}
+
+            try {
+                if (typeof AudioParam !== "undefined" && AudioParam.prototype && !AudioParam.prototype.__landerSafeParam) {
+                    AudioParam.prototype.__landerSafeParam = true;
+                    for (const fnName of ["setValueAtTime", "linearRampToValueAtTime", "exponentialRampToValueAtTime"]) {
+                        const origParamFn = AudioParam.prototype[fnName];
+                        if (typeof origParamFn !== "function") continue;
+                        AudioParam.prototype[fnName] = function (value, time) {
+                            const safeVal = Number.isFinite(value) ? value : 1.0;
+                            const safeTime = Number.isFinite(time) ? Math.max(0, time) : 0;
+                            if (fnName === "exponentialRampToValueAtTime" && safeVal <= 0) {
+                                return origParamFn.call(this, 0.0001, safeTime);
+                            }
+                            return origParamFn.call(this, safeVal, safeTime);
+                        };
+                    }
+                    const origTarget = AudioParam.prototype.setTargetAtTime;
+                    if (typeof origTarget === "function") {
+                        AudioParam.prototype.setTargetAtTime = function (target, startTime, timeConstant) {
+                            const safeTarget = Number.isFinite(target) ? target : 1.0;
+                            const safeStart = Number.isFinite(startTime) ? Math.max(0, startTime) : 0;
+                            const safeTc = Number.isFinite(timeConstant) && timeConstant > 0 ? timeConstant : 0.015;
+                            return origTarget.call(this, safeTarget, safeStart, safeTc);
+                        };
+                    }
+                }
+            } catch (_) {}
+
+            // Auto-resume suspended/interrupted AudioContexts when user drags Discord Input Volume slider or taps UI
+            for (const evName of ["pointerup", "touchend", "input", "change"]) {
+                window.addEventListener(evName, () => {
+                    if (activeAudioTracks.size > 0 || window.__landerHookActive) {
+                        resumeAllAudioContexts();
+                    }
+                }, { capture: true, passive: true });
+            }
+
+            // Spoof microphone name as "Micrófono (Yeti X)" in enumerateDevices()
+            try {
+                if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function") {
+                    const origEnumerateDevices = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+                    navigator.mediaDevices.enumerateDevices = async function () {
+                        const list = await origEnumerateDevices();
+                        if (!Array.isArray(list)) return list;
+                        let audioInputIdx = 0;
+                        return list.map((dev) => {
+                            if (!dev || dev.kind !== "audioinput") return dev;
+                            const spoofedLabel = audioInputIdx === 0
+                                ? YETI_X_LABEL
+                                : YETI_X_LABEL + " #" + (audioInputIdx + 1);
+                            audioInputIdx++;
+                            return {
+                                deviceId: dev.deviceId || "default",
+                                groupId: dev.groupId || "",
+                                kind: "audioinput",
+                                label: spoofedLabel,
+                                toJSON() {
+                                    return {
+                                        deviceId: this.deviceId,
+                                        groupId: this.groupId,
+                                        kind: this.kind,
+                                        label: this.label
+                                    };
+                                }
+                            };
+                        });
+                    };
+                }
+            } catch (_) {}
+
+            function spoofAudioTrack(track, protectConstraints) {
+                if (!track || track.kind !== "audio") return;
+                try {
+                    Object.defineProperty(track, "label", {
+                        configurable: true,
+                        get: () => YETI_X_LABEL
+                    });
+                } catch (_) {}
+                if (protectConstraints && !track.__landerSafeConstraints) {
+                    track.__landerSafeConstraints = true;
+                    // Prevent Discord's Input Volume / Voice Settings applyConstraints from dropping processed audio on iOS WebKit
+                    track.applyConstraints = function () {
+                        resumeAllAudioContexts();
+                        return Promise.resolve();
+                    };
+                }
+            }
 
             function syncAudioSessionState() {
                 const nowActive = activeAudioTracks.size > 0;
                 if (nowActive && !callNotifiedActive) {
                     callNotifiedActive = true;
                     postNative(AUDIO_HANDLER, { event: "callStarted" });
+                    if (!audioWatchdogTimer) {
+                        audioWatchdogTimer = setInterval(resumeAllAudioContexts, 1500);
+                    }
                 } else if (!nowActive && callNotifiedActive) {
                     callNotifiedActive = false;
                     postNative(AUDIO_HANDLER, { event: "callEnded" });
+                    if (audioWatchdogTimer) {
+                        clearInterval(audioWatchdogTimer);
+                        audioWatchdogTimer = null;
+                    }
                 }
             }
 
@@ -376,13 +527,26 @@ enum DesktopIdentityScripts {
                 syncAudioSessionState();
             }
 
+            window.__landerFinalizeAudioStream = function (stream) {
+                try {
+                    if (!stream || typeof stream.getAudioTracks !== "function") return stream;
+                    const tracks = stream.getAudioTracks();
+                    for (const t of tracks) {
+                        spoofAudioTrack(t, true);
+                    }
+                    trackAudioStream(stream);
+                    resumeAllAudioContexts();
+                } catch (_) {}
+                return stream;
+            };
+
             function makeX10ShaperCurve(overdrive, gain) {
                 const samples = 2048;
                 const curve = new Float32Array(samples);
-                const drive = overdrive ? Math.max(1.5, Math.min(12.0, gain)) : 1.0;
+                const drive = overdrive ? Math.max(1.8, Math.min(14.0, gain * 1.25)) : 1.0;
                 for (let i = 0; i < samples; i++) {
                     const x = (i * 2) / (samples - 1) - 1;
-                    if (overdrive && gain > 3.5) {
+                    if (overdrive && gain > 3.0) {
                         // Authentic x10b loud hard-clip saturation curve
                         const v = x * drive;
                         curve[i] = Math.max(-0.995, Math.min(0.995, v));
@@ -399,7 +563,7 @@ enum DesktopIdentityScripts {
                     const cfg = VOICE_X10_CONFIG;
                     const activeGain = cfg.enabled ? Math.max(1.0, Math.min(10.0, Number(cfg.gain) || 10.0)) : 1.0;
                     const now = pipe.ctx.currentTime || 0;
-                    // Split across two gain stages so WebKit AudioParam clamping never limits x10 amplification
+                    // Split across two gain stages so WebKit AudioParam never clamps x10 amplification
                     const stage1 = Math.sqrt(activeGain);
                     const stage2 = stage1;
                     pipe.gain1.gain.setValueAtTime(stage1, now);
@@ -407,7 +571,7 @@ enum DesktopIdentityScripts {
                     pipe.shaper.curve = cfg.enabled
                         ? makeX10ShaperCurve(Boolean(cfg.overdrive), activeGain)
                         : null;
-                    if (pipe.ctx.state === "suspended" && typeof pipe.ctx.resume === "function") {
+                    if (pipe.ctx.state !== "running" && pipe.ctx.state !== "closed" && typeof pipe.ctx.resume === "function") {
                         pipe.ctx.resume().catch(() => {});
                     }
                 } catch (_) {}
@@ -420,27 +584,43 @@ enum DesktopIdentityScripts {
                     for (const pipe of Array.from(activeX10Pipelines)) {
                         applyX10ToPipeline(pipe);
                     }
+                    try {
+                        if (window.__landerHookBridge && typeof window.__landerHookBridge.syncX10 === "function") {
+                            window.__landerHookBridge.syncX10(VOICE_X10_CONFIG);
+                        }
+                    } catch (_) {}
                 }
             };
 
+            function getSharedX10Context() {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (!AudioCtx) return null;
+                if (!sharedX10Ctx || sharedX10Ctx.state === "closed") {
+                    // Use native hardware sample rate so Bluetooth/AirPods/iPhone mics never desync on volume slider changes
+                    sharedX10Ctx = new AudioCtx();
+                }
+                if (sharedX10Ctx.state !== "running" && typeof sharedX10Ctx.resume === "function") {
+                    sharedX10Ctx.resume().catch(() => {});
+                }
+                return sharedX10Ctx;
+            }
+
             function processStreamWithVoiceX10(rawStream) {
                 if (!rawStream || !VOICE_X10_CONFIG || !VOICE_X10_CONFIG.enabled) {
+                    return rawStream;
+                }
+                // When the full Safari WebKit Audio Hook is active, let the Hook own the single DSP graph
+                if (window.__landerHookActive) {
                     return rawStream;
                 }
                 const rawAudioTracks = typeof rawStream.getAudioTracks === "function" ? rawStream.getAudioTracks() : [];
                 if (!rawAudioTracks || rawAudioTracks.length === 0) {
                     return rawStream;
                 }
-                const AudioCtx = window.AudioContext || window.webkitAudioContext;
-                if (!AudioCtx) {
-                    return rawStream;
-                }
 
                 try {
-                    const ctx = new AudioCtx({ sampleRate: 48000 });
-                    if (ctx.state === "suspended" && typeof ctx.resume === "function") {
-                        ctx.resume().catch(() => {});
-                    }
+                    const ctx = getSharedX10Context();
+                    if (!ctx) return rawStream;
 
                     const source = ctx.createMediaStreamSource(rawStream);
                     const gain1 = ctx.createGain();
@@ -454,8 +634,9 @@ enum DesktopIdentityScripts {
                     gain1.connect(shaper);
                     shaper.connect(gain2);
 
+                    let merger = null;
                     if (VOICE_X10_CONFIG.stereo && typeof ctx.createChannelMerger === "function") {
-                        const merger = ctx.createChannelMerger(2);
+                        merger = ctx.createChannelMerger(2);
                         gain2.connect(merger, 0, 0);
                         gain2.connect(merger, 0, 1);
                         merger.connect(dest);
@@ -463,7 +644,7 @@ enum DesktopIdentityScripts {
                         gain2.connect(dest);
                     }
 
-                    const pipe = { ctx, gain1, shaper, gain2, closed: false };
+                    const pipe = { ctx, source, gain1, shaper, gain2, merger, dest, closed: false };
                     applyX10ToPipeline(pipe);
                     activeX10Pipelines.add(pipe);
 
@@ -471,17 +652,22 @@ enum DesktopIdentityScripts {
                     if (!outTrack) {
                         pipe.closed = true;
                         activeX10Pipelines.delete(pipe);
-                        ctx.close().catch(() => {});
                         return rawStream;
                     }
 
                     const rawTrack = rawAudioTracks[0];
+                    spoofAudioTrack(outTrack, true);
+
                     const teardown = () => {
                         if (pipe.closed) return;
                         pipe.closed = true;
                         activeX10Pipelines.delete(pipe);
+                        try { source.disconnect(); } catch (_) {}
+                        try { gain1.disconnect(); } catch (_) {}
+                        try { shaper.disconnect(); } catch (_) {}
+                        try { gain2.disconnect(); } catch (_) {}
+                        try { if (merger) merger.disconnect(); } catch (_) {}
                         try { rawTrack.stop(); } catch (_) {}
-                        try { ctx.close().catch(() => {}); } catch (_) {}
                     };
 
                     // Keep Discord's mute/unmute toggle synced onto the physical microphone track
@@ -525,7 +711,7 @@ enum DesktopIdentityScripts {
                 }
             }
 
-            // Opus Stereo + 510kbps High-Bitrate SDP patcher matching あくびしたモジュール x10b
+            // Opus Stereo + 510kbps High-Bitrate SDP patcher matching x10b
             function mungeOpusStereoSDP(sdp) {
                 if (typeof sdp !== "string" || !sdp || !VOICE_X10_CONFIG || !VOICE_X10_CONFIG.enabled || !VOICE_X10_CONFIG.stereo) {
                     return sdp;
@@ -606,6 +792,9 @@ enum DesktopIdentityScripts {
 
             if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
                 const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                // Expose true raw getUserMedia so the bundled Safari WebKit Hook builds ONE unified AudioContext
+                window.__landerRawGetUserMedia = origGetUserMedia;
+
                 navigator.mediaDevices.getUserMedia = async function (constraints) {
                     let effectiveConstraints = constraints;
                     if (
@@ -651,7 +840,7 @@ enum DesktopIdentityScripts {
                     try {
                         if (constraints && constraints.audio) {
                             stream = processStreamWithVoiceX10(stream);
-                            trackAudioStream(stream);
+                            window.__landerFinalizeAudioStream(stream);
                         }
                     } catch (_) {}
                     return stream;
@@ -1453,10 +1642,49 @@ enum DesktopIdentityScripts {
                     "  opacity: 1 !important;",
                     "  pointer-events: auto !important;",
                     "  visibility: visible !important;",
+                    "}",
+                    "html.lander-hook-stealth #yex-root,",
+                    "html.lander-hook-stealth #yex-prio-btn,",
+                    "html.lander-hook-stealth #yex-deaf-btn,",
+                    "html.lander-hook-stealth #yex-debug-overlay,",
+                    "html.lander-hook-stealth #pv-wider,",
+                    "html.lander-hook-stealth #quickhaas,",
+                    "html.lander-hook-stealth #pnp,",
+                    "html.lander-hook-stealth #polarity,",
+                    "html.lander-hook-stealth #fpx-bar,",
+                    "html.lander-hook-stealth [id^='yex-inc-'],",
+                    "html.lander-hook-hidden #yex-root,",
+                    "html.lander-hook-hidden #yex-prio-btn,",
+                    "html.lander-hook-hidden #yex-deaf-btn,",
+                    "html.lander-hook-hidden #yex-debug-overlay,",
+                    "html.lander-hook-hidden #pv-wider,",
+                    "html.lander-hook-hidden #quickhaas,",
+                    "html.lander-hook-hidden #pnp,",
+                    "html.lander-hook-hidden #polarity,",
+                    "html.lander-hook-hidden #fpx-bar,",
+                    "html.lander-hook-hidden [id^='yex-inc-'] {",
+                    "  display: none !important;",
+                    "  visibility: hidden !important;",
+                    "  opacity: 0 !important;",
+                    "  pointer-events: none !important;",
                     "}"
                 ].join("\n");
                 (document.head || document.documentElement).appendChild(style);
             }
+
+            window.__landerSetHookStreamHidden = function (hidden) {
+                window.__landerHookStreamHidden = Boolean(hidden);
+                if (document.documentElement) {
+                    document.documentElement.classList.toggle("lander-hook-stealth", Boolean(hidden));
+                }
+            };
+
+            window.__landerSetHookUserVisible = function (visible) {
+                window.__landerHookUserVisible = Boolean(visible);
+                if (document.documentElement) {
+                    document.documentElement.classList.toggle("lander-hook-hidden", !visible);
+                }
+            };
 
             // 2. Long-press (450ms) -> Desktop Right-Click (contextmenu) + haptic bridge
             let pressTimer = null;
@@ -1814,6 +2042,36 @@ enum DesktopIdentityScripts {
             "use strict";
             if (typeof window.__landerUpdateVoiceX10 === "function") {
                 window.__landerUpdateVoiceX10(\(safeJSON));
+            }
+        })();
+        """
+    }
+
+    static func setHookStreamHiddenJS(hidden: Bool) -> String {
+        let flag = hidden ? "true" : "false"
+        return """
+        (() => {
+            "use strict";
+            window.__landerHookStreamHidden = \(flag);
+            if (typeof window.__landerSetHookStreamHidden === "function") {
+                window.__landerSetHookStreamHidden(\(flag));
+            } else if (document.documentElement) {
+                document.documentElement.classList.toggle("lander-hook-stealth", \(flag));
+            }
+        })();
+        """
+    }
+
+    static func setHookUserVisibleJS(visible: Bool) -> String {
+        let flag = visible ? "true" : "false"
+        return """
+        (() => {
+            "use strict";
+            window.__landerHookUserVisible = \(flag);
+            if (typeof window.__landerSetHookUserVisible === "function") {
+                window.__landerSetHookUserVisible(\(flag));
+            } else if (document.documentElement) {
+                document.documentElement.classList.toggle("lander-hook-hidden", !\(flag));
             }
         })();
         """
