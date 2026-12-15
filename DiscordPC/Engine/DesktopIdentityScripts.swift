@@ -46,7 +46,7 @@ enum DesktopIdentityScripts {
         let safeVoiceX10 = sanitizedJSONLiteral(
             voiceX10ConfigJSON,
             requireObject: true,
-            fallback: "{\"enabled\":true,\"gain\":10,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":true,\"bitrateKbps\":510}"
+            fallback: "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":false,\"bitrateKbps\":510}"
         )
 
         return ##"""
@@ -80,10 +80,10 @@ enum DesktopIdentityScripts {
             const INITIAL_RPC = \##(safeInitialRPC);
             let VOICE_X10_CONFIG = Object.assign({
                 enabled: true,
-                gain: 10.0,
+                gain: 1.0,
                 stereo: true,
                 bypassProcessing: true,
-                overdrive: true,
+                overdrive: false,
                 bitrateKbps: 510,
                 moduleName: "あくびしたモジュール x10b"
             }, \##(safeVoiceX10));
@@ -481,7 +481,7 @@ enum DesktopIdentityScripts {
                     callNotifiedActive = true;
                     postNative(AUDIO_HANDLER, { event: "callStarted" });
                     if (!audioWatchdogTimer) {
-                        audioWatchdogTimer = setInterval(resumeAllAudioContexts, 1500);
+                        audioWatchdogTimer = setInterval(resumeAllAudioContexts, 3000);
                     }
                 } else if (!nowActive && callNotifiedActive) {
                     callNotifiedActive = false;
@@ -557,20 +557,198 @@ enum DesktopIdentityScripts {
                 return curve;
             }
 
+            let currentDiscordInputVol = 1.0;
+
+            function parseDiscordMediaEngineVolume(rawStr) {
+                if (typeof rawStr !== "string" || !rawStr) return null;
+                try {
+                    const parsed = JSON.parse(rawStr);
+                    const state = (parsed && parsed._state) ? parsed._state : parsed;
+                    if (!state || typeof state !== "object") return null;
+                    const ctxDef = state.settingsByContext && state.settingsByContext.default;
+                    const rawVol = (ctxDef && typeof ctxDef.inputVolume === "number")
+                        ? ctxDef.inputVolume
+                        : (typeof state.inputVolume === "number" ? state.inputVolume : null);
+                    const inputDev = (ctxDef && typeof ctxDef.inputDeviceId === "string") ? ctxDef.inputDeviceId : null;
+                    const outputDev = (ctxDef && typeof ctxDef.outputDeviceId === "string") ? ctxDef.outputDeviceId : null;
+                    return { rawVol, inputDev, outputDev };
+                } catch (_) {
+                    return null;
+                }
+            }
+
+            window.__landerSetDiscordInputVol = function (scalarVol) {
+                const clamped = Number.isFinite(scalarVol) ? Math.max(0.0, Math.min(2.0, Number(scalarVol))) : 1.0;
+                currentDiscordInputVol = clamped;
+                window.__landerDiscordInputVol = clamped;
+                for (const pipe of Array.from(activeX10Pipelines)) {
+                    if (!pipe || pipe.closed || !pipe.discordVolGain || !pipe.ctx) continue;
+                    try {
+                        const now = pipe.ctx.currentTime || 0;
+                        pipe.discordVolGain.gain.setTargetAtTime(clamped, now, 0.012);
+                    } catch (_) {}
+                }
+                try {
+                    if (window.__landerHookBridge && typeof window.__landerHookBridge.setDiscordInputVol === "function") {
+                        window.__landerHookBridge.setDiscordInputVol(clamped);
+                    }
+                } catch (_) {}
+            };
+
+            try {
+                const initEngine = parseDiscordMediaEngineVolume(window.localStorage && window.localStorage.getItem("MediaEngineStore"));
+                if (initEngine && typeof initEngine.rawVol === "number") {
+                    currentDiscordInputVol = Math.max(0.0, Math.min(2.0, initEngine.rawVol / 100.0));
+                }
+            } catch (_) {}
+            window.__landerDiscordInputVol = currentDiscordInputVol;
+
+            try {
+                if (typeof Storage !== "undefined" && Storage.prototype && !Storage.prototype.__landerInputVolWrapped) {
+                    Storage.prototype.__landerInputVolWrapped = true;
+                    const origSetItem = Storage.prototype.setItem;
+                    let lastInputHint = "";
+                    let lastOutputHint = "";
+                    Storage.prototype.setItem = function (key, value) {
+                        const res = origSetItem.call(this, key, value);
+                        try {
+                            if (key === "MediaEngineStore" && typeof value === "string") {
+                                const info = parseDiscordMediaEngineVolume(value);
+                                if (info) {
+                                    if (typeof info.rawVol === "number") {
+                                        window.__landerSetDiscordInputVol(info.rawVol / 100.0);
+                                    }
+                                    const inH = info.inputDev || "";
+                                    const outH = info.outputDev || "";
+                                    if ((inH && inH !== lastInputHint) || (outH && outH !== lastOutputHint)) {
+                                        lastInputHint = inH;
+                                        lastOutputHint = outH;
+                                        postNative(AUDIO_HANDLER, {
+                                            event: "deviceRoute",
+                                            inputHint: inH,
+                                            outputHint: outH
+                                        });
+                                    }
+                                }
+                            }
+                        } catch (_) {}
+                        return res;
+                    };
+                }
+            } catch (_) {}
+
+            try {
+                let activeInputSlider = null;
+
+                function isInputVolumeSlider(el) {
+                    if (!el || typeof el.getAttribute !== "function") return false;
+                    const aria = ((el.getAttribute("aria-label") || "") + " " + (el.getAttribute("aria-valuetext") || "")).toLowerCase();
+                    if (aria.includes("volumen de entrada") || aria.includes("input volume") || aria.includes("micrófono")) {
+                        return true;
+                    }
+                    let parent = el.parentElement;
+                    for (let depth = 0; depth < 4 && parent; depth++) {
+                        const txt = (parent.textContent || "").toLowerCase();
+                        if (txt.length < 180 && (txt.includes("volumen de entrada") || txt.includes("input volume"))) {
+                            return true;
+                        }
+                        parent = parent.parentElement;
+                    }
+                    return false;
+                }
+
+                function readSliderScalar(el) {
+                    if (!el) return null;
+                    const rawNow = el.getAttribute && el.getAttribute("aria-valuenow");
+                    if (rawNow !== null && rawNow !== "") {
+                        const num = parseFloat(rawNow);
+                        if (Number.isFinite(num)) {
+                            return Math.max(0.0, Math.min(2.0, num / 100.0));
+                        }
+                    }
+                    if (typeof el.value === "string" && el.value !== "") {
+                        const num = parseFloat(el.value);
+                        if (Number.isFinite(num)) {
+                            const maxV = parseFloat(el.max || "100");
+                            return maxV <= 2.5 ? Math.max(0.0, Math.min(2.0, num)) : Math.max(0.0, Math.min(2.0, num / 100.0));
+                        }
+                    }
+                    return null;
+                }
+
+                function findSliderNear(target) {
+                    if (!target || typeof target.closest !== "function") return null;
+                    return target.closest('[role="slider"], input[type="range"]')
+                        || (target.parentElement && target.parentElement.querySelector('[role="slider"], input[type="range"]'));
+                }
+
+                window.addEventListener("pointerdown", (e) => {
+                    const slider = findSliderNear(e.target);
+                    if (slider && isInputVolumeSlider(slider)) {
+                        activeInputSlider = slider;
+                        const val = readSliderScalar(slider);
+                        if (val !== null) window.__landerSetDiscordInputVol(val);
+                    }
+                }, { capture: true, passive: true });
+
+                const syncActiveSlider = () => {
+                    if (!activeInputSlider) return;
+                    const val = readSliderScalar(activeInputSlider);
+                    if (val !== null) window.__landerSetDiscordInputVol(val);
+                };
+
+                window.addEventListener("pointermove", syncActiveSlider, { capture: true, passive: true });
+                window.addEventListener("touchmove", syncActiveSlider, { capture: true, passive: true });
+                window.addEventListener("pointerup", () => {
+                    if (activeInputSlider) {
+                        setTimeout(syncActiveSlider, 20);
+                        activeInputSlider = null;
+                    }
+                }, { capture: true, passive: true });
+                window.addEventListener("input", (e) => {
+                    const slider = findSliderNear(e.target);
+                    if (slider && isInputVolumeSlider(slider)) {
+                        const val = readSliderScalar(slider);
+                        if (val !== null) window.__landerSetDiscordInputVol(val);
+                    }
+                }, { capture: true, passive: true });
+            } catch (_) {}
+
+            window.__landerRelieveMemory = function () {
+                try {
+                    for (const ctx of Array.from(trackedAudioContexts)) {
+                        if (!ctx || ctx.state === "closed") {
+                            trackedAudioContexts.delete(ctx);
+                        }
+                    }
+                    if (window.__landerHookBridge && typeof window.__landerHookBridge.relieveMemory === "function") {
+                        window.__landerHookBridge.relieveMemory();
+                    }
+                    const videos = document.querySelectorAll("video");
+                    for (const v of videos) {
+                        if (v.paused && !v.srcObject && v.readyState > 0) {
+                            try { v.preload = "none"; } catch (_) {}
+                        }
+                    }
+                } catch (_) {}
+            };
+
             function applyX10ToPipeline(pipe) {
                 if (!pipe || pipe.closed) return;
                 try {
                     const cfg = VOICE_X10_CONFIG;
-                    const activeGain = cfg.enabled ? Math.max(1.0, Math.min(10.0, Number(cfg.gain) || 10.0)) : 1.0;
+                    const activeGain = cfg.enabled ? Math.max(1.0, Math.min(10.0, Number(cfg.gain) || 1.0)) : 1.0;
                     const now = pipe.ctx.currentTime || 0;
-                    // Split across two gain stages so WebKit AudioParam never clamps x10 amplification
                     const stage1 = Math.sqrt(activeGain);
                     const stage2 = stage1;
                     pipe.gain1.gain.setValueAtTime(stage1, now);
                     pipe.gain2.gain.setValueAtTime(stage2, now);
-                    pipe.shaper.curve = cfg.enabled
-                        ? makeX10ShaperCurve(Boolean(cfg.overdrive), activeGain)
+                    pipe.shaper.curve = (cfg.enabled && Boolean(cfg.overdrive) && activeGain > 1.05)
+                        ? makeX10ShaperCurve(true, activeGain)
                         : null;
+                    if (pipe.discordVolGain) {
+                        pipe.discordVolGain.gain.setTargetAtTime(currentDiscordInputVol, now, 0.012);
+                    }
                     if (pipe.ctx.state !== "running" && pipe.ctx.state !== "closed" && typeof pipe.ctx.resume === "function") {
                         pipe.ctx.resume().catch(() => {});
                     }
@@ -596,7 +774,6 @@ enum DesktopIdentityScripts {
                 const AudioCtx = window.AudioContext || window.webkitAudioContext;
                 if (!AudioCtx) return null;
                 if (!sharedX10Ctx || sharedX10Ctx.state === "closed") {
-                    // Use native hardware sample rate so Bluetooth/AirPods/iPhone mics never desync on volume slider changes
                     sharedX10Ctx = new AudioCtx();
                 }
                 if (sharedX10Ctx.state !== "running" && typeof sharedX10Ctx.resume === "function") {
@@ -606,10 +783,9 @@ enum DesktopIdentityScripts {
             }
 
             function processStreamWithVoiceX10(rawStream) {
-                if (!rawStream || !VOICE_X10_CONFIG || !VOICE_X10_CONFIG.enabled) {
+                if (!rawStream) {
                     return rawStream;
                 }
-                // When the full Safari WebKit Audio Hook is active, let the Hook own the single DSP graph
                 if (window.__landerHookActive) {
                     return rawStream;
                 }
@@ -627,24 +803,28 @@ enum DesktopIdentityScripts {
                     const shaper = ctx.createWaveShaper();
                     shaper.oversample = "none";
                     const gain2 = ctx.createGain();
+                    const discordVolGain = ctx.createGain();
+                    discordVolGain.gain.value = currentDiscordInputVol;
                     const dest = ctx.createMediaStreamDestination();
-                    dest.channelCount = VOICE_X10_CONFIG.stereo ? 2 : 1;
+                    const wantStereo = Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && VOICE_X10_CONFIG.stereo);
+                    dest.channelCount = wantStereo ? 2 : 1;
 
                     source.connect(gain1);
                     gain1.connect(shaper);
                     shaper.connect(gain2);
+                    gain2.connect(discordVolGain);
 
                     let merger = null;
-                    if (VOICE_X10_CONFIG.stereo && typeof ctx.createChannelMerger === "function") {
+                    if (wantStereo && typeof ctx.createChannelMerger === "function") {
                         merger = ctx.createChannelMerger(2);
-                        gain2.connect(merger, 0, 0);
-                        gain2.connect(merger, 0, 1);
+                        discordVolGain.connect(merger, 0, 0);
+                        discordVolGain.connect(merger, 0, 1);
                         merger.connect(dest);
                     } else {
-                        gain2.connect(dest);
+                        discordVolGain.connect(dest);
                     }
 
-                    const pipe = { ctx, source, gain1, shaper, gain2, merger, dest, closed: false };
+                    const pipe = { ctx, source, gain1, shaper, gain2, discordVolGain, merger, dest, closed: false };
                     applyX10ToPipeline(pipe);
                     activeX10Pipelines.add(pipe);
 
@@ -666,6 +846,7 @@ enum DesktopIdentityScripts {
                         try { gain1.disconnect(); } catch (_) {}
                         try { shaper.disconnect(); } catch (_) {}
                         try { gain2.disconnect(); } catch (_) {}
+                        try { discordVolGain.disconnect(); } catch (_) {}
                         try { if (merger) merger.disconnect(); } catch (_) {}
                         try { rawTrack.stop(); } catch (_) {}
                     };
@@ -731,7 +912,7 @@ enum DesktopIdentityScripts {
                 const wantStereo = VOICE_X10_CONFIG.stereo !== false;
                 const desiredParams = {
                     "minptime": "10",
-                    "useinbandfec": "1",
+                    "useinbandfec": "0",
                     "stereo": wantStereo ? "1" : "0",
                     "sprop-stereo": wantStereo ? "1" : "0",
                     "maxaveragebitrate": String(bitrateBps),
@@ -821,7 +1002,9 @@ enum DesktopIdentityScripts {
                             const patchedEncodings = encodings.map((enc) => Object.assign({}, enc || {}, {
                                 maxBitrate: bitrateBps,
                                 dtx: "disabled",
-                                ptime: 10
+                                ptime: 10,
+                                priority: "high",
+                                networkPriority: "high"
                             }));
                             const patchedParams = Object.assign({}, params, { encodings: patchedEncodings });
                             const result = origSetParameters.call(this, patchedParams, ...rest);
@@ -2178,7 +2361,7 @@ enum DesktopIdentityScripts {
         let safeJSON = sanitizedJSONLiteral(
             configJSON,
             requireObject: true,
-            fallback: "{\"enabled\":true,\"gain\":10,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":true,\"bitrateKbps\":510}"
+            fallback: "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":false,\"bitrateKbps\":510}"
         )
         return """
         (() => {
@@ -2297,6 +2480,18 @@ enum DesktopIdentityScripts {
             try {
                 target.dispatchEvent(new KeyboardEvent("keydown", init));
                 target.dispatchEvent(new KeyboardEvent("keyup", init));
+            } catch (_) {}
+        })();
+        """
+    }
+
+    static func relieveMemoryJS() -> String {
+        """
+        (() => {
+            try {
+                if (typeof window.__landerRelieveMemory === "function") {
+                    window.__landerRelieveMemory();
+                }
             } catch (_) {}
         })();
         """

@@ -121,14 +121,30 @@ final class DesktopWebController: ObservableObject {
     }
 
     func pushHookStreamModeUpdate() {
-        let js = DesktopIdentityScripts.setHookStreamHiddenJS(hidden: isStreamStealthActive)
+        let hideHtml = DiscordPreferences.shared.hookNativeStealthUI || isStreamStealthActive
+        let js = DesktopIdentityScripts.setHookStreamHiddenJS(hidden: hideHtml)
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
         containerView?.applyKeyboardStealthState()
     }
 
     func pushHookVisibilityUpdate() {
-        let js = DesktopIdentityScripts.setHookUserVisibleJS(visible: DiscordPreferences.shared.hookVisible)
+        let prefs = DiscordPreferences.shared
+        let showHtmlHook = prefs.hookVisible && !prefs.hookNativeStealthUI
+        let js = DesktopIdentityScripts.setHookUserVisibleJS(visible: showHtmlHook)
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func evaluateHookJS(_ script: String, completion: (@MainActor (Any?) -> Void)? = nil) {
+        guard let webView = containerView?.webView else {
+            completion?(nil)
+            return
+        }
+        webView.evaluateJavaScript(script) { result, _ in
+            guard let completion else { return }
+            Task { @MainActor in
+                completion(result)
+            }
+        }
     }
 
     func blurFocusedWebInput() {
@@ -755,14 +771,17 @@ struct DesktopWebView: UIViewRepresentable {
 
         // 4. Adapted Safari WebKit Audio DSP Hook (with automatic Stream Mode stealth & zero-flash initial visibility)
         let hookPrefs = DiscordPreferences.shared
-        let initialStreamHidden = hookPrefs.streamProofMode && (
-            UIScreen.main.isCaptured ||
-            controller.isScreenSharing ||
-            DiscordClipsModule.shared.isRecording
+        let initialHtmlHookVisible = hookPrefs.hookVisible && !hookPrefs.hookNativeStealthUI
+        let initialStreamHidden = hookPrefs.hookNativeStealthUI || (
+            hookPrefs.streamProofMode && (
+                UIScreen.main.isCaptured ||
+                controller.isScreenSharing ||
+                DiscordClipsModule.shared.isRecording
+            )
         )
         userContent.addUserScript(
             WKUserScript(
-                source: DesktopIdentityScripts.setHookUserVisibleJS(visible: hookPrefs.hookVisible),
+                source: DesktopIdentityScripts.setHookUserVisibleJS(visible: initialHtmlHookVisible),
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: true
             )
@@ -777,13 +796,13 @@ struct DesktopWebView: UIViewRepresentable {
         if hookEnabled {
             if let hookScript = DiscordUpdaterModule.shared.hookUserScript(
                 streamHiddenInitially: initialStreamHidden,
-                userVisibleInitially: hookPrefs.hookVisible
+                userVisibleInitially: initialHtmlHookVisible
             ) {
                 userContent.addUserScript(hookScript)
             }
             userContent.addUserScript(
                 WKUserScript(
-                    source: DesktopIdentityScripts.setHookUserVisibleJS(visible: hookPrefs.hookVisible),
+                    source: DesktopIdentityScripts.setHookUserVisibleJS(visible: initialHtmlHookVisible),
                     injectionTime: .atDocumentEnd,
                     forMainFrameOnly: true
                 )
@@ -798,6 +817,8 @@ struct DesktopWebView: UIViewRepresentable {
         }
 
         config.userContentController = userContent
+        // WKUserScripts are now copied into WebKit; free host-side copies immediately (~10 MB RAM saved).
+        DiscordUpdaterModule.shared.releaseTransientMemory()
 
         let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -978,6 +999,7 @@ struct DesktopWebView: UIViewRepresentable {
         private var pendingBackgroundRecoveryURL: URL? = nil
         private var foregroundObserver: NSObjectProtocol? = nil
         private var screenCaptureObserver: NSObjectProtocol? = nil
+        private var memoryWarningObserver: NSObjectProtocol? = nil
 
         // Full-Screen Keyboard-Free Go Live Screen Share Capture State
         private var activeScreenShareSessionId: String? = nil
@@ -1024,6 +1046,24 @@ struct DesktopWebView: UIViewRepresentable {
                     self.controller.pushHookStreamModeUpdate()
                 }
             }
+
+            memoryWarningObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    URLCache.shared.removeAllCachedResponses()
+                    DiscordUpdaterModule.shared.releaseTransientMemory()
+                    DiscordVoiceModule.shared.clearSFXCache()
+                    DiscordRustBridge.shared.cacheClear()
+                    self.mainWebView?.evaluateJavaScript(
+                        DesktopIdentityScripts.relieveMemoryJS(),
+                        completionHandler: nil
+                    )
+                }
+            }
         }
 
         func removeLifecycleObservers() {
@@ -1034,6 +1074,10 @@ struct DesktopWebView: UIViewRepresentable {
             if let obs = screenCaptureObserver {
                 NotificationCenter.default.removeObserver(obs)
                 screenCaptureObserver = nil
+            }
+            if let obs = memoryWarningObserver {
+                NotificationCenter.default.removeObserver(obs)
+                memoryWarningObserver = nil
             }
         }
 
@@ -1117,12 +1161,18 @@ struct DesktopWebView: UIViewRepresentable {
                     }
 
                     if let image = snapshotImage {
+                        let includeCaptionBar = DiscordPreferences.shared.showDesktopTitlebar
                         let base64JPEG: String? = await withCheckedContinuation { continuation in
                             DispatchQueue.global(qos: .userInitiated).async {
-                                if let data = image.jpegData(compressionQuality: 0.56), !data.isEmpty {
-                                    continuation.resume(returning: data.base64EncodedString())
-                                } else {
-                                    continuation.resume(returning: nil)
+                                autoreleasepool {
+                                    let finalImage = includeCaptionBar
+                                        ? Self.compositeWindowsCaptionBar(onto: image)
+                                        : image
+                                    if let data = finalImage.jpegData(compressionQuality: 0.56), !data.isEmpty {
+                                        continuation.resume(returning: data.base64EncodedString())
+                                    } else {
+                                        continuation.resume(returning: nil)
+                                    }
                                 }
                             }
                         }
@@ -1193,10 +1243,74 @@ struct DesktopWebView: UIViewRepresentable {
 
         // MARK: WKScriptMessageHandler
 
+        private nonisolated static func isStrictDiscordHost(_ rawHost: String) -> Bool {
+            let host = rawHost.lowercased()
+            return host == "discord.com"
+                || host == "discordapp.com"
+                || host.hasSuffix(".discord.com")
+                || host.hasSuffix(".discordapp.com")
+        }
+
+        private nonisolated static func compositeWindowsCaptionBar(onto image: UIImage) -> UIImage {
+            let barHeight: CGFloat = 22
+            let width = max(1, image.size.width)
+            let height = max(1, image.size.height)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1.0
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(
+                size: CGSize(width: width, height: height + barHeight),
+                format: format
+            )
+            return renderer.image { ctx in
+                let cg = ctx.cgContext
+                // Dark Windows 11 Discord PC caption bar (#121316)
+                cg.setFillColor(UIColor(red: 18 / 255, green: 19 / 255, blue: 22 / 255, alpha: 1).cgColor)
+                cg.fill(CGRect(x: 0, y: 0, width: width, height: barHeight))
+
+                // Subtle bottom divider
+                cg.setFillColor(UIColor.white.withAlphaComponent(0.05).cgColor)
+                cg.fill(CGRect(x: 0, y: barHeight - 1, width: width, height: 1))
+
+                // Crisp right-aligned Windows 11 caption glyphs: —  □  ×
+                let glyphColor = UIColor(red: 181 / 255, green: 186 / 255, blue: 193 / 255, alpha: 1).cgColor
+                cg.setStrokeColor(glyphColor)
+                cg.setFillColor(glyphColor)
+                cg.setLineWidth(1.1)
+
+                let rightEdge = width - 6
+                let btnW: CGFloat = 34
+                let midY: CGFloat = barHeight * 0.5
+
+                // Close (×)
+                let closeX = rightEdge - btnW * 0.5
+                cg.move(to: CGPoint(x: closeX - 4.2, y: midY - 4.2))
+                cg.addLine(to: CGPoint(x: closeX + 4.2, y: midY + 4.2))
+                cg.move(to: CGPoint(x: closeX + 4.2, y: midY - 4.2))
+                cg.addLine(to: CGPoint(x: closeX - 4.2, y: midY + 4.2))
+                cg.strokePath()
+
+                // Maximize (□)
+                let maxX = rightEdge - btnW * 1.5
+                cg.stroke(CGRect(x: maxX - 4.2, y: midY - 4.2, width: 8.4, height: 8.4))
+
+                // Minimize (—)
+                let minX = rightEdge - btnW * 2.5
+                cg.fill(CGRect(x: minX - 5, y: midY - 0.55, width: 10, height: 1.1))
+
+                // Draw Discord snapshot directly below caption bar
+                image.draw(in: CGRect(x: 0, y: barHeight, width: width, height: height))
+            }
+        }
+
         func userContentController(
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage
         ) {
+            guard message.frameInfo.isMainFrame,
+                  Self.isStrictDiscordHost(message.frameInfo.securityOrigin.host) else {
+                return
+            }
             switch message.name {
             case DesktopIdentityScripts.nativeBridgeHandlerName:
                 handleDiscordNativeMessage(message.body, webView: message.webView)
@@ -1353,6 +1467,14 @@ struct DesktopWebView: UIViewRepresentable {
 
             case "callEnded":
                 DiscordVoiceModule.shared.endCallAudio()
+
+            case "deviceRoute":
+                let inputHint = body["inputHint"] as? String
+                let outputHint = body["outputHint"] as? String
+                DiscordVoiceModule.shared.handleDiscordDeviceSelection(
+                    inputHint: inputHint,
+                    outputHint: outputHint
+                )
 
             default:
                 break

@@ -55,15 +55,22 @@ final class DiscordVoiceModule: ObservableObject {
     @Published private(set) var isMicTestActive: Bool = false
     @Published private(set) var currentMicLevelDB: Float = -80.0
     @Published private(set) var activeRouteName: String = "Altavoz"
+    @Published private(set) var activeInputRouteName: String = "Micrófono iPhone"
+    @Published private(set) var isBluetoothConnected: Bool = false
+    @Published private(set) var isA2DPSplitActive: Bool = false
     @Published private(set) var micAuthorized: Bool = false
     @Published private(set) var cameraAuthorized: Bool = false
     @Published private(set) var webRTCInitialized: Bool = false
 
-    private var activeMode: CallAudioMode = .voiceChat
+    private var activeMode: CallAudioMode = .rawMeasurement
     private var activeSpeakerPreferred: Bool = true
     private var lastAppliedRawMeasurement: Bool = false
+    private var lastAppliedInputRoute: AudioInputRoute = .builtInMic
+    private var lastAppliedOutputRoute: AudioOutputRoute = .auto
     private var hasActivatedSession: Bool = false
     private var isApplyingSession: Bool = false
+    private var lastRouteReassertAt: CFAbsoluteTime = 0
+    private var postStartReassertTask: Task<Void, Never>?
 
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
@@ -91,10 +98,10 @@ final class DiscordVoiceModule: ObservableObject {
         DiscordModuleRegistry.shared.register(
             DiscordModuleInfo(
                 id: "discord_voice",
-                displayName: "Voice Modules x10b + Yeti X Hook",
+                displayName: "Voice Modules x10b + Audio A2DP",
                 windowsBinary: "discord_voice.node (x10b)",
-                iosFramework: "WebKit DSP Hook + x10b + Opus Stereo 510k + WebRTC M159",
-                version: "x10b (1.0.9001)",
+                iosFramework: "AVAudioSession A2DP Split + Opus 510k Stereo + WebRTC M159",
+                version: "x10b (9.7.0)",
                 status: status,
                 detail: detail
             )
@@ -161,20 +168,33 @@ final class DiscordVoiceModule: ObservableObject {
         }
         let prefs = DiscordPreferences.shared
         let desiredRaw = (mode == .rawMeasurement) || (prefs.voiceX10Enabled && prefs.voiceX10BypassProcessing)
-        if isCallActive && activeMode == mode && activeSpeakerPreferred == speakerPreferred && lastAppliedRawMeasurement == desiredRaw {
+        let sameConfig = isCallActive
+            && activeMode == mode
+            && activeSpeakerPreferred == speakerPreferred
+            && lastAppliedRawMeasurement == desiredRaw
+            && lastAppliedInputRoute == prefs.audioInputRoute
+            && lastAppliedOutputRoute == prefs.audioOutputRoute
+            && !needsRouteCorrection(session: AVAudioSession.sharedInstance())
+        if sameConfig {
             return
         }
+
         isCallActive = true
         activeMode = mode
         activeSpeakerPreferred = speakerPreferred
         applyCallSession(mode: mode, speakerPreferred: speakerPreferred)
+        schedulePostStartRouteGuard()
         syncRegistryStatus()
     }
 
     func endCallAudio() {
         isCallActive = false
+        postStartReassertTask?.cancel()
+        postStartReassertTask = nil
+
         let session = AVAudioSession.sharedInstance()
         isApplyingSession = true
+        try? session.setPreferredInput(nil)
         try? session.overrideOutputAudioPort(.none)
         isApplyingSession = false
 
@@ -185,9 +205,75 @@ final class DiscordVoiceModule: ObservableObject {
     func updateActiveCallPreferences(mode: CallAudioMode, speakerPreferred: Bool) {
         activeMode = mode
         activeSpeakerPreferred = speakerPreferred
-        guard isCallActive else { return }
+        guard isCallActive else {
+            refreshActiveRouteName()
+            syncRegistryStatus()
+            return
+        }
         applyCallSession(mode: mode, speakerPreferred: speakerPreferred)
         syncRegistryStatus()
+    }
+
+    func applyCurrentRoutePreferences() {
+        let prefs = DiscordPreferences.shared
+        activeMode = prefs.callAudioMode
+        activeSpeakerPreferred = prefs.speakerRoutePreferred
+        if isCallActive || isMicTestActive {
+            applyCallSession(mode: prefs.callAudioMode, speakerPreferred: prefs.speakerRoutePreferred)
+            if isCallActive {
+                schedulePostStartRouteGuard()
+            }
+        } else {
+            refreshActiveRouteName()
+        }
+        syncRegistryStatus()
+    }
+
+    func reassertAudioRouteNow() {
+        let prefs = DiscordPreferences.shared
+        applyCallSession(mode: prefs.callAudioMode, speakerPreferred: prefs.speakerRoutePreferred)
+        syncRegistryStatus()
+    }
+
+    func handleDiscordDeviceSelection(inputHint: String?, outputHint: String?) {
+        let prefs = DiscordPreferences.shared
+        if let inputHint = inputHint?.lowercased(), !inputHint.isEmpty {
+            if inputHint.contains("iphone") || inputHint.contains("builtin") || inputHint.contains("integrado") || inputHint.contains("yeti") {
+                if prefs.audioInputRoute != .builtInMic {
+                    prefs.audioInputRoute = .builtInMic
+                } else {
+                    applyCurrentRoutePreferences()
+                }
+            } else if inputHint.contains("bluetooth") || inputHint.contains("hfp") || inputHint.contains("airpods") || inputHint.contains("headset") {
+                if prefs.audioInputRoute != .bluetoothHFP {
+                    prefs.audioInputRoute = .bluetoothHFP
+                } else {
+                    applyCurrentRoutePreferences()
+                }
+            }
+        }
+
+        if let outputHint = outputHint?.lowercased(), !outputHint.isEmpty {
+            if outputHint.contains("bluetooth") || outputHint.contains("a2dp") || outputHint.contains("airpods") || outputHint.contains("audífono") || outputHint.contains("headphone") {
+                if prefs.audioOutputRoute != .bluetoothA2DP {
+                    prefs.audioOutputRoute = .bluetoothA2DP
+                } else {
+                    applyCurrentRoutePreferences()
+                }
+            } else if outputHint.contains("speaker") || outputHint.contains("altavoz") {
+                if prefs.audioOutputRoute != .speaker {
+                    prefs.audioOutputRoute = .speaker
+                } else {
+                    applyCurrentRoutePreferences()
+                }
+            } else if outputHint.contains("receiver") || outputHint.contains("auricular") {
+                if prefs.audioOutputRoute != .receiver {
+                    prefs.audioOutputRoute = .receiver
+                } else {
+                    applyCurrentRoutePreferences()
+                }
+            }
+        }
     }
 
     func startMicLevelTest() {
@@ -290,6 +376,7 @@ final class DiscordVoiceModule: ObservableObject {
         } else {
             let session = AVAudioSession.sharedInstance()
             isApplyingSession = true
+            try? session.setPreferredInput(nil)
             try? session.overrideOutputAudioPort(.none)
             isApplyingSession = false
             configureIdleAudio()
@@ -326,42 +413,153 @@ final class DiscordVoiceModule: ObservableObject {
         }
     }
 
+    // MARK: - CoreAudio Route Engine (Bluetooth A2DP Hi-Fi + iPhone Mic Split Fix)
+
+    private func schedulePostStartRouteGuard() {
+        postStartReassertTask?.cancel()
+        postStartReassertTask = Task { @MainActor [weak self] in
+            let delaysNs: [UInt64] = [380_000_000, 1_100_000_000, 2_400_000_000]
+            for delay in delaysNs {
+                try? await Task.sleep(nanoseconds: delay)
+                guard !Task.isCancelled, let self, self.isCallActive else { return }
+                let session = AVAudioSession.sharedInstance()
+                if self.needsRouteCorrection(session: session) {
+                    self.applyCallSession(
+                        mode: self.activeMode,
+                        speakerPreferred: self.activeSpeakerPreferred
+                    )
+                    self.syncRegistryStatus()
+                } else {
+                    self.refreshActiveRouteName()
+                }
+            }
+        }
+    }
+
+    private func hasBluetoothAvailable(session: AVAudioSession) -> Bool {
+        let btOutputPorts: Set<AVAudioSession.Port> = [.bluetoothA2DP, .bluetoothHFP, .bluetoothLE]
+        if session.currentRoute.outputs.contains(where: { btOutputPorts.contains($0.portType) }) {
+            return true
+        }
+        if let inputs = session.availableInputs,
+           inputs.contains(where: { $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE }) {
+            return true
+        }
+        return false
+    }
+
+    private func shouldUseA2DPSplit(session: AVAudioSession, prefs: DiscordPreferences) -> Bool {
+        guard prefs.audioInputRoute != .bluetoothHFP else { return false }
+        guard prefs.audioOutputRoute != .speaker && prefs.audioOutputRoute != .receiver else { return false }
+        if prefs.audioOutputRoute == .bluetoothA2DP {
+            return true
+        }
+        return hasBluetoothAvailable(session: session) || hasExternalAudioRoute(session: session)
+    }
+
+    private func needsRouteCorrection(session: AVAudioSession) -> Bool {
+        let prefs = DiscordPreferences.shared
+        let wantsA2DPSplit = shouldUseA2DPSplit(session: session, prefs: prefs)
+
+        if wantsA2DPSplit {
+            if session.mode == .voiceChat {
+                return true
+            }
+            if session.currentRoute.outputs.contains(where: { $0.portType == .bluetoothHFP }) {
+                return true
+            }
+            if session.currentRoute.inputs.contains(where: { $0.portType == .bluetoothHFP }) {
+                return true
+            }
+            if hasBluetoothAvailable(session: session) &&
+                session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker || $0.portType == .builtInReceiver }) {
+                return true
+            }
+        } else if prefs.audioOutputRoute == .speaker {
+            if !session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker }) {
+                return true
+            }
+        } else if prefs.audioOutputRoute == .receiver {
+            if !session.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
+                return true
+            }
+        } else if prefs.audioInputRoute == .bluetoothHFP {
+            let hasHFPInput = session.availableInputs?.contains(where: { $0.portType == .bluetoothHFP }) ?? false
+            if hasHFPInput && !session.currentRoute.inputs.contains(where: { $0.portType == .bluetoothHFP }) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func applyCallSession(mode: CallAudioMode, speakerPreferred: Bool) {
         let session = AVAudioSession.sharedInstance()
         let prefs = DiscordPreferences.shared
-        // When x10b Raw Boost is active, force AVAudioSession.Mode.measurement so Apple's built-in
-        // hardware AGC/voice limiter never squashes the x10 microphone amplification.
         let useRawMeasurement = (mode == .rawMeasurement) || (prefs.voiceX10Enabled && prefs.voiceX10BypassProcessing)
-        let sessionMode: AVAudioSession.Mode = useRawMeasurement ? .measurement : .voiceChat
+        let wantsA2DPSplit = shouldUseA2DPSplit(session: session, prefs: prefs)
+        let btAvailable = hasBluetoothAvailable(session: session)
 
-        var options: AVAudioSession.CategoryOptions = [
-            .allowBluetooth,
-            .allowBluetoothA2DP
-        ]
-        if speakerPreferred {
+        let sessionMode: AVAudioSession.Mode
+        var options: AVAudioSession.CategoryOptions = [.mixWithOthers]
+
+        if prefs.audioOutputRoute == .speaker {
+            sessionMode = useRawMeasurement ? .measurement : .default
             options.insert(.defaultToSpeaker)
+        } else if prefs.audioOutputRoute == .receiver {
+            sessionMode = useRawMeasurement ? .measurement : .voiceChat
+        } else if prefs.audioInputRoute == .bluetoothHFP {
+            sessionMode = useRawMeasurement ? .measurement : .voiceChat
+            options.insert(.allowBluetooth)
+            options.insert(.allowBluetoothA2DP)
+        } else if wantsA2DPSplit {
+            sessionMode = useRawMeasurement ? .measurement : .default
+            options.insert(.allowBluetoothA2DP)
+        } else {
+            sessionMode = useRawMeasurement ? .measurement : .default
+            options.insert(.allowBluetoothA2DP)
+            if speakerPreferred && !btAvailable && !hasExternalAudioRoute(session: session) {
+                options.insert(.defaultToSpeaker)
+            }
         }
 
         isApplyingSession = true
+        lastRouteReassertAt = CFAbsoluteTimeGetCurrent()
         defer { isApplyingSession = false }
 
         do {
             try session.setCategory(.playAndRecord, mode: sessionMode, options: options)
-            if useRawMeasurement {
-                try? session.setPreferredSampleRate(48_000.0)
-                try? session.setPreferredIOBufferDuration(0.010)
-            }
+            try? session.setPreferredSampleRate(48_000.0)
+            try? session.setPreferredIOBufferDuration(wantsA2DPSplit ? 0.015 : 0.010)
             try session.setActive(true, options: [])
+
+            if prefs.audioInputRoute == .bluetoothHFP {
+                if let hfpMic = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
+                    try? session.setPreferredInput(hfpMic)
+                }
+            } else {
+                if let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+                    try? session.setPreferredInput(builtInMic)
+                }
+            }
+
             if useRawMeasurement && session.isInputGainSettable {
                 try? session.setInputGain(1.0)
             }
-            lastAppliedRawMeasurement = useRawMeasurement
-            hasActivatedSession = true
-            if !hasExternalAudioRoute(session: session) {
-                try? session.overrideOutputAudioPort(speakerPreferred ? .speaker : .none)
-            } else {
+
+            if prefs.audioOutputRoute == .speaker {
+                try? session.overrideOutputAudioPort(.speaker)
+            } else if prefs.audioOutputRoute == .receiver {
                 try? session.overrideOutputAudioPort(.none)
+            } else if wantsA2DPSplit || hasExternalAudioRoute(session: session) || btAvailable {
+                try? session.overrideOutputAudioPort(.none)
+            } else {
+                try? session.overrideOutputAudioPort(speakerPreferred ? .speaker : .none)
             }
+
+            lastAppliedRawMeasurement = useRawMeasurement
+            lastAppliedInputRoute = prefs.audioInputRoute
+            lastAppliedOutputRoute = prefs.audioOutputRoute
+            hasActivatedSession = true
         } catch {
             if !isCallActive && !isMicTestActive {
                 try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
@@ -388,11 +586,37 @@ final class DiscordVoiceModule: ObservableObject {
     }
 
     private func refreshActiveRouteName() {
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs
+        let inputs = session.currentRoute.inputs
+
+        isBluetoothConnected = hasBluetoothAvailable(session: session)
+
+        if let primaryIn = inputs.first {
+            switch primaryIn.portType {
+            case .builtInMic:
+                activeInputRouteName = "Micrófono iPhone"
+            case .bluetoothHFP:
+                activeInputRouteName = primaryIn.portName.isEmpty ? "Mic Bluetooth (HFP)" : "\(primaryIn.portName) (HFP)"
+            case .headsetMic:
+                activeInputRouteName = "Mic Audífonos (Cable)"
+            case .usbAudio:
+                activeInputRouteName = primaryIn.portName.isEmpty ? "Mic USB" : primaryIn.portName
+            default:
+                activeInputRouteName = primaryIn.portName.isEmpty ? "Micrófono" : primaryIn.portName
+            }
+        } else {
+            activeInputRouteName = "Micrófono iPhone"
+        }
+
         guard let primary = outputs.first else {
             activeRouteName = "Altavoz"
+            isA2DPSplitActive = false
             return
         }
+
+        let inputIsBuiltIn = inputs.first?.portType == .builtInMic
+        isA2DPSplitActive = (primary.portType == .bluetoothA2DP || primary.portType == .bluetoothLE) && inputIsBuiltIn
 
         switch primary.portType {
         case .builtInSpeaker:
@@ -401,8 +625,15 @@ final class DiscordVoiceModule: ObservableObject {
             activeRouteName = "Auricular"
         case .headphones:
             activeRouteName = primary.portName.isEmpty ? "Audífonos" : primary.portName
-        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            activeRouteName = primary.portName.isEmpty ? "Bluetooth" : primary.portName
+        case .bluetoothA2DP:
+            let base = primary.portName.isEmpty ? "Bluetooth" : primary.portName
+            activeRouteName = "\(base) (A2DP Hi-Fi)"
+        case .bluetoothHFP:
+            let base = primary.portName.isEmpty ? "Bluetooth" : primary.portName
+            activeRouteName = "\(base) (HFP)"
+        case .bluetoothLE:
+            let base = primary.portName.isEmpty ? "Bluetooth LE" : primary.portName
+            activeRouteName = "\(base) (LE Audio)"
         case .airPlay:
             activeRouteName = primary.portName.isEmpty ? "AirPlay" : primary.portName
         case .usbAudio:
@@ -425,16 +656,17 @@ final class DiscordVoiceModule: ObservableObject {
             x10Tag = "Estándar"
         }
 
+        let routeLabel = isA2DPSplitActive
+            ? "\(activeRouteName) + \(activeInputRouteName)"
+            : activeRouteName
+
         if isCallActive {
-            let modeLabel = (activeMode == .rawMeasurement || (prefs.voiceX10Enabled && prefs.voiceX10BypassProcessing))
-                ? "Raw"
-                : "VoiceChat"
-            return "En llamada (\(x10Tag) · \(modeLabel)) · \(activeRouteName)"
+            return "En llamada (\(x10Tag)) · \(routeLabel)"
         }
         if isMicTestActive {
-            return "Prueba de mic (\(x10Tag)) · \(activeRouteName)"
+            return "Prueba de mic (\(x10Tag)) · \(routeLabel)"
         }
-        return "Listo (\(x10Tag)) · \(activeRouteName)"
+        return "Listo (\(x10Tag)) · \(routeLabel)"
     }
 
     private func syncRegistryStatus() {
@@ -469,6 +701,7 @@ final class DiscordVoiceModule: ObservableObject {
                             mode: self.activeMode,
                             speakerPreferred: self.activeSpeakerPreferred
                         )
+                        self.schedulePostStartRouteGuard()
                         self.syncRegistryStatus()
                     } else if options.contains(.shouldResume) && self.hasActivatedSession {
                         self.configureIdleAudio()
@@ -495,12 +728,24 @@ final class DiscordVoiceModule: ObservableObject {
                     return
                 }
 
+                let now = CFAbsoluteTimeGetCurrent()
+                let canReassert = (now - self.lastRouteReassertAt) > 0.25
+
                 switch reason {
                 case .newDeviceAvailable, .oldDeviceUnavailable:
-                    self.applyCallSession(
-                        mode: self.activeMode,
-                        speakerPreferred: self.activeSpeakerPreferred
-                    )
+                    if canReassert {
+                        self.applyCallSession(
+                            mode: self.activeMode,
+                            speakerPreferred: self.activeSpeakerPreferred
+                        )
+                    }
+                case .categoryChange, .override, .routeConfigurationChange:
+                    if canReassert && self.needsRouteCorrection(session: AVAudioSession.sharedInstance()) {
+                        self.applyCallSession(
+                            mode: self.activeMode,
+                            speakerPreferred: self.activeSpeakerPreferred
+                        )
+                    }
                 default:
                     break
                 }

@@ -1,4 +1,4 @@
-# Discord PC by lander — v9.0 (Equibop iOS Port)
+# Discord PC by lander — v9.7 (Equibop iOS Port)
 
 Cliente nativo de **Discord PC Original (Windows Desktop)** para iPhone (`com.lander.discordpc`), basado en la arquitectura open-source de **Equibop / Equicord**:
 
@@ -8,6 +8,14 @@ Cliente nativo de **Discord PC Original (Windows Desktop)** para iPhone (`com.la
 - **WebRTC.xcframework M159 ARM64** + audio de voz/videollamadas y segundo plano.
 - **Núcleo compilado en Rust ARM64 (`libdiscord_core_rs.a`)**: servidor local `arRPC` (`127.0.0.1:6463`), Krisp DSP, Zlib Gateway y verificación SHA-256.
 - **Zoom Libre 1%–500% desbloqueable** con botón flotante movible, barra rápida inline y centro de control (toque 3 dedos / doble toque 2 dedos / agitar).
+
+## Novedades v9.7
+- **Optimización Anti-Jetsam (RAM) sin quitar funciones**: liberación inmediata de caché de scripts al cargar WebKit, hit-testing sin `CALayer.render(in:)` en capas invisibles, `autoreleasepool` en capturas Go Live, caché Rust limitada a 2 MB, descompresión Zlib limitada a 8 MB y limpieza automática en `didReceiveMemoryWarning`.
+- **Volumen de Entrada PC funcional en tiempo real**: el control deslizante nativo de Discord ("Volumen de entrada") ajusta realmente la ganancia saliente (`0%` a `200%`) tanto con el Hook activo como con Voice Modules x10b.
+- **Barra de ventana PC (`— □ ×`) limpia y visible en Go Live**: barra superior oscura estilo Windows 11 sin texto "Discord", alineada de borde a borde en horizontal y vertical, visible en capturas, grabaciones y transmisiones Go Live.
+- **Voice Modules x10b real (independiente del Hook)**: aplica Opus 510 kbps CBR Stereo + DTX OFF + bypass AEC/NS/AGC a nivel de transporte WebRTC sin auto-activar los botones `x10` del Hook `by lander` (que inician en `OFF`).
+- **Hook `by lander` en Modo Stream (100% invisible)**: panel nativo SwiftUI montado dentro de `SecureStealthOverlay` (capa segura de hardware) con las 7 pestañas completas — invisible en capturas, grabaciones, AirPlay y Go Live, visible e interactivo solo para ti.
+- **Audio Bluetooth Hi-Fi (A2DP Stereo) + Micrófono del iPhone**: enrutamiento `AVAudioSession` que mantiene tus audífonos Bluetooth en estéreo 48 kHz A2DP mientras hablas por el micrófono del iPhone, protegido contra reinicios de WebKit/WebRTC.
 
 ## Descarga directa (.ipa)
 Instala la última compilación desde **Releases → `DiscordPC-Lander.ipa`** usando AltStore, SideStore, Sideloadly o TrollStore.

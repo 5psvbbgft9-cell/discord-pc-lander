@@ -9,6 +9,7 @@ extension Notification.Name {
     static let discordVoiceX10DidChange = Notification.Name("DiscordPC.voiceX10DidChange")
     static let discordHookVisibilityDidChange = Notification.Name("DiscordPC.hookVisibilityDidChange")
     static let discordStreamModeDidChange = Notification.Name("DiscordPC.streamModeDidChange")
+    static let discordAudioRouteDidChange = Notification.Name("DiscordPC.audioRouteDidChange")
 }
 
 enum DiscordReleaseChannel: String, CaseIterable, Identifiable {
@@ -150,9 +151,74 @@ enum CallAudioMode: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .voiceChat:
-            return "WebRTC M159 + Cancelación de eco y ruido nativa de iOS"
+            return "Audio balanceado (con Bluetooth A2DP usa modo Hi-Fi sin HFP)"
         case .rawMeasurement:
-            return "Modo Measurement sin compresión agresiva de voz"
+            return "Modo Measurement sin AGC ni compresión de voz de iOS"
+        }
+    }
+}
+
+enum AudioInputRoute: String, CaseIterable, Identifiable {
+    case builtInMic
+    case auto
+    case bluetoothHFP
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .builtInMic:
+            return "Mic iPhone"
+        case .auto:
+            return "Auto"
+        case .bluetoothHFP:
+            return "Mic BT (HFP)"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .builtInMic:
+            return "Usa el micrófono del iPhone y mantiene audífonos Bluetooth en Stereo Hi-Fi (A2DP)"
+        case .auto:
+            return "Prioriza Mic iPhone + Bluetooth A2DP Stereo automáticamente al detectar audífonos"
+        case .bluetoothHFP:
+            return "Usa el micrófono de los audífonos Bluetooth (modo HFP de baja calidad)"
+        }
+    }
+}
+
+enum AudioOutputRoute: String, CaseIterable, Identifiable {
+    case auto
+    case bluetoothA2DP
+    case speaker
+    case receiver
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto:
+            return "Auto (BT/Altavoz)"
+        case .bluetoothA2DP:
+            return "Audífonos BT Hi-Fi"
+        case .speaker:
+            return "Altavoz iPhone"
+        case .receiver:
+            return "Auricular"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .auto:
+            return "Audífonos Bluetooth en A2DP Estéreo si están conectados; si no, altavoz"
+        case .bluetoothA2DP:
+            return "Bloquea salida en Audífonos Bluetooth Stereo A2DP sin caer al altavoz del iPhone"
+        case .speaker:
+            return "Fuerza la salida al altavoz externo del iPhone"
+        case .receiver:
+            return "Fuerza la salida al auricular superior del iPhone"
         }
     }
 }
@@ -199,6 +265,8 @@ final class DiscordPreferences: ObservableObject {
         static let showOverlayHUD = "v7.showOverlayHUD"
         static let showFloatingControlPill = "v7.showFloatingControlPill"
         static let callAudioMode = "v7.callAudioMode"
+        static let audioInputRoute = "v97.audioInputRoute"
+        static let audioOutputRoute = "v97.audioOutputRoute"
         static let krispEnabled = "v7.krispEnabled"
         static let krispNoiseGateDB = "v7.krispNoiseGateDB"
         static let micInputGain = "v7.micInputGain"
@@ -216,14 +284,16 @@ final class DiscordPreferences: ObservableObject {
         static let voiceX10BypassProcessing = "v94.voiceX10BypassProcessing"
         static let voiceX10Overdrive = "v94.voiceX10Overdrive"
         static let hookEnabled = "v95.hookEnabled"
-        static let hookVisible = "v95.hookVisible"
-        static let streamProofMode = "v95.streamProofMode"
+        static let hookVisible = "v96.hookVisible"
+        static let hookNativeStealthUI = "v97.hookNativeStealthUI"
+        static let streamProofMode = "v96.streamProofMode"
         static let hideKeyboardWhileRecording = "v96.hideKeyboardWhileRecording"
-        static let migratedV90Equibop = "v90.migratedEquibopPort"
+        static let migratedV90Equibop = "v90.migratedEquibopDefaults"
         static let migratedV93CleanPill = "v93.migratedCleanPill"
         static let migratedV94VoiceX10 = "v94.migratedVoiceX10"
         static let migratedV95PCBarAndHook = "v95.migratedPCBarAndHook"
         static let migratedV96StealthClean = "v96.migratedStealthClean"
+        static let migratedV97TrueModulesAndBT = "v97.migratedTrueModulesAndBT"
     }
 
     @Published var releaseChannel: DiscordReleaseChannel {
@@ -282,7 +352,7 @@ final class DiscordPreferences: ObservableObject {
                 status: showOverlayHUD ? .active : .standby,
                 detail: showOverlayHUD
                     ? "HUD ProMotion 60–120 FPS visible con accesos rápidos"
-                    : "HUD ProMotion listo (actívalo desde Controles o la barra PC)"
+                    : "HUD ProMotion listo (actívalo desde Controles)"
             )
         }
     }
@@ -296,10 +366,28 @@ final class DiscordPreferences: ObservableObject {
     @Published var callAudioMode: CallAudioMode {
         didSet {
             defaults.set(callAudioMode.rawValue, forKey: Keys.callAudioMode)
-            DiscordVoiceModule.shared.updateActiveCallPreferences(
-                mode: callAudioMode,
-                speakerPreferred: speakerRoutePreferred
-            )
+            DiscordVoiceModule.shared.applyCurrentRoutePreferences()
+        }
+    }
+
+    @Published var audioInputRoute: AudioInputRoute {
+        didSet {
+            defaults.set(audioInputRoute.rawValue, forKey: Keys.audioInputRoute)
+            DiscordVoiceModule.shared.applyCurrentRoutePreferences()
+            NotificationCenter.default.post(name: .discordAudioRouteDidChange, object: nil)
+        }
+    }
+
+    @Published var audioOutputRoute: AudioOutputRoute {
+        didSet {
+            defaults.set(audioOutputRoute.rawValue, forKey: Keys.audioOutputRoute)
+            if audioOutputRoute == .speaker {
+                speakerRoutePreferred = true
+            } else if audioOutputRoute == .receiver {
+                speakerRoutePreferred = false
+            }
+            DiscordVoiceModule.shared.applyCurrentRoutePreferences()
+            NotificationCenter.default.post(name: .discordAudioRouteDidChange, object: nil)
         }
     }
 
@@ -343,10 +431,7 @@ final class DiscordPreferences: ObservableObject {
         didSet {
             defaults.set(voiceX10Enabled, forKey: Keys.voiceX10Enabled)
             NotificationCenter.default.post(name: .discordVoiceX10DidChange, object: nil)
-            DiscordVoiceModule.shared.updateActiveCallPreferences(
-                mode: callAudioMode,
-                speakerPreferred: speakerRoutePreferred
-            )
+            DiscordVoiceModule.shared.applyCurrentRoutePreferences()
             DiscordVoiceModule.shared.syncX10ModuleStatus()
         }
     }
@@ -376,10 +461,7 @@ final class DiscordPreferences: ObservableObject {
         didSet {
             defaults.set(voiceX10BypassProcessing, forKey: Keys.voiceX10BypassProcessing)
             NotificationCenter.default.post(name: .discordVoiceX10DidChange, object: nil)
-            DiscordVoiceModule.shared.updateActiveCallPreferences(
-                mode: callAudioMode,
-                speakerPreferred: speakerRoutePreferred
-            )
+            DiscordVoiceModule.shared.applyCurrentRoutePreferences()
             DiscordVoiceModule.shared.syncX10ModuleStatus()
         }
     }
@@ -402,6 +484,14 @@ final class DiscordPreferences: ObservableObject {
         didSet {
             defaults.set(hookVisible, forKey: Keys.hookVisible)
             NotificationCenter.default.post(name: .discordHookVisibilityDidChange, object: nil)
+        }
+    }
+
+    @Published var hookNativeStealthUI: Bool {
+        didSet {
+            defaults.set(hookNativeStealthUI, forKey: Keys.hookNativeStealthUI)
+            NotificationCenter.default.post(name: .discordHookVisibilityDidChange, object: nil)
+            NotificationCenter.default.post(name: .discordStreamModeDidChange, object: nil)
         }
     }
 
@@ -428,10 +518,7 @@ final class DiscordPreferences: ObservableObject {
     @Published var speakerRoutePreferred: Bool {
         didSet {
             defaults.set(speakerRoutePreferred, forKey: Keys.speakerRoutePreferred)
-            DiscordVoiceModule.shared.updateActiveCallPreferences(
-                mode: callAudioMode,
-                speakerPreferred: speakerRoutePreferred
-            )
+            DiscordVoiceModule.shared.applyCurrentRoutePreferences()
         }
     }
 
@@ -452,18 +539,21 @@ final class DiscordPreferences: ObservableObject {
     @Published var rpcAppName: String {
         didSet {
             defaults.set(rpcAppName, forKey: Keys.rpcAppName)
+            NotificationCenter.default.post(name: .discordRPCDidChange, object: nil)
         }
     }
 
     @Published var rpcDetails: String {
         didSet {
             defaults.set(rpcDetails, forKey: Keys.rpcDetails)
+            NotificationCenter.default.post(name: .discordRPCDidChange, object: nil)
         }
     }
 
     @Published var rpcState: String {
         didSet {
             defaults.set(rpcState, forKey: Keys.rpcState)
+            NotificationCenter.default.post(name: .discordRPCDidChange, object: nil)
         }
     }
 
@@ -491,6 +581,7 @@ final class DiscordPreferences: ObservableObject {
         let needsV93CleanPillMigration = !defaults.bool(forKey: Keys.migratedV93CleanPill)
         let needsV95Migration = !defaults.bool(forKey: Keys.migratedV95PCBarAndHook)
         let needsV96Migration = !defaults.bool(forKey: Keys.migratedV96StealthClean)
+        let needsV97Migration = !defaults.bool(forKey: Keys.migratedV97TrueModulesAndBT)
 
         self.fullDesktopNativeShim = defaults.object(forKey: Keys.fullDesktopNativeShim) as? Bool ?? true
         if needsV9Migration {
@@ -543,33 +634,49 @@ final class DiscordPreferences: ObservableObject {
             self.streamProofMode = defaults.object(forKey: Keys.streamProofMode) as? Bool ?? true
             self.hideKeyboardWhileRecording = defaults.object(forKey: Keys.hideKeyboardWhileRecording) as? Bool ?? true
         }
+
         self.showOverlayHUD = defaults.object(forKey: Keys.showOverlayHUD) as? Bool ?? false
 
-        let needsV94VoiceX10Migration = !defaults.bool(forKey: Keys.migratedV94VoiceX10)
-
-        let savedAudioMode = defaults.string(forKey: Keys.callAudioMode) ?? CallAudioMode.rawMeasurement.rawValue
-        if needsV94VoiceX10Migration {
+        if needsV97Migration {
             self.callAudioMode = .rawMeasurement
+            self.audioInputRoute = .builtInMic
+            self.audioOutputRoute = .auto
             self.voiceX10Enabled = true
-            self.voiceX10Gain = 10.0
+            self.voiceX10Gain = 1.0
             self.voiceX10Stereo = true
             self.voiceX10BypassProcessing = true
-            self.voiceX10Overdrive = true
+            self.voiceX10Overdrive = false
+            self.hookNativeStealthUI = true
+            self.streamProofMode = true
             defaults.set(CallAudioMode.rawMeasurement.rawValue, forKey: Keys.callAudioMode)
+            defaults.set(AudioInputRoute.builtInMic.rawValue, forKey: Keys.audioInputRoute)
+            defaults.set(AudioOutputRoute.auto.rawValue, forKey: Keys.audioOutputRoute)
             defaults.set(true, forKey: Keys.voiceX10Enabled)
-            defaults.set(10.0, forKey: Keys.voiceX10Gain)
+            defaults.set(1.0, forKey: Keys.voiceX10Gain)
             defaults.set(true, forKey: Keys.voiceX10Stereo)
             defaults.set(true, forKey: Keys.voiceX10BypassProcessing)
-            defaults.set(true, forKey: Keys.voiceX10Overdrive)
+            defaults.set(false, forKey: Keys.voiceX10Overdrive)
+            defaults.set(true, forKey: Keys.hookNativeStealthUI)
+            defaults.set(true, forKey: Keys.streamProofMode)
             defaults.set(true, forKey: Keys.migratedV94VoiceX10)
+            defaults.set(true, forKey: Keys.migratedV97TrueModulesAndBT)
         } else {
+            let savedAudioMode = defaults.string(forKey: Keys.callAudioMode) ?? CallAudioMode.rawMeasurement.rawValue
             self.callAudioMode = CallAudioMode(rawValue: savedAudioMode) ?? .rawMeasurement
+
+            let savedInRoute = defaults.string(forKey: Keys.audioInputRoute) ?? AudioInputRoute.builtInMic.rawValue
+            self.audioInputRoute = AudioInputRoute(rawValue: savedInRoute) ?? .builtInMic
+
+            let savedOutRoute = defaults.string(forKey: Keys.audioOutputRoute) ?? AudioOutputRoute.auto.rawValue
+            self.audioOutputRoute = AudioOutputRoute(rawValue: savedOutRoute) ?? .auto
+
             self.voiceX10Enabled = defaults.object(forKey: Keys.voiceX10Enabled) as? Bool ?? true
-            let savedX10Gain = defaults.object(forKey: Keys.voiceX10Gain) as? Double ?? 10.0
+            let savedX10Gain = defaults.object(forKey: Keys.voiceX10Gain) as? Double ?? 1.0
             self.voiceX10Gain = min(max(savedX10Gain, 1.0), 10.0)
             self.voiceX10Stereo = defaults.object(forKey: Keys.voiceX10Stereo) as? Bool ?? true
             self.voiceX10BypassProcessing = defaults.object(forKey: Keys.voiceX10BypassProcessing) as? Bool ?? true
-            self.voiceX10Overdrive = defaults.object(forKey: Keys.voiceX10Overdrive) as? Bool ?? true
+            self.voiceX10Overdrive = defaults.object(forKey: Keys.voiceX10Overdrive) as? Bool ?? false
+            self.hookNativeStealthUI = defaults.object(forKey: Keys.hookNativeStealthUI) as? Bool ?? true
         }
 
         self.krispEnabled = defaults.object(forKey: Keys.krispEnabled) as? Bool ?? false
@@ -604,7 +711,7 @@ final class DiscordPreferences: ObservableObject {
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8) else {
-            return "{\"enabled\":true,\"gain\":10,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":true,\"bitrateKbps\":510}"
+            return "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":false,\"bitrateKbps\":510}"
         }
         return json
     }
@@ -620,13 +727,16 @@ final class DiscordPreferences: ObservableObject {
         showOverlayHUD = false
         showFloatingControlPill = false
         callAudioMode = .rawMeasurement
+        audioInputRoute = .builtInMic
+        audioOutputRoute = .auto
         voiceX10Enabled = true
-        voiceX10Gain = 10.0
+        voiceX10Gain = 1.0
         voiceX10Stereo = true
         voiceX10BypassProcessing = true
-        voiceX10Overdrive = true
+        voiceX10Overdrive = false
         hookEnabled = true
         hookVisible = false
+        hookNativeStealthUI = true
         streamProofMode = true
         hideKeyboardWhileRecording = true
         krispEnabled = false

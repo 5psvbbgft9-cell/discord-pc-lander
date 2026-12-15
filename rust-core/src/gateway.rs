@@ -13,16 +13,22 @@ pub fn events_parsed() -> u64 {
     GATEWAY_EVENTS_PARSED.load(Ordering::Relaxed)
 }
 
+const MAX_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn decompress_zlib(data: &[u8]) -> Result<String, String> {
     if data.is_empty() {
         return Err("empty zlib payload".to_string());
     }
-    let mut decoder = ZlibDecoder::new(data);
-    let mut out = String::new();
-    decoder
-        .read_to_string(&mut out)
+    let decoder = ZlibDecoder::new(data);
+    let mut limited = decoder.take((MAX_DECOMPRESSED_BYTES + 1) as u64);
+    let mut bytes = Vec::with_capacity(data.len().min(65536));
+    limited
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("zlib error: {}", e))?;
-    Ok(out)
+    if bytes.len() > MAX_DECOMPRESSED_BYTES {
+        return Err("zlib payload exceeded 8MB safety limit".to_string());
+    }
+    String::from_utf8(bytes).map_err(|e| format!("utf8 error: {}", e))
 }
 
 #[derive(Serialize)]

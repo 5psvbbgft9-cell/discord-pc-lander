@@ -27,7 +27,7 @@ unsafe fn from_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 
 #[no_mangle]
 pub extern "C" fn discord_rs_version() -> *mut c_char {
-    into_c_string("discord-core-rs 9.4.0 (Equibop iOS ARM64 · x10b)".to_string())
+    into_c_string("discord-core-rs 9.7.0 (Equibop iOS ARM64 · x10b)".to_string())
 }
 
 #[no_mangle]
@@ -177,7 +177,7 @@ pub extern "C" fn discord_rs_engine_stats_json() -> *mut c_char {
     let (entries, bytes) = cache::stats();
     let rpc = arrpc::status();
     let stats = EngineStats {
-        version: "9.4.0",
+        version: "9.7.0",
         arch: std::env::consts::ARCH,
         cache_entries: entries,
         cache_bytes: bytes,
@@ -187,4 +187,40 @@ pub extern "C" fn discord_rs_engine_stats_json() -> *mut c_char {
     };
     let json = serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_string());
     into_c_string(json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn cache_evicts_and_clears_safely() {
+        cache::clear();
+        assert!(cache::put("k1".to_string(), "v1".to_string()));
+        assert_eq!(cache::get("k1").as_deref(), Some("v1"));
+        // Oversized entry (> 2 MB) is rejected to protect iOS Jetsam budget.
+        let huge = "a".repeat(3 * 1024 * 1024);
+        assert!(!cache::put("huge".to_string(), huge));
+        cache::clear();
+        assert_eq!(cache::stats(), (0, 0));
+    }
+
+    #[test]
+    fn gateway_zlib_roundtrip_and_empty_rejection() {
+        assert!(gateway::decompress_zlib(&[]).is_err());
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(br#"{"op":0,"t":"READY","d":{}}"#).unwrap();
+        let compressed = enc.finish().unwrap();
+        let decoded = gateway::decompress_zlib(&compressed).unwrap();
+        assert!(decoded.contains("READY"));
+    }
+
+    #[test]
+    fn zoom_computation_stays_within_bounds() {
+        let res = zoom::compute_zoom(844.0, 390.0, true, 0, 1.0);
+        assert!(res.zoom >= 0.01 && res.zoom <= 5.0);
+    }
 }

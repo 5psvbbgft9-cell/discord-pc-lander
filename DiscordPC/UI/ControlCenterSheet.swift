@@ -102,7 +102,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v9.6 Stealth")
+                                Text("v9.7 Stealth")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -311,13 +311,23 @@ struct ControlCenterSheet: View {
 
                     Toggle(isOn: $preferences.hookVisible) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Mostrar panel flotante del Hook en pantalla")
-                            Text("Desactivado por defecto · el motor de audio sigue activo en segundo plano")
+                            Text("Mostrar panel flotante del Hook (by lander)")
+                            Text("100% invisible en capturas, grabaciones y Go Live · solo tú lo ves")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
                     }
                     .tint(discordBlurple)
+
+                    Toggle(isOn: $preferences.hookNativeStealthUI) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Hook en Modo Stream (Capa Segura Hardware)")
+                            Text("Oculta el HTML interno y dibuja el Hook 'by lander' con protección anti-captura")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(discordGreen)
 
                     Toggle("Mostrar barra flotante de Zoom", isOn: $preferences.showFloatingControlPill)
                         .tint(discordBlurple)
@@ -447,7 +457,7 @@ struct ControlCenterSheet: View {
                                         Capsule().fill(preferences.voiceX10Enabled ? discordGreen : Color.gray.opacity(0.5))
                                     )
                             }
-                            Text("Ganancia real 1x–10x + Opus 510 kbps CBR Stereo sin limitador")
+                            Text("Opus 510 kbps CBR Stereo + DTX OFF + captura raw (no prende módulos del Hook)")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -563,21 +573,77 @@ struct ControlCenterSheet: View {
                     Toggle("Sonidos de PC (Mute / Deafen / Llamada)", isOn: $preferences.soundEffectsEnabled)
                         .tint(discordBlurple)
 
-                    Toggle("Priorizar altavoz en llamadas", isOn: $preferences.speakerRoutePreferred)
+                    Toggle("Priorizar altavoz cuando no hay audífonos", isOn: $preferences.speakerRoutePreferred)
                         .tint(discordBlurple)
 
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(voiceModule.isCallActive ? discordGreen : Color.secondary.opacity(0.5))
-                            .frame(width: 8, height: 8)
-                        Text(voiceModule.isCallActive ? "Voz activa · \(voiceModule.activeRouteName)" : "Voice x10b listo · \(voiceModule.activeRouteName)")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Entrada de micrófono (Bluetooth Hi-Fi Split)")
+                            .font(.subheadline)
+                            .fontWeight(.semibold)
+                        Picker("Entrada de micrófono", selection: $preferences.audioInputRoute) {
+                            ForEach(AudioInputRoute.allCases) { route in
+                                Text(route.title).tag(route)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        Text(preferences.audioInputRoute.subtitle)
                             .font(.caption)
-                            .foregroundColor(voiceModule.isCallActive ? discordGreen : .secondary)
+                            .foregroundColor(.secondary)
                     }
+                    .padding(.vertical, 2)
+
+                    Picker("Salida de audio", selection: $preferences.audioOutputRoute) {
+                        ForEach(AudioOutputRoute.allCases) { route in
+                            Text(route.title).tag(route)
+                        }
+                    }
+                    .tint(discordBlurple)
+
+                    Text(preferences.audioOutputRoute.subtitle)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(voiceModule.isCallActive ? discordGreen : Color.secondary.opacity(0.5))
+                                .frame(width: 8, height: 8)
+                            Text("Salida: \(voiceModule.activeRouteName) · Entrada: \(voiceModule.activeInputRouteName)")
+                                .font(.caption)
+                                .foregroundColor(voiceModule.isCallActive ? discordGreen : .secondary)
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                            if voiceModule.isA2DPSplitActive {
+                                Text("A2DP HI-FI")
+                                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(discordGreen))
+                            }
+                        }
+
+                        Button {
+                            DiscordUtilsModule.shared.triggerLightHaptic()
+                            voiceModule.reassertAudioRouteNow()
+                        } label: {
+                            Label("Reaplicar ruta Bluetooth Hi-Fi + Mic iPhone", systemImage: "headphones")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(discordBlurple)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.vertical, 2)
                 } header: {
-                    Text("Voice Modules x10b (Sin Límites)")
+                    Text("Voice Modules x10b & Audio Bluetooth Hi-Fi")
                 } footer: {
-                    Text("Motor nativo iOS del paquete あくびしたモジュール x10b: amplificación real 1x–10x, Opus 510 kbps CBR Stereo y modo Raw sin AGC ni limitador de iOS.")
+                    Text("Voice Modules x10b real (Opus 510 kbps CBR Stereo, DTX OFF, captura raw) sin activar botones del Hook + enrutamiento A2DP Stereo para escuchar por audífonos Bluetooth usando el micrófono del iPhone.")
                 }
                 .listRowBackground(discordSurface)
 
@@ -828,7 +894,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v9.6")
+                    Text("Discord PC by lander v9.7")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

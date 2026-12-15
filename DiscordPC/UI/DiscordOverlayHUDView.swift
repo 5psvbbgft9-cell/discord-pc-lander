@@ -196,6 +196,7 @@ struct DiscordOverlayHUDView: View {
                     )
             )
             .shadow(color: .black.opacity(0.45), radius: 14, x: 0, y: 6)
+            .stealthInteractiveHitArea(offset: CGSize(width: currentX, height: currentY))
             .offset(x: currentX, y: currentY)
             .gesture(
                 DragGesture()

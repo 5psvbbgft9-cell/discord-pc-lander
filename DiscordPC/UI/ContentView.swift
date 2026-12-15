@@ -68,6 +68,7 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 if preferences.showDesktopTitlebar {
                     windowsDesktopTitlebar
+                        .ignoresSafeArea(.container, edges: .horizontal)
                 }
 
                 DesktopWebView(
@@ -123,6 +124,15 @@ struct ContentView: View {
                 .zIndex(40)
             }
 
+            if preferences.hookEnabled && preferences.hookVisible && preferences.hookNativeStealthUI && !controller.isLoading && controller.loadError == nil {
+                SecureStealthOverlay(passThroughTransparent: true) {
+                    StealthHookPanelView(controller: controller, preferences: preferences)
+                }
+                .ignoresSafeArea()
+                .transition(.opacity)
+                .zIndex(5000)
+            }
+
             if preferences.showFloatingControlPill {
                 SecureStealthOverlay(passThroughTransparent: true) {
                     floatingControlPillOverlay
@@ -168,6 +178,9 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .discordStreamModeDidChange)) { _ in
             controller.pushHookStreamModeUpdate()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .discordAudioRouteDidChange)) { _ in
+            DiscordVoiceModule.shared.applyCurrentRoutePreferences()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .discordDeviceDidShake)) { _ in
             openControlsSheet()
         }
@@ -205,22 +218,21 @@ struct ContentView: View {
     // MARK: - Windows Discord PC Titlebar (Authentic — □ × Caption Controls)
 
     private var windowsDesktopTitlebar: some View {
-        HStack(spacing: 0) {
-            Text("Discord")
-                .font(.system(size: 12, weight: .bold, design: .rounded))
-                .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
+        let captionGlyph = Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255)
+        let titlebarBG = Color(red: 18 / 255, green: 19 / 255, blue: 22 / 255)
 
-            Spacer(minLength: 4)
+        return HStack(spacing: 0) {
+            Spacer(minLength: 0)
 
-            // Authentic Windows PC Caption Buttons (—  □  ×)
+            // Authentic Windows 11 Discord PC Caption Controls (—  □  ×)
             HStack(spacing: 0) {
                 Button {
                     DiscordUtilsModule.shared.triggerLightHaptic()
                 } label: {
                     Rectangle()
-                        .fill(Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255))
-                        .frame(width: 10, height: 1.2)
-                        .frame(width: 30, height: 26)
+                        .fill(captionGlyph)
+                        .frame(width: 10, height: 1.1)
+                        .frame(width: 34, height: 22)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -230,9 +242,9 @@ struct ContentView: View {
                     DiscordUtilsModule.shared.triggerLightHaptic()
                 } label: {
                     Rectangle()
-                        .stroke(Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255), lineWidth: 1.1)
-                        .frame(width: 9, height: 9)
-                        .frame(width: 30, height: 26)
+                        .stroke(captionGlyph, lineWidth: 1.05)
+                        .frame(width: 8.5, height: 8.5)
+                        .frame(width: 34, height: 22)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -243,29 +255,29 @@ struct ContentView: View {
                 } label: {
                     ZStack {
                         Rectangle()
-                            .fill(Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255))
-                            .frame(width: 11, height: 1.2)
+                            .fill(captionGlyph)
+                            .frame(width: 10.5, height: 1.1)
                             .rotationEffect(.degrees(45))
                         Rectangle()
-                            .fill(Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255))
-                            .frame(width: 11, height: 1.2)
+                            .fill(captionGlyph)
+                            .frame(width: 10.5, height: 1.1)
                             .rotationEffect(.degrees(-45))
                     }
-                    .frame(width: 30, height: 26)
+                    .frame(width: 34, height: 22)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Cerrar ventana PC")
             }
+            .padding(.trailing, 6)
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 2)
-        .frame(height: 28)
-        .background(discordDarkBG)
+        .frame(maxWidth: .infinity)
+        .frame(height: 22)
+        .background(titlebarBG)
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(Color.white.opacity(0.05))
-                .frame(height: 0.75)
+                .fill(Color.white.opacity(0.04))
+                .frame(height: 0.5)
         }
     }
 
@@ -417,15 +429,17 @@ struct ContentView: View {
     }
 
     private var floatingControlPillOverlay: some View {
-        VStack(alignment: .trailing, spacing: 8) {
+        let livePillOffset = CGSize(
+            width: pillOffset.width + pillDragDelta.width,
+            height: pillOffset.height + pillDragDelta.height
+        )
+        return VStack(alignment: .trailing, spacing: 8) {
             HStack {
                 Spacer()
                 floatingPillBody
                     .fixedSize()
-                    .offset(
-                        x: pillOffset.width + pillDragDelta.width,
-                        y: pillOffset.height + pillDragDelta.height
-                    )
+                    .stealthInteractiveHitArea(offset: livePillOffset)
+                    .offset(x: livePillOffset.width, y: livePillOffset.height)
                     .gesture(
                         DragGesture(minimumDistance: 6)
                             .updating($pillDragDelta) { value, state, _ in
@@ -442,12 +456,13 @@ struct ContentView: View {
                 quickZoomCardBody
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 340)
+                    .stealthInteractiveHitArea()
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             Spacer()
         }
-        .padding(.top, preferences.showDesktopTitlebar ? 34 : 8)
+        .padding(.top, preferences.showDesktopTitlebar ? 26 : 8)
         .padding(.trailing, 10)
         .padding(.leading, 10)
     }
@@ -672,8 +687,8 @@ private struct DesktopLaunchSplash: View {
 
     private var subtitleText: String {
         let base = fullDesktopNativeShim
-            ? "Equibop iOS v9.6 · Stealth UI + Voice x10b + Yeti X"
-            : "Discord PC v9.6 · Modo Compatibilidad"
+            ? "Equibop iOS v9.7 · Stealth Hook + BT Hi-Fi + x10b"
+            : "Discord PC v9.7 · Modo Compatibilidad"
         return equicordEnabled ? "\(base) · Equicord" : base
     }
 

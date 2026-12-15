@@ -4,15 +4,25 @@ use serde::Serialize;
 use sha1::{Digest, Sha1};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_ACTIVE_CLIENTS: usize = 16;
 
 static ARRPC_RUNNING: AtomicBool = AtomicBool::new(false);
 static ARRPC_PORT: AtomicU16 = AtomicU16::new(0);
 static ARRPC_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+static ARRPC_ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveClientGuard;
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        ARRPC_ACTIVE_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,8 +59,15 @@ pub fn start_server() -> u16 {
         for incoming in listener.incoming() {
             match incoming {
                 Ok(stream) => {
+                    let prev = ARRPC_ACTIVE_CLIENTS.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_ACTIVE_CLIENTS {
+                        ARRPC_ACTIVE_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
                     ARRPC_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
                     thread::spawn(move || {
+                        let _guard = ActiveClientGuard;
                         handle_client(stream);
                     });
                 }
@@ -119,16 +136,24 @@ fn handle_client(mut stream: TcpStream) {
         let ready_payload = r#"{"cmd":"DISPATCH","data":{"v":1,"config":{"cdn_host":"cdn.discordapp.com","api_endpoint":"//discord.com/api","environment":"production"}},"evt":"READY","nonce":null}"#;
         let _ = write_ws_text_frame(&mut stream, ready_payload);
 
-        // Keep session alive briefly for local RPC probes.
+        // Handle local RPC probes cleanly (Close 0x08 and Ping 0x09 -> Pong 0x0A).
         let mut scratch = [0u8; 1024];
-        for _ in 0..4 {
+        for _ in 0..8 {
             match stream.read(&mut scratch) {
                 Ok(0) | Err(_) => break,
-                Ok(_) => {}
+                Ok(bytes_read) => {
+                    let opcode = scratch[0] & 0x0F;
+                    if opcode == 0x08 {
+                        let _ = stream.write_all(&[0x88, 0x00]);
+                        break;
+                    } else if opcode == 0x09 && bytes_read >= 2 {
+                        let _ = stream.write_all(&[0x8A, 0x00]);
+                    }
+                }
             }
         }
     } else {
-        let body = r#"{"service":"discord_pc_arrpc","version":"9.0.0","runtime":"rust-arm64"}"#;
+        let body = r#"{"service":"discord_pc_arrpc","version":"9.7.0","runtime":"rust-arm64"}"#;
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),

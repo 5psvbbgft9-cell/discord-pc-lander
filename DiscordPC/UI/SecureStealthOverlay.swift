@@ -1,8 +1,49 @@
 import SwiftUI
 import UIKit
 
-/// Hardware-masked overlay container that uses an internal `UITextField` with
-/// `isSecureTextEntry = true` so iOS WindowServer marks its canvas layer as
+/// PreferenceKey collecting global-coordinate frames of interactive SwiftUI controls
+/// inside a pass-through `SecureStealthOverlay`, eliminating per-touch `CALayer.render(in:)`
+/// allocations and keeping RAM/CPU overhead at zero during Discord interaction.
+struct StealthInteractiveRectsKey: PreferenceKey {
+    static var defaultValue: [CGRect] = []
+
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+extension View {
+    /// Marks this view's bounding box (accounting for any active `.offset(...)` translation)
+    /// as an interactive hit-test target inside a pass-through `SecureStealthOverlay`.
+    func stealthInteractiveHitArea(offset: CGSize = .zero) -> some View {
+        background(
+            GeometryReader { geo in
+                let frame = geo.frame(in: .global).offsetBy(dx: offset.width, dy: offset.height)
+                Color.clear.preference(key: StealthInteractiveRectsKey.self, value: [frame])
+            }
+        )
+    }
+}
+
+@MainActor
+final class StealthRectBox {
+    var globalRects: [CGRect] = []
+}
+
+private struct StealthRootWrapper<Content: View>: View {
+    let content: Content
+    let rectBox: StealthRectBox
+
+    var body: some View {
+        content
+            .onPreferenceChange(StealthInteractiveRectsKey.self) { rects in
+                rectBox.globalRects = rects
+            }
+    }
+}
+
+/// Hardware-level stealth overlay backed by an internal `UITextField(isSecureTextEntry: true)`
+/// layout canvas (`_UITextLayoutCanvasView`). iOS WindowServer marks its canvas layer as
 /// DRM-protected secure content.
 ///
 /// Anything rendered inside `SecureStealthOverlay` remains crisp and fully
@@ -46,6 +87,7 @@ final class StealthContainerView: UIView {
     var passThroughTransparent: Bool = false
     weak var secureCanvas: UIView?
     weak var hostingView: UIView?
+    weak var rectBox: StealthRectBox?
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard isUserInteractionEnabled, !isHidden, alpha > 0.01 else {
@@ -73,39 +115,13 @@ final class StealthContainerView: UIView {
             return hit
         }
 
-        // SwiftUI buttons/gestures often hit-test directly on `_UIHostingView`.
-        // Sample the 1x1 pixel alpha at the tap point so transparent areas pass through
-        // while visible SwiftUI controls receive touches cleanly.
-        if let hostingView {
-            let localPoint = convert(point, to: hostingView)
-            return isPixelOpaque(at: localPoint, in: hostingView) ? hit : nil
+        // Zero-allocation global CGRect hit-testing against registered SwiftUI controls.
+        let globalPoint = window.map { convert(point, to: $0) } ?? convert(point, to: nil)
+        if let rects = rectBox?.globalRects, !rects.isEmpty {
+            return rects.contains(where: { $0.insetBy(dx: -6, dy: -6).contains(globalPoint) }) ? hit : nil
         }
 
         return nil
-    }
-
-    private func isPixelOpaque(at point: CGPoint, in view: UIView) -> Bool {
-        guard view.bounds.contains(point) else { return false }
-
-        var pixel: [UInt8] = [0, 0, 0, 0]
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-
-        guard let context = CGContext(
-            data: &pixel,
-            width: 1,
-            height: 1,
-            bitsPerComponent: 8,
-            bytesPerRow: 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo.rawValue
-        ) else {
-            return true
-        }
-
-        context.translateBy(x: -point.x, y: -point.y)
-        view.layer.render(in: context)
-        return pixel[3] > 2
     }
 }
 
@@ -113,7 +129,8 @@ final class StealthContainerView: UIView {
 final class StealthHostingController<Content: View>: UIViewController {
     private let containerView = StealthContainerView()
     private let secureField = UITextField(frame: CGRect(x: 0, y: 0, width: 100, height: 40))
-    private let hostingController: UIHostingController<Content>
+    private let rectBox = StealthRectBox()
+    private let hostingController: UIHostingController<StealthRootWrapper<Content>>
     private var isProtected: Bool
 
     init(
@@ -121,10 +138,13 @@ final class StealthHostingController<Content: View>: UIViewController {
         passThroughTransparent: Bool,
         isProtected: Bool
     ) {
-        self.hostingController = UIHostingController(rootView: rootView)
+        self.hostingController = UIHostingController(
+            rootView: StealthRootWrapper(content: rootView, rectBox: rectBox)
+        )
         self.isProtected = isProtected
         super.init(nibName: nil, bundle: nil)
         self.containerView.passThroughTransparent = passThroughTransparent
+        self.containerView.rectBox = rectBox
     }
 
     @available(*, unavailable)
@@ -197,6 +217,6 @@ final class StealthHostingController<Content: View>: UIViewController {
         self.isProtected = isProtected
         containerView.passThroughTransparent = passThroughTransparent
         secureField.isSecureTextEntry = isProtected
-        hostingController.rootView = rootView
+        hostingController.rootView = StealthRootWrapper(content: rootView, rectBox: rectBox)
     }
 }
