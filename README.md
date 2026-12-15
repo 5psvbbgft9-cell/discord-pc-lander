@@ -1,4 +1,4 @@
-# Discord PC by lander — v9.8 (Equibop iOS Port)
+# Discord PC by lander — v9.9 (Equibop iOS Port)
 
 Cliente nativo de **Discord PC Original (Windows Desktop)** para iPhone (`com.lander.discordpc`), basado en la arquitectura open-source de **Equibop / Equicord**:
 
@@ -8,6 +8,14 @@ Cliente nativo de **Discord PC Original (Windows Desktop)** para iPhone (`com.la
 - **WebRTC.xcframework M159 ARM64** + audio de voz/videollamadas y segundo plano.
 - **Núcleo compilado en Rust ARM64 (`libdiscord_core_rs.a`)**: servidor local `arRPC` (`127.0.0.1:6463`), Krisp DSP, Zlib Gateway y verificación SHA-256.
 - **Zoom Libre 1%–500% desbloqueable** con botón flotante movible, barra rápida inline y centro de control (toque 3 dedos / doble toque 2 dedos / agitar).
+
+## Novedades v9.9
+
+- **Cero Hook duplicado (Modo Solo Motor en Discord)**: con Modo Stream activo, el Hook dentro de Discord corre solo como motor de audio (`0` HTML, `0` CSS, `0` botones en el DOM de Discord), eliminando por completo la duplicación y ahorrando RAM/CPU.
+- **Zoom estable sin letras gigantes y bloqueo total del auto-zoom al tocar**: eliminado CSS `zoom` (sustituido por escala GPU + `-webkit-text-size-adjust: 100%`), bloqueado `viewForZooming -> nil`, `pinchGestureRecognizer` desactivado, viewport `user-scalable=no` y `font-size >= 16px` en inputs.
+- **Sin pantalla gris congelada**: recuperación automática con splash original de Discord (Clyde) y reconstrucción limpia de `WKWebView` si iOS cierra `WebContent`.
+- **Volumen de entrada de Discord 100% funcional (0% = silencio real)**: `C.processedStream` y clones de pista preservan la marca local para el espía de `GainNode` + sincronización en vivo con `MediaEngineStore` y el deslizador DOM.
+- **Audífonos Bluetooth A2DP Estéreo Hi-Fi + Micrófono del iPhone (puente nativo `AVAudioEngine`)**: captura el micrófono del iPhone nativamente en Swift con `AVAudioEngine` (sin abrir `getUserMedia` de audio en el `GPUProcess` de WebKit), manteniendo tus audífonos Bluetooth en A2DP Estéreo 48 kHz sin bajar jamás a calidad HFP mono.
 
 ## Novedades v9.8
 

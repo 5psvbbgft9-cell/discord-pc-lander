@@ -711,7 +711,7 @@ enum DesktopIdentityScripts {
                         AudioCtxCtor.prototype.createMediaStreamSource = function (stream) {
                             const srcNode = origCreateMSS.apply(this, arguments);
                             try {
-                                if (!this.__yexEngineCtx && !this.__landerX10Ctx && stream) {
+                                if (!this.__yexEngineCtx && !this.__landerX10Ctx && !this.__landerNativeMicCtx && stream) {
                                     const tracks = typeof stream.getAudioTracks === "function" ? stream.getAudioTracks() : [];
                                     const isLocal = Boolean(stream.__landerIsLocalMic) || tracks.some((t) => t && t.__landerIsLocalMic);
                                     if (isLocal) {
@@ -727,7 +727,7 @@ enum DesktopIdentityScripts {
                         const origConnect = AudioNode.prototype.connect;
                         AudioNode.prototype.connect = function (dest) {
                             try {
-                                if (localMicNodes.has(this) && dest && dest.context && !dest.context.__yexEngineCtx && !dest.context.__landerX10Ctx) {
+                                if (localMicNodes.has(this) && dest && dest.context && !dest.context.__yexEngineCtx && !dest.context.__landerX10Ctx && !dest.context.__landerNativeMicCtx) {
                                     if (dest.gain && typeof GainNode !== "undefined" && dest instanceof GainNode) {
                                         attachGainParamSpy(dest);
                                         if (typeof dest.gain.value === "number" && dest.gain.value >= 0 && dest.gain.value <= 2.5) {
@@ -933,6 +933,50 @@ enum DesktopIdentityScripts {
                         if (val !== null) window.__landerSetDiscordInputVol(val);
                     }
                 }, { capture: true, passive: true });
+
+                // Preserve __landerIsLocalMic flag if Discord clones the audio track before createMediaStreamSource
+                if (typeof MediaStreamTrack !== "undefined" && MediaStreamTrack.prototype && typeof MediaStreamTrack.prototype.clone === "function" && !MediaStreamTrack.prototype.__landerClonePatched) {
+                    MediaStreamTrack.prototype.__landerClonePatched = true;
+                    const origClone = MediaStreamTrack.prototype.clone;
+                    MediaStreamTrack.prototype.clone = function () {
+                        const cloned = origClone.apply(this, arguments);
+                        try {
+                            if (this && this.__landerIsLocalMic && cloned) {
+                                cloned.__landerIsLocalMic = true;
+                            }
+                        } catch (_) {}
+                        return cloned;
+                    };
+                }
+
+                // Active-call lightweight 180ms sync for MediaEngineStore & any visible Discord Input Volume slider
+                let lastPolledStoreStr = "";
+                setInterval(() => {
+                    try {
+                        if (!callNotifiedActive && !activeInputSlider) return;
+                        if (activeInputSlider && document.contains(activeInputSlider)) {
+                            const v = readSliderScalar(activeInputSlider);
+                            if (v !== null) window.__landerSetDiscordInputVol(v);
+                        } else {
+                            const sliders = document.querySelectorAll('[role="slider"], input[type="range"]');
+                            for (const sl of sliders) {
+                                if (isInputVolumeSlider(sl)) {
+                                    const v = readSliderScalar(sl);
+                                    if (v !== null) window.__landerSetDiscordInputVol(v);
+                                    break;
+                                }
+                            }
+                        }
+                        const rawStore = window.localStorage && window.localStorage.getItem("MediaEngineStore");
+                        if (rawStore && rawStore !== lastPolledStoreStr) {
+                            lastPolledStoreStr = rawStore;
+                            const info = parseDiscordMediaEngineVolume(rawStore);
+                            if (info && typeof info.rawVol === "number") {
+                                window.__landerSetDiscordInputVol(info.rawVol / 100.0);
+                            }
+                        }
+                    } catch (_) {}
+                }, 180);
             } catch (_) {}
 
             window.__landerRelieveMemory = function () {
@@ -1305,10 +1349,170 @@ enum DesktopIdentityScripts {
                     return stream;
                 }
 
+                // Native AVAudioEngine -> WebAudio Ring Buffer Bridge (iPhone Built-in Mic + Bluetooth A2DP Stereo!)
+                // Because WKWebView NEVER calls WebKit's getUserMedia({ audio: true }) when using the iPhone mic,
+                // Apple's isolated WebKit GPUProcess NEVER activates HFP mono! Bluetooth stays 100% locked in 48kHz Stereo A2DP.
+                let nativeMicCtx = null;
+                let nativeMicProc = null;
+                let nativeMicDest = null;
+                let nativeMicRing = new Float32Array(32768);
+                let nativeMicWrite = 0;
+                let nativeMicRead = 0;
+                let nativeMicAvail = 0;
+                let nativeMicRunning = false;
+
+                window.__landerPushNativeMicPCM = function (b64, srcSampleRate) {
+                    if (!nativeMicRunning || !b64) return;
+                    try {
+                        const bin = atob(b64);
+                        const len = bin.length;
+                        const count = len >> 1;
+                        if (count <= 0) return;
+                        const targetSr = (nativeMicCtx && nativeMicCtx.sampleRate) ? nativeMicCtx.sampleRate : 48000;
+                        const inSr = (typeof srcSampleRate === "number" && srcSampleRate > 8000) ? srcSampleRate : targetSr;
+                        const ringLen = nativeMicRing.length;
+
+                        // Decode little-endian Int16 PCM
+                        const tmp = new Float32Array(count);
+                        for (let i = 0; i < count; i++) {
+                            const lo = bin.charCodeAt(i * 2);
+                            const hi = bin.charCodeAt(i * 2 + 1);
+                            let s = (hi << 8) | lo;
+                            if (s >= 32768) s -= 65536;
+                            tmp[i] = s / 32768.0;
+                        }
+
+                        if (Math.abs(inSr - targetSr) < 200) {
+                            for (let i = 0; i < count; i++) {
+                                nativeMicRing[nativeMicWrite] = tmp[i];
+                                nativeMicWrite = (nativeMicWrite + 1) & (ringLen - 1);
+                                if (nativeMicAvail < ringLen) {
+                                    nativeMicAvail++;
+                                } else {
+                                    nativeMicRead = (nativeMicRead + 1) & (ringLen - 1);
+                                }
+                            }
+                        } else {
+                            const outCount = Math.max(1, Math.round(count * (targetSr / inSr)));
+                            const step = (count - 1) / Math.max(1, outCount - 1);
+                            for (let i = 0; i < outCount; i++) {
+                                const pos = i * step;
+                                const idx = Math.floor(pos);
+                                const frac = pos - idx;
+                                const s0 = tmp[idx] || 0;
+                                const s1 = tmp[Math.min(count - 1, idx + 1)] || s0;
+                                nativeMicRing[nativeMicWrite] = s0 + (s1 - s0) * frac;
+                                nativeMicWrite = (nativeMicWrite + 1) & (ringLen - 1);
+                                if (nativeMicAvail < ringLen) {
+                                    nativeMicAvail++;
+                                } else {
+                                    nativeMicRead = (nativeMicRead + 1) & (ringLen - 1);
+                                }
+                            }
+                        }
+                        // Keep latency ultra-low: cap queued ring buffer at ~120ms (5760 samples)
+                        if (nativeMicAvail > 5760) {
+                            const drop = nativeMicAvail - 3840;
+                            nativeMicRead = (nativeMicRead + drop) & (ringLen - 1);
+                            nativeMicAvail -= drop;
+                        }
+                    } catch (_) {}
+                };
+
+                function stopNativeMicBridge() {
+                    nativeMicRunning = false;
+                    nativeMicWrite = 0;
+                    nativeMicRead = 0;
+                    nativeMicAvail = 0;
+                    postNative(AUDIO_HANDLER, { event: "stopNativeMic" });
+                }
+
+                function acquireNativeBuiltInMicStream() {
+                    const AudioCtxCtor = window.AudioContext || window.webkitAudioContext;
+                    if (!AudioCtxCtor) return null;
+                    try {
+                        if (!nativeMicCtx || nativeMicCtx.state === "closed") {
+                            nativeMicCtx = new AudioCtxCtor({ sampleRate: 48000 });
+                            nativeMicCtx.__landerNativeMicCtx = true;
+                            nativeMicDest = nativeMicCtx.createMediaStreamDestination();
+                            nativeMicDest.channelCount = 2;
+                            nativeMicDest.channelCountMode = "explicit";
+                            nativeMicDest.channelInterpretation = "speakers";
+
+                            // Silent oscillator keeps ScriptProcessor active in iOS WebKit
+                            const silentGain = nativeMicCtx.createGain();
+                            silentGain.gain.value = 0;
+                            const osc = nativeMicCtx.createOscillator();
+                            osc.frequency.value = 1;
+                            osc.connect(silentGain);
+
+                            nativeMicProc = nativeMicCtx.createScriptProcessor(1024, 1, 2);
+                            nativeMicProc.onaudioprocess = function (ev) {
+                                const outL = ev.outputBuffer.getChannelData(0);
+                                const outR = ev.outputBuffer.numberOfChannels > 1 ? ev.outputBuffer.getChannelData(1) : null;
+                                const n = outL.length;
+                                const ringLen = nativeMicRing.length;
+                                for (let i = 0; i < n; i++) {
+                                    let sample = 0;
+                                    if (nativeMicAvail > 0) {
+                                        sample = nativeMicRing[nativeMicRead];
+                                        nativeMicRead = (nativeMicRead + 1) & (ringLen - 1);
+                                        nativeMicAvail--;
+                                    }
+                                    outL[i] = sample;
+                                    if (outR) outR[i] = sample;
+                                }
+                            };
+                            silentGain.connect(nativeMicProc);
+                            nativeMicProc.connect(nativeMicDest);
+                            try { osc.start(); } catch (_) {}
+                        }
+                        if (nativeMicCtx.state !== "running") {
+                            nativeMicCtx.resume().catch(() => {});
+                        }
+                        nativeMicRunning = true;
+                        postNative(AUDIO_HANDLER, { event: "startNativeMic" });
+                        const outStream = nativeMicDest.stream;
+                        const track = outStream && outStream.getAudioTracks && outStream.getAudioTracks()[0];
+                        if (!track) return null;
+                        if (!track.__landerNativeStopPatched) {
+                            track.__landerNativeStopPatched = true;
+                            const origStop = track.stop.bind(track);
+                            track.stop = function () {
+                                stopNativeMicBridge();
+                                return origStop();
+                            };
+                        }
+                        return markLocalMicStream(outStream);
+                    } catch (_) {
+                        return null;
+                    }
+                }
+
                 async function acquireRawUncappedMedia(constraints) {
                     const wantsAudio = Boolean(constraints && constraints.audio);
+                    const wantsVideo = Boolean(constraints && constraints.video);
+                    const routeCfg = window.__landerAudioRouteConfig || { inputRoute: "builtInMic" };
+
+                    // Use Native Swift AVAudioEngine iPhone Mic Bridge whenever user selects iPhone Mic (default).
+                    // This completely bypasses WebKit GPUProcess getUserMedia audio -> Bluetooth stays 48kHz Stereo A2DP!
+                    if (wantsAudio && routeCfg.inputRoute !== "bluetoothHFP") {
+                        const nativeStream = acquireNativeBuiltInMicStream();
+                        if (nativeStream) {
+                            if (wantsVideo) {
+                                try {
+                                    const vidOnly = await origGetUserMedia({ video: constraints.video, audio: false });
+                                    const tracks = nativeStream.getAudioTracks().concat(vidOnly.getVideoTracks());
+                                    return markLocalMicStream(new MediaStream(tracks));
+                                } catch (_) {
+                                    return nativeStream;
+                                }
+                            }
+                            return nativeStream;
+                        }
+                    }
+
                     if (wantsAudio) {
-                        // Lock iOS AVAudioSession BEFORE WebKit GPUProcess opens CoreAudio so Bluetooth stays in A2DP Hi-Fi!
                         postNative(AUDIO_HANDLER, { event: "callStarting" });
                         if (!window.__landerBuiltInMicDeviceId && !window.__landerBtMicDeviceId) {
                             await refreshAudioDeviceCache();
@@ -2180,6 +2384,12 @@ enum DesktopIdentityScripts {
                 try {
                     if (needsRemove) root.classList.remove("platform-web");
                     if (needsAdd) root.classList.add("platform-win");
+                    if (window.__landerHookStreamHidden === true && !root.classList.contains("lander-hook-stealth")) {
+                        root.classList.add("lander-hook-stealth");
+                    }
+                    if (window.__landerHookUserVisible === false && !root.classList.contains("lander-hook-hidden")) {
+                        root.classList.add("lander-hook-hidden");
+                    }
                 } finally {
                     syncingPlatformClass = false;
                 }
@@ -2199,6 +2409,11 @@ enum DesktopIdentityScripts {
                     "/* iOS Anti-Jetsam GPU VRAM Saver (zero feature loss) */",
                     "[class*='backdrop'], [class*='popout'], [class*='modal'], [class*='drawer'] { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }",
                     "li[id^='chat-messages-'] { contain: layout style !important; will-change: auto !important; }",
+                    "html, body, #app-mount {",
+                    "  -webkit-text-size-adjust: 100% !important;",
+                    "  text-size-adjust: 100% !important;",
+                    "  touch-action: manipulation !important;",
+                    "}",
                     "html, body {",
                     "  width: 100% !important;",
                     "  height: 100% !important;",
@@ -2207,6 +2422,10 @@ enum DesktopIdentityScripts {
                     "  background-color: #1e1f22 !important;",
                     "  overscroll-behavior: none !important;",
                     "  -webkit-tap-highlight-color: transparent !important;",
+                    "}",
+                    "input, textarea, select, [contenteditable='true'] {",
+                    "  font-size: max(16px, 1em) !important;",
+                    "  touch-action: manipulation !important;",
                     "}",
                     "#app-mount {",
                     "  width: 100% !important;",
@@ -2522,7 +2741,31 @@ enum DesktopIdentityScripts {
                 window.visualViewport.addEventListener("scroll", lockViewportScrollIfDesktopFit);
             }
 
+            function enforceNoZoomViewport() {
+                try {
+                    const head = document.head || document.documentElement;
+                    if (!head) return;
+                    let meta = document.querySelector('meta[name="viewport"]');
+                    if (!meta) {
+                        meta = document.createElement("meta");
+                        meta.setAttribute("name", "viewport");
+                        head.appendChild(meta);
+                    }
+                    const desired = "width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover";
+                    if (meta.getAttribute("content") !== desired) {
+                        meta.setAttribute("content", desired);
+                    }
+                } catch (_) {}
+            }
+
+            try {
+                document.addEventListener("gesturestart", (e) => { e.preventDefault(); }, { passive: false });
+                document.addEventListener("gesturechange", (e) => { e.preventDefault(); }, { passive: false });
+                document.addEventListener("gestureend", (e) => { e.preventDefault(); }, { passive: false });
+            } catch (_) {}
+
             function bootUX() {
+                enforceNoZoomViewport();
                 ensureDesktopPlatformClass();
                 installDesktopCSS();
                 attachAppReadyDetector();
@@ -2615,30 +2858,23 @@ enum DesktopIdentityScripts {
             const mount = document.getElementById("app-mount");
             if (!root) return;
             const existingStyle = document.getElementById("lander-css-zoom-override");
+            root.style.zoom = "";
+            root.style.setProperty("-webkit-text-size-adjust", "100%", "important");
             if (\(useCssZoom)) {
                 const zVal = "\(z)";
                 const wExpr = "calc(100vw / " + zVal + ")";
                 const hExpr = "calc(100vh / " + zVal + ")";
-                root.style.zoom = zVal;
-                root.style.setProperty("width", wExpr, "important");
-                root.style.setProperty("height", hExpr, "important");
-                if (body) {
-                    body.style.setProperty("width", wExpr, "important");
-                    body.style.setProperty("height", hExpr, "important");
-                }
-                if (mount) {
-                    mount.style.setProperty("width", wExpr, "important");
-                    mount.style.setProperty("height", hExpr, "important");
-                }
                 let zStyle = existingStyle;
                 if (!zStyle) {
                     zStyle = document.createElement("style");
                     zStyle.id = "lander-css-zoom-override";
                     (document.head || root).appendChild(zStyle);
                 }
-                zStyle.textContent = "html, body, #app-mount { width: " + wExpr + " !important; height: " + hExpr + " !important; }";
+                // Pure GPU transform scale (NEVER CSS zoom!) -> zero Safari/WebKit Text Autosizer giant font bugs!
+                zStyle.textContent =
+                    "html, body { width: 100vw !important; height: 100vh !important; overflow: hidden !important; -webkit-text-size-adjust: 100% !important; }" +
+                    "#app-mount { width: " + wExpr + " !important; height: " + hExpr + " !important; transform: scale(" + zVal + ") !important; transform-origin: 0 0 !important; -webkit-text-size-adjust: 100% !important; }";
             } else {
-                root.style.zoom = "";
                 root.style.removeProperty("width");
                 root.style.removeProperty("height");
                 if (body) {
@@ -2648,6 +2884,8 @@ enum DesktopIdentityScripts {
                 if (mount) {
                     mount.style.removeProperty("width");
                     mount.style.removeProperty("height");
+                    mount.style.removeProperty("transform");
+                    mount.style.removeProperty("transform-origin");
                 }
                 if (existingStyle) {
                     existingStyle.remove();

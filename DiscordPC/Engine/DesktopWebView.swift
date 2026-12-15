@@ -455,6 +455,24 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        // Strictly disable iOS pinch/double-tap/input-focus UIScrollView zooming forever.
+        nil
+    }
+
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        scrollView.pinchGestureRecognizer?.isEnabled = false
+        if abs(scrollView.zoomScale - 1.0) > 0.001 {
+            scrollView.setZoomScale(1.0, animated: false)
+        }
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        if abs(scrollView.zoomScale - 1.0) > 0.001 {
+            scrollView.setZoomScale(1.0, animated: false)
+        }
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         if lastAppliedZoom <= 1.001 {
             if scrollView.contentInset != .zero {
@@ -648,7 +666,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             // (which shrinks Discord's 100vw x 100vh into the top-left corner leaving gray gaps).
             // Clamp native UIKit scale to >= 0.68 for low-VRAM Retina backing store (-65% GPU RAM,
             // zero Jetsam crashes), delegating wider zooms (<68%) to CSS zoom + virtual desktop layout.
-            let nativeScale = CGFloat(min(max(result.pageZoom, 0.68), 1.0))
+            let nativeScale = CGFloat(min(max(result.pageZoom, 0.50), 1.0))
             if abs(webView.pageZoom - 1.0) > 0.001 {
                 webView.pageZoom = 1.0
             }
@@ -721,12 +739,14 @@ struct DesktopWebView: UIViewRepresentable {
     let fullDesktopNativeShim: Bool
     let onOpenControls: () -> Void
     let onToggleZoomPill: () -> Void
+    let onRequireWebViewReload: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             controller: controller,
             onOpenControls: onOpenControls,
-            onToggleZoomPill: onToggleZoomPill
+            onToggleZoomPill: onToggleZoomPill,
+            onRequireWebViewReload: onRequireWebViewReload
         )
     }
 
@@ -739,6 +759,7 @@ struct DesktopWebView: UIViewRepresentable {
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsAirPlayForMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
+        config.ignoresViewportScaleLimits = false
 
         let webpagePrefs = WKWebpagePreferences()
         webpagePrefs.preferredContentMode = .desktop
@@ -828,7 +849,8 @@ struct DesktopWebView: UIViewRepresentable {
         if hookEnabled {
             if let hookScript = DiscordUpdaterModule.shared.hookUserScript(
                 streamHiddenInitially: initialStreamHidden,
-                userVisibleInitially: initialHtmlHookVisible
+                userVisibleInitially: initialHtmlHookVisible,
+                engineOnly: hookPrefs.hookNativeStealthUI
             ) {
                 userContent.addUserScript(hookScript)
             }
@@ -862,6 +884,10 @@ struct DesktopWebView: UIViewRepresentable {
         webView.scrollView.backgroundColor = discordDark
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.bounces = false
+        webView.scrollView.bouncesZoom = false
+        webView.scrollView.minimumZoomScale = 1.0
+        webView.scrollView.maximumZoomScale = 1.0
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
         webView.allowsBackForwardNavigationGestures = false
         webView.allowsLinkPreview = false
         webView.uiDelegate = context.coordinator
@@ -947,6 +973,18 @@ struct DesktopWebView: UIViewRepresentable {
 
         controller.containerView = container
         context.coordinator.mainWebView = webView
+        DiscordVoiceModule.shared.onNativeMicPCMChunk = { [weak webView] b64, sr in
+            Task { @MainActor in
+                guard let wv = webView else { return }
+                wv.callAsyncJavaScript(
+                    "if(window.__landerPushNativeMicPCM)window.__landerPushNativeMicPCM(b64,sr);",
+                    arguments: ["b64": b64, "sr": sr],
+                    in: nil,
+                    in: .page,
+                    completionHandler: nil
+                )
+            }
+        }
         context.coordinator.anchorView = container
         DiscordClipsModule.shared.attachWebView(webView)
         container.applyKeyboardStealthState()
@@ -1000,6 +1038,8 @@ struct DesktopWebView: UIViewRepresentable {
         uiView.webView.stopLoading()
         uiView.webView.navigationDelegate = nil
         uiView.webView.uiDelegate = nil
+        DiscordVoiceModule.shared.onNativeMicPCMChunk = nil
+        DiscordVoiceModule.shared.stopNativeMicCapture()
         if DiscordVoiceModule.shared.isCallActive {
             DiscordVoiceModule.shared.endCallAudio()
         }
@@ -1018,6 +1058,7 @@ struct DesktopWebView: UIViewRepresentable {
         let controller: DesktopWebController
         let onOpenControls: () -> Void
         let onToggleZoomPill: () -> Void
+        let onRequireWebViewReload: () -> Void
 
         weak var mainWebView: WKWebView?
         weak var anchorView: UIView?
@@ -1044,11 +1085,13 @@ struct DesktopWebView: UIViewRepresentable {
         init(
             controller: DesktopWebController,
             onOpenControls: @escaping () -> Void,
-            onToggleZoomPill: @escaping () -> Void
+            onToggleZoomPill: @escaping () -> Void,
+            onRequireWebViewReload: @escaping () -> Void
         ) {
             self.controller = controller
             self.onOpenControls = onOpenControls
             self.onToggleZoomPill = onToggleZoomPill
+            self.onRequireWebViewReload = onRequireWebViewReload
             super.init()
             installLifecycleObservers()
         }
@@ -1443,6 +1486,12 @@ struct DesktopWebView: UIViewRepresentable {
 
             let prefs = DiscordPreferences.shared
             switch event {
+            case "startNativeMic":
+                DiscordVoiceModule.shared.startNativeMicCapture()
+
+            case "stopNativeMic":
+                DiscordVoiceModule.shared.stopNativeMicCapture()
+
             case "callStarting":
                 DiscordVoiceModule.shared.prepareAndBeginCallAudio(
                     mode: prefs.callAudioMode,
@@ -1798,11 +1847,19 @@ struct DesktopWebView: UIViewRepresentable {
             recentProcessCrashDates = recentProcessCrashDates.filter { now.timeIntervalSince($0) < 25 }
             recentProcessCrashDates.append(now)
 
-            if recentProcessCrashDates.count <= 6 {
+            if recentProcessCrashDates.count == 1 {
+                // First recovery: show authentic Clyde loading screen and reload cleanly (never blank gray!)
                 controller.loadError = nil
+                controller.isLoading = true
+                armRevealFallback()
                 var request = URLRequest(url: targetURL)
                 request.cachePolicy = .useProtocolCachePolicy
                 webView.load(request)
+            } else if recentProcessCrashDates.count <= 4 {
+                // Repeated WebContent kill: recreate a brand-new WKWebView process cleanly so iOS never hangs gray!
+                controller.loadError = nil
+                controller.isLoading = true
+                onRequireWebViewReload()
             } else {
                 controller.isLoading = false
                 controller.loadError = "El proceso web se reinició por memoria baja en iOS. Pulsa Reintentar."

@@ -5,7 +5,7 @@ pub const MAX_ZOOM: f64 = 5.00; // 500%
 // For zoom <= 1.0, page_zoom represents the UIKit CGAffineTransform scale (>= 0.40 to keep
 // Retina backing-store VRAM compact and prevent iOS Jetsam reloads) while delegating ultra-wide
 // zooms (<40%) to CSS zoom. For zoom > 1.0, native WKWebView.pageZoom scales up to 500% with scroll.
-const WK_MIN_NATIVE_SCALE: f64 = 0.68;
+const WK_MIN_NATIVE_SCALE: f64 = 0.50;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -71,6 +71,10 @@ final class DiscordVoiceModule: ObservableObject {
     private var isApplyingSession: Bool = false
     private var lastRouteReassertAt: CFAbsoluteTime = 0
     private var postStartReassertTask: Task<Void, Never>?
+    private var nativeMicEngine: AVAudioEngine?
+    private var nativeMicActive: Bool = false
+    /// Callback delivering compact Base64 Int16 mono PCM frames (48 kHz / hardware rate) to WKWebView AudioBridge.
+    var onNativeMicPCMChunk: (@Sendable (String, Double) -> Void)?
 
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
@@ -199,6 +203,7 @@ final class DiscordVoiceModule: ObservableObject {
     }
 
     func endCallAudio() {
+        stopNativeMicCapture()
         isCallActive = false
         postStartReassertTask?.cancel()
         postStartReassertTask = nil
@@ -969,5 +974,115 @@ private final class MicTapThrottle: @unchecked Sendable {
         }
         return false
     }
-}
 
+    // MARK: - Native AVAudioEngine iPhone Mic Bridge (Keeps Bluetooth Locked in 48 kHz Stereo A2DP!)
+
+    /// Captures the iPhone's built-in microphone natively via AVAudioEngine while keeping
+    /// AVAudioSession in `.playAndRecord` + `.default` + `[.allowBluetoothA2DP, .mixWithOthers]`
+    /// (STRICTLY WITHOUT `.allowBluetooth` HFP). Because WKWebView never opens `getUserMedia`
+    /// in WebKit's GPUProcess, Bluetooth headphones NEVER degrade from A2DP Stereo to HFP mono!
+    func startNativeMicCapture() {
+        let prefs = DiscordPreferences.shared
+        isCallActive = true
+        lastCallMode = prefs.callAudioMode
+        lastSpeakerPreferred = prefs.speakerRoutePreferred
+
+        let session = AVAudioSession.sharedInstance()
+        let beginEngine: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.stopNativeMicCapture(keepCallActive: true)
+
+            self.applyCallSession(
+                mode: prefs.callAudioMode,
+                speakerPreferred: prefs.speakerRoutePreferred,
+                allowForceCycle: true
+            )
+
+            let engine = AVAudioEngine()
+            let inputNode = engine.inputNode
+            let hwFormat = inputNode.outputFormat(forBus: 0)
+            let sampleRate = hwFormat.sampleRate > 8000 ? hwFormat.sampleRate : 48_000.0
+
+            // ~42ms buffer @ 48 kHz (~23 chunks/sec -> ultra-low CPU & smooth ring buffer)
+            let bufferFrames: AVAudioFrameCount = 2048
+            let chunkCallback = self.onNativeMicPCMChunk
+
+            inputNode.installTap(onBus: 0, bufferSize: bufferFrames, format: hwFormat) { buffer, _ in
+                guard let cb = chunkCallback,
+                      let floatData = buffer.floatChannelData else {
+                    return
+                }
+                let frameCount = Int(buffer.frameLength)
+                guard frameCount > 0 else { return }
+                let chCount = max(1, Int(buffer.format.channelCount))
+                var pcm16 = [Int16](repeating: 0, count: frameCount)
+                if chCount == 1 {
+                    let ch0 = floatData[0]
+                    for i in 0..<frameCount {
+                        let s = max(-1.0, min(1.0, ch0[i]))
+                        pcm16[i] = Int16(s * 32767.0)
+                    }
+                } else {
+                    let ch0 = floatData[0]
+                    let ch1 = floatData[1]
+                    for i in 0..<frameCount {
+                        let s = max(-1.0, min(1.0, (ch0[i] + ch1[i]) * 0.5))
+                        pcm16[i] = Int16(s * 32767.0)
+                    }
+                }
+                let b64 = pcm16.withUnsafeBytes { rawBuf in
+                    Data(rawBuf).base64EncodedString()
+                }
+                cb(b64, sampleRate)
+            }
+
+            engine.prepare()
+            do {
+                try engine.start()
+                self.nativeMicEngine = engine
+                self.nativeMicActive = true
+                // Re-assert A2DP Stereo + Built-in Mic right after AVAudioEngine starts
+                self.applyCallSession(
+                    mode: prefs.callAudioMode,
+                    speakerPreferred: prefs.speakerRoutePreferred,
+                    allowForceCycle: true
+                )
+                self.schedulePostStartRouteGuard()
+            } catch {
+                inputNode.removeTap(onBus: 0)
+                self.nativeMicEngine = nil
+                self.nativeMicActive = false
+            }
+        }
+
+        switch session.recordPermission {
+        case .granted:
+            beginEngine()
+        case .undetermined:
+            session.requestRecordPermission { granted in
+                if granted {
+                    Task { @MainActor in
+                        beginEngine()
+                    }
+                }
+            }
+        case .denied:
+            break
+        @unknown default:
+            beginEngine()
+        }
+    }
+
+    func stopNativeMicCapture(keepCallActive: Bool = false) {
+        if let engine = nativeMicEngine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            nativeMicEngine = nil
+        }
+        nativeMicActive = false
+        if !keepCallActive {
+            refreshActiveRouteName()
+        }
+    }
+
+}

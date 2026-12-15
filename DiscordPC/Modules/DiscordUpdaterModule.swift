@@ -252,7 +252,7 @@ final class DiscordUpdaterModule: ObservableObject {
     }
 
     @MainActor
-    func hookUserScript(streamHiddenInitially: Bool, userVisibleInitially: Bool) -> WKUserScript? {
+    func hookUserScript(streamHiddenInitially: Bool, userVisibleInitially: Bool, engineOnly: Bool = false) -> WKUserScript? {
         guard let hookURL = Bundle.main.url(forResource: "lander_hook", withExtension: "js", subdirectory: "Hook"),
               let rawJS = try? String(contentsOf: hookURL, encoding: .utf8),
               rawJS.utf8.count > 10_000 else {
@@ -261,6 +261,7 @@ final class DiscordUpdaterModule: ObservableObject {
 
         let streamFlag = streamHiddenInitially ? "true" : "false"
         let visibleFlag = userVisibleInitially ? "true" : "false"
+        let engineFlag = engineOnly ? "true" : "false"
 
         let guardedHook = """
         if ((function() {
@@ -272,6 +273,7 @@ final class DiscordUpdaterModule: ObservableObject {
                 h.endsWith(".discordapp.com");
             if (!isDiscord || window.__landerHookBootstrapped) return false;
             window.__landerHookBootstrapped = true;
+            window.__landerHookEngineOnly = \(engineFlag);
             window.__landerHookStreamHidden = \(streamFlag);
             window.__landerHookUserVisible = \(visibleFlag);
             return true;

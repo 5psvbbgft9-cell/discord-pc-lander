@@ -615,7 +615,9 @@ if(!self._iosWatchStarted){self.installVisibilityHandlers();self._iosWatchStarte
 self.applyIOSFix();
 try{if(window.__yexReapply)window.__yexReapply();}catch(e){yexErr('reapply',e);}
 self.processedStream=dest.stream;
+try{self.processedStream.__landerIsLocalMic=true;}catch(_){}
 self._outTrack=dest.stream.getAudioTracks()[0];
+try{if(self._outTrack)self._outTrack.__landerIsLocalMic=true;}catch(_){}
 if(self._outTrack){
 try{
 var tr=self._outTrack;
@@ -907,8 +909,9 @@ return out;
 
 var UI={
 init:function(){
-if(document.getElementById('yex-root'))return;
 C.loadParams();
+if(window.__landerHookEngineOnly)return;
+if(document.getElementById('yex-root'))return;
 var el=document.createElement('div');el.id='yex-root';
 var html='';
 html+='<div class="yx-head"><div class="yx-title"><div class="yx-bar"></div><span>elander deval Hook</span><div class="yx-line"></div></div><button id="btnDebug" style="background:#4a90d9;border:none;color:white;width:22px;height:18px;font-size:9px;cursor:pointer;border-radius:4px;margin-right:4px;">DBG</button><button id="btnForceStereo" style="background:#2eb872;border:none;color:white;width:22px;height:18px;font-size:9px;cursor:pointer;border-radius:4px;margin-right:4px;">SS</button><button id="btnResetAll" style="background:#e9b32b;border:none;color:white;width:18px;height:18px;font-size:10px;cursor:pointer;border-radius:4px;margin-right:4px;">R</button><button id="btnKillSwitch" style="background:#4a0f30;border:none;color:white;width:18px;height:18px;font-size:10px;cursor:pointer;border-radius:4px;margin-right:4px;">X</button><button id="btnFullscreen" style="background:#ff4d6d;border:none;color:white;width:18px;height:18px;font-size:12px;cursor:pointer;border-radius:4px;margin-right:5px;">F</button><button class="yx-close">x</button></div>';
@@ -2020,20 +2023,24 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           }
         }catch(_){}
       }
-      setTimeout(reportStealthRects,60);
-      setTimeout(reportStealthRects,250);
-      setTimeout(reportStealthRects,700);
-      setInterval(reportStealthRects,350);
-      window.addEventListener("pointermove",reportStealthRects,{capture:true,passive:true});
-      window.addEventListener("pointerup",function(){setTimeout(reportStealthRects,20);},{capture:true,passive:true});
-      window.addEventListener("touchmove",reportStealthRects,{capture:true,passive:true});
-      window.addEventListener("touchend",function(){setTimeout(reportStealthRects,20);},{capture:true,passive:true});
-      window.addEventListener("click",function(){setTimeout(reportStealthRects,30);},{capture:true,passive:true});
+      setTimeout(reportStealthRects,80);
+      setTimeout(reportStealthRects,350);
+      setInterval(reportStealthRects,450);
+      window.addEventListener("pointerup",function(){setTimeout(reportStealthRects,25);},{capture:true,passive:true});
+      window.addEventListener("touchend",function(){setTimeout(reportStealthRects,25);},{capture:true,passive:true});
+      window.addEventListener("click",function(){setTimeout(reportStealthRects,35);},{capture:true,passive:true});
       window.addEventListener("resize",reportStealthRects,{passive:true});
-      try{
-        var mo=new MutationObserver(function(){reportStealthRects();});
-        if(document.body)mo.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:["style","class"]});
-      }catch(_){}
+    }else if(window.__landerHookEngineOnly){
+      // Engine-only mode: zero Hook DOM/CSS in Discord WebView -> physically impossible to duplicate or leak in captures
+      var purgeHookDom=function(){
+        ['yex-root','yex-prio-btn','yex-deaf-btn','yex-debug-overlay','pv-wider','quickhaas','pnp','polarity','fpx-bar','yex-float-css'].forEach(function(id){
+          var n=document.getElementById(id);
+          if(n&&n.parentNode)n.parentNode.removeChild(n);
+        });
+      };
+      purgeHookDom();
+      setTimeout(purgeHookDom,400);
+      setTimeout(purgeHookDom,1500);
     }else{
       if(window.__landerHookStreamHidden){applyStealthClass(true);}
       if(window.__landerHookUserVisible===false){applyUserVisClass(false);}

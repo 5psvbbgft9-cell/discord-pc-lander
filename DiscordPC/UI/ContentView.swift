@@ -85,6 +85,9 @@ struct ContentView: View {
                     },
                     onToggleZoomPill: {
                         toggleFloatingZoomPill()
+                    },
+                    onRequireWebViewReload: {
+                        webViewRevision += 1
                     }
                 )
                 .id(webViewIdentity)
