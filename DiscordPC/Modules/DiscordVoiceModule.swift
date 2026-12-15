@@ -105,7 +105,7 @@ final class DiscordVoiceModule: ObservableObject {
                 displayName: "Voice Modules x10b + Audio A2DP",
                 windowsBinary: "discord_voice.node (x10b)",
                 iosFramework: "AVAudioSession A2DP Split + Opus 510k Stereo + WebRTC M159",
-                version: "x10b (9.7.0)",
+                version: "x10b (9.9.0)",
                 status: status,
                 detail: detail
             )
@@ -963,8 +963,8 @@ final class DiscordVoiceModule: ObservableObject {
     func startNativeMicCapture() {
         let prefs = DiscordPreferences.shared
         isCallActive = true
-        lastCallMode = prefs.callAudioMode
-        lastSpeakerPreferred = prefs.speakerRoutePreferred
+        activeMode = prefs.callAudioMode
+        activeSpeakerPreferred = prefs.speakerRoutePreferred
 
         let session = AVAudioSession.sharedInstance()
         let beginEngine: @MainActor () -> Void = { [weak self] in
