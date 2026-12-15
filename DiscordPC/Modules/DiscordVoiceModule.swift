@@ -563,7 +563,7 @@ final class DiscordVoiceModule: ObservableObject {
                 try? session.overrideOutputAudioPort(.speaker)
             } else if prefs.audioOutputRoute == .receiver {
                 try? session.overrideOutputAudioPort(.none)
-            } else if wantsA2DPSplit || hasExternalAudioRoute(session: session) || btAvailable {
+            } else if wantsA2DPSplit || self.hasExternalAudioRoute(session: session) || btAvailable {
                 try? session.overrideOutputAudioPort(.none)
             } else {
                 try? session.overrideOutputAudioPort(speakerPreferred ? .speaker : .none)
