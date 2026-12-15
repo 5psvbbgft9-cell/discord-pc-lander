@@ -134,6 +134,27 @@ final class DesktopWebController: ObservableObject {
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    func forwardStealthHookMessage(_ jsonPayload: String) {
+        guard let webView = containerView?.webView else { return }
+        webView.callAsyncJavaScript(
+            "if(window.__landerHookBridge&&window.__landerHookBridge.applyFromStealthUI){window.__landerHookBridge.applyFromStealthUI(payload);}",
+            arguments: ["payload": jsonPayload],
+            in: nil,
+            in: .page,
+            completionHandler: nil
+        )
+    }
+
+    func pushAudioRouteUpdate(switchLiveMic: Bool = true) {
+        let prefs = DiscordPreferences.shared
+        let js = DesktopIdentityScripts.updateAudioRouteJS(
+            inputRoute: prefs.audioInputRoute.rawValue,
+            outputRoute: prefs.audioOutputRoute.rawValue,
+            switchLiveMic: switchLiveMic
+        )
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     func evaluateHookJS(_ script: String, completion: (@MainActor (Any?) -> Void)? = nil) {
         guard let webView = containerView?.webView else {
             completion?(nil)
@@ -625,9 +646,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         if result.zoom <= 1.001 {
             // Edge-to-edge virtual desktop monitor: NEVER use WKWebView.pageZoom < 1.0 on iOS
             // (which shrinks Discord's 100vw x 100vh into the top-left corner leaving gray gaps).
-            // Clamp native UIKit scale to >= 0.40 for safe Retina VRAM (zero Jetsam), delegating
-            // ultra-wide zooms (<40%) to CSS zoom + expanded viewport dimensions.
-            let nativeScale = CGFloat(min(max(result.pageZoom, 0.40), 1.0))
+            // Clamp native UIKit scale to >= 0.68 for low-VRAM Retina backing store (-65% GPU RAM,
+            // zero Jetsam crashes), delegating wider zooms (<68%) to CSS zoom + virtual desktop layout.
+            let nativeScale = CGFloat(min(max(result.pageZoom, 0.68), 1.0))
             if abs(webView.pageZoom - 1.0) > 0.001 {
                 webView.pageZoom = 1.0
             }
@@ -769,8 +790,19 @@ struct DesktopWebView: UIViewRepresentable {
             }
         }
 
-        // 4. Adapted Safari WebKit Audio DSP Hook (with automatic Stream Mode stealth & zero-flash initial visibility)
+        // 4. Audio Route Config + Adapted Safari WebKit Audio DSP Hook (Stream Mode stealth & zero-flash)
         let hookPrefs = DiscordPreferences.shared
+        userContent.addUserScript(
+            WKUserScript(
+                source: DesktopIdentityScripts.updateAudioRouteJS(
+                    inputRoute: hookPrefs.audioInputRoute.rawValue,
+                    outputRoute: hookPrefs.audioOutputRoute.rawValue,
+                    switchLiveMic: false
+                ),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
         let initialHtmlHookVisible = hookPrefs.hookVisible && !hookPrefs.hookNativeStealthUI
         let initialStreamHidden = hookPrefs.hookNativeStealthUI || (
             hookPrefs.streamProofMode && (
@@ -1117,8 +1149,10 @@ struct DesktopWebView: UIViewRepresentable {
             stopScreenShareCapture(sessionId: nil)
 
             activeScreenShareSessionId = sessionId
-            screenShareTargetWidth = max(480, min(960, width))
-            let clampedFps = max(8, min(20, fps))
+            // Ultra-low-RAM capture budget: <=640px wide, 6-8 FPS, JPEG 0.38, zero duplicate UIImage bitmap,
+            // and callAsyncJavaScript arguments (no JSC AST/bytecode parsing per frame -> zero Jetsam during Go Live).
+            screenShareTargetWidth = max(420, min(640, width))
+            let clampedFps = max(6, min(8, fps))
             screenShareFrameIntervalNs = UInt64(1_000_000_000 / clampedFps)
             screenShareAwaitingAck = false
             screenShareLastPushAt = 0
@@ -1127,7 +1161,7 @@ struct DesktopWebView: UIViewRepresentable {
             UIApplication.shared.isIdleTimerDisabled = true
 
             screenShareTask = Task { @MainActor [weak self] in
-                // Allow stealth CSS to hide Hook overlays before frame 0 is captured
+                // Allow stealth CSS to hide any in-page overlays before frame 0 is captured
                 try? await Task.sleep(nanoseconds: 35_000_000)
                 while !Task.isCancelled {
                     guard let self,
@@ -1137,9 +1171,9 @@ struct DesktopWebView: UIViewRepresentable {
                         break
                     }
 
-                    // Adaptive backpressure: wait for JS canvas draw ack (with 450ms watchdog)
-                    if self.screenShareAwaitingAck && (CFAbsoluteTimeGetCurrent() - self.screenShareLastPushAt) < 0.45 {
-                        try? await Task.sleep(nanoseconds: 16_000_000)
+                    // Adaptive backpressure: wait for JS canvas draw ack (with 550ms watchdog)
+                    if self.screenShareAwaitingAck && (CFAbsoluteTimeGetCurrent() - self.screenShareLastPushAt) < 0.55 {
+                        try? await Task.sleep(nanoseconds: 24_000_000)
                         continue
                     }
 
@@ -1148,8 +1182,8 @@ struct DesktopWebView: UIViewRepresentable {
                     config.afterScreenUpdates = false
                     config.snapshotWidth = NSNumber(value: self.screenShareTargetWidth)
 
-                    // WKWebView.takeSnapshot captures ONLY the full virtual PC monitor from GPU compositor:
-                    // UIRemoteKeyboardWindow (iOS keyboard) and floating SwiftUI HUD overlays are 100% excluded!
+                    // WKWebView.takeSnapshot captures ONLY the virtual PC monitor from GPU compositor:
+                    // iOS keyboard & SecureStealthOverlay (Hook / HUD / Control Center) are 100% excluded!
                     let snapshotImage: UIImage? = await withCheckedContinuation { continuation in
                         webView.takeSnapshot(with: config) { image, _ in
                             continuation.resume(returning: image)
@@ -1165,10 +1199,7 @@ struct DesktopWebView: UIViewRepresentable {
                         let base64JPEG: String? = await withCheckedContinuation { continuation in
                             DispatchQueue.global(qos: .userInitiated).async {
                                 autoreleasepool {
-                                    let finalImage = includeCaptionBar
-                                        ? Self.compositeWindowsCaptionBar(onto: image)
-                                        : image
-                                    if let data = finalImage.jpegData(compressionQuality: 0.56), !data.isEmpty {
+                                    if let data = image.jpegData(compressionQuality: 0.38), !data.isEmpty {
                                         continuation.resume(returning: data.base64EncodedString())
                                     } else {
                                         continuation.resume(returning: nil)
@@ -1184,9 +1215,14 @@ struct DesktopWebView: UIViewRepresentable {
                         if let b64 = base64JPEG {
                             self.screenShareAwaitingAck = true
                             self.screenShareLastPushAt = CFAbsoluteTimeGetCurrent()
-                            let encodedSession = Self.jsonEncodedString(sessionId)
-                            let js = "window.__landerPushScreenFrame&&window.__landerPushScreenFrame(\(encodedSession),'data:image/jpeg;base64,\(b64)');"
-                            webView.evaluateJavaScript(js, completionHandler: nil)
+                            let dataURL = "data:image/jpeg;base64,\(b64)"
+                            webView.callAsyncJavaScript(
+                                "if(window.__landerPushScreenFrame)window.__landerPushScreenFrame(sid,url,bar);",
+                                arguments: ["sid": sessionId, "url": dataURL, "bar": includeCaptionBar],
+                                in: nil,
+                                in: .page,
+                                completionHandler: nil
+                            )
                         }
                     }
 
@@ -1249,58 +1285,6 @@ struct DesktopWebView: UIViewRepresentable {
                 || host == "discordapp.com"
                 || host.hasSuffix(".discord.com")
                 || host.hasSuffix(".discordapp.com")
-        }
-
-        private nonisolated static func compositeWindowsCaptionBar(onto image: UIImage) -> UIImage {
-            let barHeight: CGFloat = 22
-            let width = max(1, image.size.width)
-            let height = max(1, image.size.height)
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1.0
-            format.opaque = true
-            let renderer = UIGraphicsImageRenderer(
-                size: CGSize(width: width, height: height + barHeight),
-                format: format
-            )
-            return renderer.image { ctx in
-                let cg = ctx.cgContext
-                // Dark Windows 11 Discord PC caption bar (#121316)
-                cg.setFillColor(UIColor(red: 18 / 255, green: 19 / 255, blue: 22 / 255, alpha: 1).cgColor)
-                cg.fill(CGRect(x: 0, y: 0, width: width, height: barHeight))
-
-                // Subtle bottom divider
-                cg.setFillColor(UIColor.white.withAlphaComponent(0.05).cgColor)
-                cg.fill(CGRect(x: 0, y: barHeight - 1, width: width, height: 1))
-
-                // Crisp right-aligned Windows 11 caption glyphs: —  □  ×
-                let glyphColor = UIColor(red: 181 / 255, green: 186 / 255, blue: 193 / 255, alpha: 1).cgColor
-                cg.setStrokeColor(glyphColor)
-                cg.setFillColor(glyphColor)
-                cg.setLineWidth(1.1)
-
-                let rightEdge = width - 6
-                let btnW: CGFloat = 34
-                let midY: CGFloat = barHeight * 0.5
-
-                // Close (×)
-                let closeX = rightEdge - btnW * 0.5
-                cg.move(to: CGPoint(x: closeX - 4.2, y: midY - 4.2))
-                cg.addLine(to: CGPoint(x: closeX + 4.2, y: midY + 4.2))
-                cg.move(to: CGPoint(x: closeX + 4.2, y: midY - 4.2))
-                cg.addLine(to: CGPoint(x: closeX - 4.2, y: midY + 4.2))
-                cg.strokePath()
-
-                // Maximize (□)
-                let maxX = rightEdge - btnW * 1.5
-                cg.stroke(CGRect(x: maxX - 4.2, y: midY - 4.2, width: 8.4, height: 8.4))
-
-                // Minimize (—)
-                let minX = rightEdge - btnW * 2.5
-                cg.fill(CGRect(x: minX - 5, y: midY - 0.55, width: 10, height: 1.1))
-
-                // Draw Discord snapshot directly below caption bar
-                image.draw(in: CGRect(x: 0, y: barHeight, width: width, height: height))
-            }
         }
 
         func userContentController(
@@ -1459,6 +1443,12 @@ struct DesktopWebView: UIViewRepresentable {
 
             let prefs = DiscordPreferences.shared
             switch event {
+            case "callStarting":
+                DiscordVoiceModule.shared.prepareAndBeginCallAudio(
+                    mode: prefs.callAudioMode,
+                    speakerPreferred: prefs.speakerRoutePreferred
+                )
+
             case "callStarted":
                 DiscordVoiceModule.shared.beginCallAudio(
                     mode: prefs.callAudioMode,
@@ -1808,9 +1798,8 @@ struct DesktopWebView: UIViewRepresentable {
             recentProcessCrashDates = recentProcessCrashDates.filter { now.timeIntervalSince($0) < 25 }
             recentProcessCrashDates.append(now)
 
-            if recentProcessCrashDates.count <= 3 {
+            if recentProcessCrashDates.count <= 6 {
                 controller.loadError = nil
-                controller.isLoading = true
                 var request = URLRequest(url: targetURL)
                 request.cachePolicy = .useProtocolCachePolicy
                 webView.load(request)

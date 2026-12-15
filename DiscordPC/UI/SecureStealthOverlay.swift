@@ -33,12 +33,17 @@ final class StealthRectBox {
 private struct StealthRootWrapper<Content: View>: View {
     let content: Content
     let rectBox: StealthRectBox
+    let useExternalRects: Bool
 
     var body: some View {
-        content
-            .onPreferenceChange(StealthInteractiveRectsKey.self) { rects in
-                rectBox.globalRects = rects
-            }
+        if useExternalRects {
+            content
+        } else {
+            content
+                .onPreferenceChange(StealthInteractiveRectsKey.self) { rects in
+                    rectBox.globalRects = rects
+                }
+        }
     }
 }
 
@@ -53,15 +58,21 @@ private struct StealthRootWrapper<Content: View>: View {
 struct SecureStealthOverlay<Content: View>: UIViewControllerRepresentable {
     let passThroughTransparent: Bool
     let isProtected: Bool
+    let clipAllHitsToRects: Bool
+    let externalRectBox: StealthRectBox?
     @ViewBuilder let content: () -> Content
 
     init(
         passThroughTransparent: Bool = false,
         isProtected: Bool = true,
+        clipAllHitsToRects: Bool = false,
+        externalRectBox: StealthRectBox? = nil,
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.passThroughTransparent = passThroughTransparent
         self.isProtected = isProtected
+        self.clipAllHitsToRects = clipAllHitsToRects
+        self.externalRectBox = externalRectBox
         self.content = content
     }
 
@@ -69,7 +80,9 @@ struct SecureStealthOverlay<Content: View>: UIViewControllerRepresentable {
         StealthHostingController(
             rootView: content(),
             passThroughTransparent: passThroughTransparent,
-            isProtected: isProtected
+            isProtected: isProtected,
+            clipAllHitsToRects: clipAllHitsToRects,
+            externalRectBox: externalRectBox
         )
     }
 
@@ -77,7 +90,8 @@ struct SecureStealthOverlay<Content: View>: UIViewControllerRepresentable {
         uiViewController.update(
             rootView: content(),
             passThroughTransparent: passThroughTransparent,
-            isProtected: isProtected
+            isProtected: isProtected,
+            clipAllHitsToRects: clipAllHitsToRects
         )
     }
 }
@@ -85,6 +99,7 @@ struct SecureStealthOverlay<Content: View>: UIViewControllerRepresentable {
 @MainActor
 final class StealthContainerView: UIView {
     var passThroughTransparent: Bool = false
+    var clipAllHitsToRects: Bool = false
     weak var secureCanvas: UIView?
     weak var hostingView: UIView?
     weak var rectBox: StealthRectBox?
@@ -95,6 +110,18 @@ final class StealthContainerView: UIView {
         }
         guard self.point(inside: point, with: event) else {
             return nil
+        }
+
+        if passThroughTransparent && clipAllHitsToRects {
+            let globalPoint = window.map { convert(point, to: $0) } ?? convert(point, to: nil)
+            guard let rects = rectBox?.globalRects, !rects.isEmpty else {
+                return nil
+            }
+            let hitInsideTracked = rects.contains { $0.insetBy(dx: -4, dy: -4).contains(globalPoint) }
+            guard hitInsideTracked else {
+                return nil
+            }
+            return super.hitTest(point, with: event)
         }
 
         guard let hit = super.hitTest(point, with: event) else {
@@ -129,22 +156,33 @@ final class StealthContainerView: UIView {
 final class StealthHostingController<Content: View>: UIViewController {
     private let containerView = StealthContainerView()
     private let secureField = UITextField(frame: CGRect(x: 0, y: 0, width: 100, height: 40))
-    private let rectBox = StealthRectBox()
+    private let rectBox: StealthRectBox
+    private let useExternalRects: Bool
     private let hostingController: UIHostingController<StealthRootWrapper<Content>>
     private var isProtected: Bool
 
     init(
         rootView: Content,
         passThroughTransparent: Bool,
-        isProtected: Bool
+        isProtected: Bool,
+        clipAllHitsToRects: Bool = false,
+        externalRectBox: StealthRectBox? = nil
     ) {
+        let activeBox = externalRectBox ?? StealthRectBox()
+        self.rectBox = activeBox
+        self.useExternalRects = (externalRectBox != nil)
         self.hostingController = UIHostingController(
-            rootView: StealthRootWrapper(content: rootView, rectBox: rectBox)
+            rootView: StealthRootWrapper(
+                content: rootView,
+                rectBox: activeBox,
+                useExternalRects: externalRectBox != nil
+            )
         )
         self.isProtected = isProtected
         super.init(nibName: nil, bundle: nil)
         self.containerView.passThroughTransparent = passThroughTransparent
-        self.containerView.rectBox = rectBox
+        self.containerView.clipAllHitsToRects = clipAllHitsToRects
+        self.containerView.rectBox = activeBox
     }
 
     @available(*, unavailable)
@@ -193,8 +231,6 @@ final class StealthHostingController<Content: View>: UIViewController {
             secureCanvas.trailingAnchor.constraint(equalTo: containerView.trailingAnchor)
         ])
 
-        // Proper UIViewController containment so NavigationStack, toolbars, push/pop,
-        // trait propagation, and lifecycle callbacks work identically to native sheets.
         addChild(hostingController)
         let hostView = hostingController.view!
         hostView.translatesAutoresizingMaskIntoConstraints = false
@@ -213,10 +249,20 @@ final class StealthHostingController<Content: View>: UIViewController {
         containerView.hostingView = hostView
     }
 
-    func update(rootView: Content, passThroughTransparent: Bool, isProtected: Bool) {
+    func update(
+        rootView: Content,
+        passThroughTransparent: Bool,
+        isProtected: Bool,
+        clipAllHitsToRects: Bool
+    ) {
         self.isProtected = isProtected
         containerView.passThroughTransparent = passThroughTransparent
+        containerView.clipAllHitsToRects = clipAllHitsToRects
         secureField.isSecureTextEntry = isProtected
-        hostingController.rootView = StealthRootWrapper(content: rootView, rectBox: rectBox)
+        hostingController.rootView = StealthRootWrapper(
+            content: rootView,
+            rectBox: rectBox,
+            useExternalRects: useExternalRects
+        )
     }
 }

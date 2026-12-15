@@ -291,6 +291,33 @@ final class DiscordUpdaterModule: ObservableObject {
         )
     }
 
+    @MainActor
+    func stealthHookUIUserScript() -> WKUserScript? {
+        guard let hookURL = Bundle.main.url(forResource: "lander_hook", withExtension: "js", subdirectory: "Hook"),
+              let rawJS = try? String(contentsOf: hookURL, encoding: .utf8),
+              rawJS.utf8.count > 10_000 else {
+            return nil
+        }
+        let guardedStealthUI = """
+        if (!window.__landerStealthUIBootstrapped) {
+            window.__landerStealthUIBootstrapped = true;
+            window.__landerHookUIMode = "stealth-ui";
+            window.__landerHookStreamHidden = false;
+            window.__landerHookUserVisible = true;
+            try {
+        \(rawJS)
+            } catch (err) {
+                console.error("[DiscordPC] Stealth Hook UI bootstrap error:", err);
+            }
+        }
+        """
+        return WKUserScript(
+            source: guardedStealthUI,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        )
+    }
+
     func updateEquicordFromGitHub() async throws -> String {
         await MainActor.run {
             self.isUpdating = true

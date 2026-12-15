@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var pillOffset: CGSize = .zero
     @GestureState private var pillDragDelta: CGSize = .zero
     @State private var modalDragOffset: CGFloat = 0
+    @State private var stealthHookRectBox = StealthRectBox()
 
     private let discordDarkBG = Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255)
     private let discordSurface = Color(red: 43 / 255, green: 45 / 255, blue: 49 / 255)
@@ -125,8 +126,12 @@ struct ContentView: View {
             }
 
             if preferences.hookEnabled && preferences.hookVisible && preferences.hookNativeStealthUI && !controller.isLoading && controller.loadError == nil {
-                SecureStealthOverlay(passThroughTransparent: true) {
-                    StealthHookPanelView(controller: controller, preferences: preferences)
+                SecureStealthOverlay(
+                    passThroughTransparent: true,
+                    clipAllHitsToRects: true,
+                    externalRectBox: stealthHookRectBox
+                ) {
+                    StealthHookWebView(controller: controller, rectBox: stealthHookRectBox)
                 }
                 .ignoresSafeArea()
                 .transition(.opacity)
@@ -180,6 +185,7 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordAudioRouteDidChange)) { _ in
             DiscordVoiceModule.shared.applyCurrentRoutePreferences()
+            controller.pushAudioRouteUpdate(switchLiveMic: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordDeviceDidShake)) { _ in
             openControlsSheet()
@@ -674,7 +680,54 @@ struct ContentView: View {
     }
 }
 
-// MARK: - DesktopLaunchSplash
+// MARK: - Authentic Discord PC Launch Splash
+
+private struct DiscordClydeShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        // Official Discord Clyde proportions (127.14 x 96.36) scaled into rect with even-odd eyes
+        let sx = rect.width / 127.14
+        let sy = rect.height / 96.36
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+        }
+
+        var path = Path()
+        path.move(to: pt(107.7, 8.07))
+        path.addCurve(to: pt(81.53, 0.0), control1: pt(99.5, 4.3), control2: pt(90.7, 1.56))
+        path.addCurve(to: pt(78.19, 6.86), control1: pt(80.4, 2.02), control2: pt(79.13, 4.72))
+        path.addCurve(to: pt(48.94, 6.86), control1: pt(68.45, 5.4), control2: pt(58.68, 5.4))
+        path.addCurve(to: pt(45.55, 0.0), control1: pt(48.0, 4.72), control2: pt(46.7, 2.02))
+        path.addCurve(to: pt(19.37, 8.09), control1: pt(36.38, 1.57), control2: pt(27.58, 4.31))
+        path.addCurve(to: pt(2.69, 73.17), control1: pt(2.7, 32.97), control2: pt(-1.82, 57.24))
+        path.addCurve(to: pt(34.77, 89.42), control1: pt(13.52, 81.16), control2: pt(24.02, 86.02))
+        path.addCurve(to: pt(41.64, 78.26), control1: pt(37.24, 86.05), control2: pt(39.44, 82.46))
+        path.addCurve(to: pt(30.82, 73.06), control1: pt(37.86, 76.84), control2: pt(34.25, 75.09))
+        path.addCurve(to: pt(33.48, 70.98), control1: pt(31.73, 72.39), control2: pt(32.62, 71.7))
+        path.addCurve(to: pt(93.66, 70.98), control1: pt(54.35, 80.58), control2: pt(76.96, 80.58))
+        path.addCurve(to: pt(96.32, 73.06), control1: pt(94.53, 71.7), control2: pt(95.41, 72.39))
+        path.addCurve(to: pt(85.48, 78.27), control1: pt(92.88, 75.1), control2: pt(89.26, 76.84))
+        path.addCurve(to: pt(92.35, 89.43), control1: pt(87.68, 82.47), control2: pt(89.88, 86.06))
+        path.addCurve(to: pt(124.45, 73.18), control1: pt(103.11, 86.02), control2: pt(113.62, 81.16))
+        path.addCurve(to: pt(107.7, 8.07), control1: pt(129.74, 49.06), control2: pt(121.62, 24.99))
+        path.closeSubpath()
+
+        // Left eye cutout
+        path.addEllipse(in: CGRect(
+            x: rect.minX + 32.1 * sx,
+            y: rect.minY + 41.2 * sy,
+            width: 21.0 * sx,
+            height: 23.0 * sy
+        ))
+        // Right eye cutout
+        path.addEllipse(in: CGRect(
+            x: rect.minX + 74.0 * sx,
+            y: rect.minY + 41.2 * sy,
+            width: 21.0 * sx,
+            height: 23.0 * sy
+        ))
+        return path
+    }
+}
 
 private struct DesktopLaunchSplash: View {
     let releaseChannel: DiscordReleaseChannel
@@ -683,77 +736,32 @@ private struct DesktopLaunchSplash: View {
     let discordDarkBG: Color
     let discordBlurple: Color
 
-    @State private var isPulsing: Bool = false
-
-    private var subtitleText: String {
-        let base = fullDesktopNativeShim
-            ? "Equibop iOS v9.7 · Stealth Hook + BT Hi-Fi + x10b"
-            : "Discord PC v9.7 · Modo Compatibilidad"
-        return equicordEnabled ? "\(base) · Equicord" : base
-    }
+    @State private var isAnimating: Bool = false
 
     var body: some View {
         ZStack {
             discordDarkBG.ignoresSafeArea()
 
-            VStack(spacing: 18) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(discordBlurple)
-                        .frame(width: 64, height: 64)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .stroke(Color.white.opacity(0.16), lineWidth: 1)
-                        )
-                        .shadow(color: discordBlurple.opacity(0.35), radius: 18, x: 0, y: 6)
+            VStack(spacing: 22) {
+                DiscordClydeShape()
+                    .fill(
+                        Color(red: 219 / 255, green: 222 / 255, blue: 225 / 255),
+                        style: FillStyle(eoFill: true)
+                    )
+                    .frame(width: 68, height: 52)
+                    .scaleEffect(isAnimating ? 1.04 : 0.96)
+                    .offset(y: isAnimating ? -3 : 3)
+                    .opacity(isAnimating ? 0.96 : 0.78)
 
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 27, weight: .semibold))
-                        .foregroundColor(.white)
-                }
-                .scaleEffect(isPulsing ? 1.03 : 0.98)
-
-                VStack(spacing: 5) {
-                    HStack(spacing: 6) {
-                        Text("Discord PC")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundColor(.white.opacity(0.95))
-
-                        if releaseChannel != .stable {
-                            Text(releaseChannel.title.uppercased())
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.9))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(discordBlurple.opacity(0.45))
-                                )
-                        }
-                    }
-
-                    Text(subtitleText)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
-                }
-
-                ZStack(alignment: .leading) {
-                    Capsule(style: .continuous)
-                        .fill(Color.white.opacity(0.08))
-                        .frame(width: 148, height: 3)
-
-                    Capsule(style: .continuous)
-                        .fill(discordBlurple)
-                        .frame(width: 56, height: 3)
-                        .offset(x: isPulsing ? 92 : 0)
-                        .opacity(isPulsing ? 1.0 : 0.65)
-                }
-                .padding(.top, 2)
+                Text("INICIANDO...")
+                    .font(.system(size: 11, weight: .semibold))
+                    .tracking(1.6)
+                    .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
             }
         }
         .onAppear {
-            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                isPulsing = true
+            withAnimation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true)) {
+                isAnimating = true
             }
         }
     }

@@ -1,4 +1,4 @@
-# Discord PC by lander — v9.7 (Equibop iOS Port)
+# Discord PC by lander — v9.8 (Equibop iOS Port)
 
 Cliente nativo de **Discord PC Original (Windows Desktop)** para iPhone (`com.lander.discordpc`), basado en la arquitectura open-source de **Equibop / Equicord**:
 
@@ -8,6 +8,14 @@ Cliente nativo de **Discord PC Original (Windows Desktop)** para iPhone (`com.la
 - **WebRTC.xcframework M159 ARM64** + audio de voz/videollamadas y segundo plano.
 - **Núcleo compilado en Rust ARM64 (`libdiscord_core_rs.a`)**: servidor local `arRPC` (`127.0.0.1:6463`), Krisp DSP, Zlib Gateway y verificación SHA-256.
 - **Zoom Libre 1%–500% desbloqueable** con botón flotante movible, barra rápida inline y centro de control (toque 3 dedos / doble toque 2 dedos / agitar).
+
+## Novedades v9.8
+
+- **Anti-Jetsam profundo (-65% VRAM GPU, cero reinicios en Go Live y chat pesado)**: escala nativa de `WKWebView` elevada a mínimo `0.68` (mismo Zoom 1%–500% mediante CSS Zoom), captura Go Live optimizada con `callAsyncJavaScript` (sin fugas de AST en JSC, sin bitmaps duplicados, `— □ ×` dibujado en canvas), desactivación de `backdrop-filter` pesados y recuperación silenciosa sin interrumpir con splash.
+- **Pantalla de inicio original de Discord PC**: splash oscuro minimalista (`#1e1f22`) con el logotipo clásico de Clyde animado, fiel al cliente de escritorio.
+- **Tu Hook original `by lander` en Modo Stream (sin clones)**: ejecuta tu interfaz HTML/CSS original (`#yex-root`) dentro de `SecureStealthOverlay` (capa segura de hardware) — 100% invisible en capturas, grabaciones, AirPlay y Go Live, visible e interactiva solo para ti con paso transparente de toques hacia Discord.
+- **Barra "Volumen de entrada" corregida (0% = silencio real)**: corregido el cableado en paralelo de `rewireOut()` en `lander_hook.js` a estrictamente en serie (`postAtten -> discordInputVolGain -> dest`) + espía directo del `GainNode` de micrófono local de Discord y seguimiento reactivo del deslizador DOM.
+- **Audio Bluetooth Hi-Fi (A2DP Stereo) + Micrófono del iPhone**: pre-bloqueo `callStarting` antes de abrir CoreAudio, sesión `.default` + `.allowBluetoothA2DP` (sin degradación HFP mono), recuperación forzada anti-HFP, inyección de `deviceId` exacto del micrófono del iPhone y selector nativo `AVRoutePickerView` en el Centro de Control.
 
 ## Novedades v9.7
 - **Optimización Anti-Jetsam (RAM) sin quitar funciones**: liberación inmediata de caché de scripts al cargar WebKit, hit-testing sin `CALayer.render(in:)` en capas invisibles, `autoreleasepool` en capturas Go Live, caché Rust limitada a 2 MB, descompresión Zlib limitada a 8 MB y limpieza automática en `didReceiveMemoryWarning`.

@@ -39,6 +39,7 @@ targets:
         codeSign: false
       - sdk: WebKit.framework
       - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
       - sdk: AudioToolbox.framework
       - sdk: CoreMedia.framework
       - sdk: VideoToolbox.framework
@@ -55,8 +56,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.lander.discordpc
         INFOPLIST_FILE: DiscordPC/Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "9.7.0"
-        CURRENT_PROJECT_VERSION: "97"
+        MARKETING_VERSION: "9.8.0"
+        CURRENT_PROJECT_VERSION: "98"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_BITCODE: NO
         DEVELOPMENT_TEAM: ""

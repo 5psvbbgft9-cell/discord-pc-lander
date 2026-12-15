@@ -162,6 +162,17 @@ final class DiscordVoiceModule: ObservableObject {
         syncRegistryStatus()
     }
 
+    /// Called synchronously BEFORE WebKit's getUserMedia opens CoreAudio so AVAudioSession
+    /// locks into A2DP Stereo + iPhone Built-In Mic before GPUProcess can hijack it to HFP.
+    func prepareAndBeginCallAudio(mode: CallAudioMode, speakerPreferred: Bool) {
+        activeMode = mode
+        activeSpeakerPreferred = speakerPreferred
+        isCallActive = true
+        applyCallSession(mode: mode, speakerPreferred: speakerPreferred, allowForceCycle: true)
+        schedulePostStartRouteGuard()
+        syncRegistryStatus()
+    }
+
     func beginCallAudio(mode: CallAudioMode, speakerPreferred: Bool) {
         if isMicTestActive {
             stopMicLevelTest()
@@ -219,7 +230,7 @@ final class DiscordVoiceModule: ObservableObject {
         activeMode = prefs.callAudioMode
         activeSpeakerPreferred = prefs.speakerRoutePreferred
         if isCallActive || isMicTestActive {
-            applyCallSession(mode: prefs.callAudioMode, speakerPreferred: prefs.speakerRoutePreferred)
+            applyCallSession(mode: prefs.callAudioMode, speakerPreferred: prefs.speakerRoutePreferred, allowForceCycle: true)
             if isCallActive {
                 schedulePostStartRouteGuard()
             }
@@ -231,7 +242,10 @@ final class DiscordVoiceModule: ObservableObject {
 
     func reassertAudioRouteNow() {
         let prefs = DiscordPreferences.shared
-        applyCallSession(mode: prefs.callAudioMode, speakerPreferred: prefs.speakerRoutePreferred)
+        applyCallSession(mode: prefs.callAudioMode, speakerPreferred: prefs.speakerRoutePreferred, allowForceCycle: true)
+        if isCallActive {
+            schedulePostStartRouteGuard()
+        }
         syncRegistryStatus()
     }
 
@@ -418,7 +432,7 @@ final class DiscordVoiceModule: ObservableObject {
     private func schedulePostStartRouteGuard() {
         postStartReassertTask?.cancel()
         postStartReassertTask = Task { @MainActor [weak self] in
-            let delaysNs: [UInt64] = [380_000_000, 1_100_000_000, 2_400_000_000]
+            let delaysNs: [UInt64] = [250_000_000, 500_000_000, 850_000_000, 1_600_000_000]
             for delay in delaysNs {
                 try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled, let self, self.isCallActive else { return }
@@ -426,7 +440,8 @@ final class DiscordVoiceModule: ObservableObject {
                 if self.needsRouteCorrection(session: session) {
                     self.applyCallSession(
                         mode: self.activeMode,
-                        speakerPreferred: self.activeSpeakerPreferred
+                        speakerPreferred: self.activeSpeakerPreferred,
+                        allowForceCycle: true
                     )
                     self.syncRegistryStatus()
                 } else {
@@ -492,7 +507,7 @@ final class DiscordVoiceModule: ObservableObject {
         return false
     }
 
-    private func applyCallSession(mode: CallAudioMode, speakerPreferred: Bool) {
+    private func applyCallSession(mode: CallAudioMode, speakerPreferred: Bool, allowForceCycle: Bool = false) {
         let session = AVAudioSession.sharedInstance()
         let prefs = DiscordPreferences.shared
         let useRawMeasurement = (mode == .rawMeasurement) || (prefs.voiceX10Enabled && prefs.voiceX10BypassProcessing)
@@ -512,7 +527,10 @@ final class DiscordVoiceModule: ObservableObject {
             options.insert(.allowBluetooth)
             options.insert(.allowBluetoothA2DP)
         } else if wantsA2DPSplit {
-            sessionMode = useRawMeasurement ? .measurement : .default
+            // CRITICAL iOS 17/18 CoreAudio rule: .playAndRecord + .default + [.allowBluetoothA2DP]
+            // (WITHOUT .allowBluetooth HFP and WITHOUT .voiceChat/.measurement) keeps Bluetooth
+            // headphones in 48kHz Stereo A2DP while capturing from iPhone's built-in microphone.
+            sessionMode = .default
             options.insert(.allowBluetoothA2DP)
         } else {
             sessionMode = useRawMeasurement ? .measurement : .default
@@ -526,12 +544,7 @@ final class DiscordVoiceModule: ObservableObject {
         lastRouteReassertAt = CFAbsoluteTimeGetCurrent()
         defer { isApplyingSession = false }
 
-        do {
-            try session.setCategory(.playAndRecord, mode: sessionMode, options: options)
-            try? session.setPreferredSampleRate(48_000.0)
-            try? session.setPreferredIOBufferDuration(wantsA2DPSplit ? 0.015 : 0.010)
-            try session.setActive(true, options: [])
-
+        let applyInputsAndOutputs = {
             if prefs.audioInputRoute == .bluetoothHFP {
                 if let hfpMic = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
                     try? session.setPreferredInput(hfpMic)
@@ -542,7 +555,7 @@ final class DiscordVoiceModule: ObservableObject {
                 }
             }
 
-            if useRawMeasurement && session.isInputGainSettable {
+            if useRawMeasurement && !wantsA2DPSplit && session.isInputGainSettable {
                 try? session.setInputGain(1.0)
             }
 
@@ -554,6 +567,32 @@ final class DiscordVoiceModule: ObservableObject {
                 try? session.overrideOutputAudioPort(.none)
             } else {
                 try? session.overrideOutputAudioPort(speakerPreferred ? .speaker : .none)
+            }
+        }
+
+        do {
+            try session.setCategory(.playAndRecord, mode: sessionMode, options: options)
+            try? session.setPreferredSampleRate(48_000.0)
+            try? session.setPreferredIOBufferDuration(wantsA2DPSplit ? 0.015 : 0.010)
+            applyInputsAndOutputs()
+            try session.setActive(true, options: [])
+            applyInputsAndOutputs()
+
+            // If WebKit GPUProcess left iOS stuck on low-quality Bluetooth HFP SCO or builtInSpeaker
+            // while user wants A2DP Hi-Fi + iPhone Mic, force a clean deactivate/reactivate cycle.
+            if allowForceCycle && wantsA2DPSplit {
+                let stuckOnHFP = session.currentRoute.outputs.contains(where: { $0.portType == .bluetoothHFP })
+                    || session.currentRoute.inputs.contains(where: { $0.portType == .bluetoothHFP })
+                let stuckOnSpeaker = btAvailable
+                    && session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker || $0.portType == .builtInReceiver })
+                if stuckOnHFP || stuckOnSpeaker {
+                    try? session.setActive(false, options: [])
+                    try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .mixWithOthers])
+                    try? session.setPreferredSampleRate(48_000.0)
+                    applyInputsAndOutputs()
+                    try session.setActive(true, options: [])
+                    applyInputsAndOutputs()
+                }
             }
 
             lastAppliedRawMeasurement = useRawMeasurement

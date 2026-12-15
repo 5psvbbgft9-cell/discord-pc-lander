@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 
 struct ControlCenterSheet: View {
@@ -102,7 +103,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v9.7 Stealth")
+                                Text("v9.8 Stealth")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -322,7 +323,7 @@ struct ControlCenterSheet: View {
                     Toggle(isOn: $preferences.hookNativeStealthUI) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Hook en Modo Stream (Capa Segura Hardware)")
-                            Text("Oculta el HTML interno y dibuja el Hook 'by lander' con protección anti-captura")
+                            Text("Monta tu Hook original 'by lander' dentro de capa segura anti-captura (invisible en Go Live y grabaciones)")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -623,21 +624,32 @@ struct ControlCenterSheet: View {
                             }
                         }
 
-                        Button {
-                            DiscordUtilsModule.shared.triggerLightHaptic()
-                            voiceModule.reassertAudioRouteNow()
-                        } label: {
-                            Label("Reaplicar ruta Bluetooth Hi-Fi + Mic iPhone", systemImage: "headphones")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
+                        HStack(spacing: 8) {
+                            Button {
+                                DiscordUtilsModule.shared.triggerLightHaptic()
+                                voiceModule.reassertAudioRouteNow()
+                                controller.pushAudioRouteUpdate(switchLiveMic: true)
+                            } label: {
+                                Label("Reaplicar Bluetooth Hi-Fi + Mic iPhone", systemImage: "headphones")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(discordBlurple)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+
+                            NativeAudioRoutePickerButton()
+                                .frame(width: 38, height: 34)
                                 .background(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(discordBlurple)
+                                        .fill(discordDarkBG)
                                 )
+                                .accessibilityLabel("Selector nativo de salida de audio iOS")
                         }
-                        .buttonStyle(.plain)
                     }
                     .padding(.vertical, 2)
                 } header: {
@@ -894,7 +906,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v9.7")
+                    Text("Discord PC by lander v9.8")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
@@ -1016,4 +1028,17 @@ struct ControlCenterSheet: View {
             isUpdatingEquicord = false
         }
     }
+}
+
+
+private struct NativeAudioRoutePickerButton: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.prioritizesVideoDevices = false
+        picker.tintColor = .white
+        picker.activeTintColor = UIColor(red: 88 / 255, green: 101 / 255, blue: 242 / 255, alpha: 1)
+        return picker
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }

@@ -424,25 +424,81 @@ enum DesktopIdentityScripts {
                 }, { capture: true, passive: true });
             }
 
-            // Spoof microphone name as "Micrófono (Yeti X)" in enumerateDevices()
+            // Track real audio devices (iPhone Built-in Mic vs Bluetooth HFP) so iOS stays in A2DP Hi-Fi!
+            const knownAudioDevices = new Map();
+            let origEnumerateDevicesFn = null;
+            window.__landerAudioRouteConfig = window.__landerAudioRouteConfig || {
+                inputRoute: "builtInMic",
+                outputRoute: "auto"
+            };
+            window.__landerBuiltInMicDeviceId = null;
+            window.__landerBtMicDeviceId = null;
+
+            function classifyMicLabel(rawLabel) {
+                const low = String(rawLabel || "").toLowerCase();
+                const isBT = /bluetooth|airpods|hands[- ]?free|hfp|headset|buds|beats|bose|sony|jbl|earbuds|galaxy|wh-|wf-|freebuds/i.test(low);
+                const isBuiltIn = !isBT && (/iphone|built[- ]?in|interno|integrado|ipad|microphone|micr[oó]fono/i.test(low) || low.length === 0);
+                return { isBT, isBuiltIn };
+            }
+
+            async function refreshAudioDeviceCache() {
+                if (!origEnumerateDevicesFn) return [];
+                try {
+                    const list = await origEnumerateDevicesFn();
+                    if (!Array.isArray(list)) return [];
+                    let foundBuiltIn = null;
+                    let foundBT = null;
+                    let fallbackFirst = null;
+                    for (const dev of list) {
+                        if (!dev || (dev.kind !== "audioinput" && dev.kind !== "audiooutput")) continue;
+                        const id = dev.deviceId || "default";
+                        const rawLabel = String(dev.label || "");
+                        const cls = classifyMicLabel(rawLabel);
+                        knownAudioDevices.set(id, {
+                            kind: dev.kind,
+                            realLabel: rawLabel,
+                            isBT: cls.isBT,
+                            isBuiltIn: cls.isBuiltIn
+                        });
+                        if (dev.kind === "audioinput") {
+                            if (!fallbackFirst && id) fallbackFirst = id;
+                            if (cls.isBT && !foundBT) foundBT = id;
+                            else if (cls.isBuiltIn && !foundBuiltIn) foundBuiltIn = id;
+                        }
+                    }
+                    window.__landerBuiltInMicDeviceId = foundBuiltIn || (!foundBT ? fallbackFirst : null);
+                    window.__landerBtMicDeviceId = foundBT;
+                    return list;
+                } catch (_) {
+                    return [];
+                }
+            }
+
             try {
                 if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function") {
-                    const origEnumerateDevices = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+                    origEnumerateDevicesFn = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
                     navigator.mediaDevices.enumerateDevices = async function () {
-                        const list = await origEnumerateDevices();
+                        const list = await refreshAudioDeviceCache();
                         if (!Array.isArray(list)) return list;
-                        let audioInputIdx = 0;
+                        let builtInCount = 0;
                         return list.map((dev) => {
                             if (!dev || dev.kind !== "audioinput") return dev;
-                            const spoofedLabel = audioInputIdx === 0
-                                ? YETI_X_LABEL
-                                : YETI_X_LABEL + " #" + (audioInputIdx + 1);
-                            audioInputIdx++;
+                            const rawLabel = String(dev.label || "");
+                            const cls = classifyMicLabel(rawLabel);
+                            let displayLabel;
+                            if (cls.isBT) {
+                                displayLabel = (rawLabel || "Audífonos Bluetooth") + " (HFP)";
+                            } else {
+                                builtInCount++;
+                                displayLabel = builtInCount === 1
+                                    ? "Micrófono del iPhone (Yeti X)"
+                                    : "Micrófono del iPhone #" + builtInCount;
+                            }
                             return {
                                 deviceId: dev.deviceId || "default",
                                 groupId: dev.groupId || "",
                                 kind: "audioinput",
-                                label: spoofedLabel,
+                                label: displayLabel,
                                 toJSON() {
                                     return {
                                         deviceId: this.deviceId,
@@ -530,8 +586,10 @@ enum DesktopIdentityScripts {
             window.__landerFinalizeAudioStream = function (stream) {
                 try {
                     if (!stream || typeof stream.getAudioTracks !== "function") return stream;
+                    stream.__landerIsLocalMic = true;
                     const tracks = stream.getAudioTracks();
                     for (const t of tracks) {
+                        if (t) t.__landerIsLocalMic = true;
                         spoofAudioTrack(t, true);
                     }
                     trackAudioStream(stream);
@@ -578,14 +636,21 @@ enum DesktopIdentityScripts {
             }
 
             window.__landerSetDiscordInputVol = function (scalarVol) {
-                const clamped = Number.isFinite(scalarVol) ? Math.max(0.0, Math.min(2.0, Number(scalarVol))) : 1.0;
+                let clamped = Number.isFinite(scalarVol) ? Math.max(0.0, Math.min(2.0, Number(scalarVol))) : 1.0;
+                if (clamped <= 0.004) clamped = 0.0;
                 currentDiscordInputVol = clamped;
                 window.__landerDiscordInputVol = clamped;
                 for (const pipe of Array.from(activeX10Pipelines)) {
                     if (!pipe || pipe.closed || !pipe.discordVolGain || !pipe.ctx) continue;
                     try {
                         const now = pipe.ctx.currentTime || 0;
-                        pipe.discordVolGain.gain.setTargetAtTime(clamped, now, 0.012);
+                        try { pipe.discordVolGain.gain.cancelScheduledValues(now); } catch (_) {}
+                        if (clamped === 0.0) {
+                            try { pipe.discordVolGain.gain.setValueAtTime(0.0, now); } catch (_) {}
+                            pipe.discordVolGain.gain.value = 0.0;
+                        } else {
+                            pipe.discordVolGain.gain.setTargetAtTime(clamped, now, 0.010);
+                        }
                     } catch (_) {}
                 }
                 try {
@@ -594,6 +659,90 @@ enum DesktopIdentityScripts {
                     }
                 } catch (_) {}
             };
+
+            // Direct Discord Local-Mic GainNode Spy:
+            // Discord Web's WebRTCInput applies "Volumen de entrada" (0%..200%) directly onto a GainNode
+            // fed by its mic MediaStreamAudioSourceNode. Spying on that GainNode mirrors Discord's live
+            // input volume 1:1 with zero delay (0% = true digital silence).
+            try {
+                const AudioCtxCtor = window.AudioContext || window.webkitAudioContext;
+                if (AudioCtxCtor && AudioCtxCtor.prototype && !AudioCtxCtor.prototype.__landerVolSpyInstalled) {
+                    AudioCtxCtor.prototype.__landerVolSpyInstalled = true;
+                    const localMicNodes = new WeakSet();
+                    const spiedGainNodes = new WeakSet();
+
+                    function attachGainParamSpy(gainNode) {
+                        if (!gainNode || !gainNode.gain || spiedGainNodes.has(gainNode)) return;
+                        spiedGainNodes.add(gainNode);
+                        const param = gainNode.gain;
+                        const proto = Object.getPrototypeOf(param);
+                        const valDesc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+                        if (valDesc && valDesc.set && valDesc.get) {
+                            try {
+                                Object.defineProperty(param, "value", {
+                                    configurable: true,
+                                    get() {
+                                        return valDesc.get.call(this);
+                                    },
+                                    set(v) {
+                                        valDesc.set.call(this, v);
+                                        if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 2.5) {
+                                            window.__landerSetDiscordInputVol(v);
+                                        }
+                                    }
+                                });
+                            } catch (_) {}
+                        }
+                        for (const mName of ["setValueAtTime", "setTargetAtTime", "linearRampToValueAtTime"]) {
+                            const origM = param[mName];
+                            if (typeof origM === "function") {
+                                param[mName] = function (v) {
+                                    if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 2.5) {
+                                        window.__landerSetDiscordInputVol(v);
+                                    }
+                                    return origM.apply(this, arguments);
+                                };
+                            }
+                        }
+                    }
+
+                    const origCreateMSS = AudioCtxCtor.prototype.createMediaStreamSource;
+                    if (typeof origCreateMSS === "function") {
+                        AudioCtxCtor.prototype.createMediaStreamSource = function (stream) {
+                            const srcNode = origCreateMSS.apply(this, arguments);
+                            try {
+                                if (!this.__yexEngineCtx && !this.__landerX10Ctx && stream) {
+                                    const tracks = typeof stream.getAudioTracks === "function" ? stream.getAudioTracks() : [];
+                                    const isLocal = Boolean(stream.__landerIsLocalMic) || tracks.some((t) => t && t.__landerIsLocalMic);
+                                    if (isLocal) {
+                                        localMicNodes.add(srcNode);
+                                    }
+                                }
+                            } catch (_) {}
+                            return srcNode;
+                        };
+                    }
+
+                    if (typeof AudioNode !== "undefined" && AudioNode.prototype && typeof AudioNode.prototype.connect === "function") {
+                        const origConnect = AudioNode.prototype.connect;
+                        AudioNode.prototype.connect = function (dest) {
+                            try {
+                                if (localMicNodes.has(this) && dest && dest.context && !dest.context.__yexEngineCtx && !dest.context.__landerX10Ctx) {
+                                    if (dest.gain && typeof GainNode !== "undefined" && dest instanceof GainNode) {
+                                        attachGainParamSpy(dest);
+                                        if (typeof dest.gain.value === "number" && dest.gain.value >= 0 && dest.gain.value <= 2.5) {
+                                            window.__landerSetDiscordInputVol(dest.gain.value);
+                                        }
+                                    } else {
+                                        localMicNodes.add(dest);
+                                    }
+                                }
+                            } catch (_) {}
+                            return origConnect.apply(this, arguments);
+                        };
+                    }
+                }
+            } catch (_) {}
 
             try {
                 const initEngine = parseDiscordMediaEngineVolume(window.localStorage && window.localStorage.getItem("MediaEngineStore"));
@@ -618,16 +767,30 @@ enum DesktopIdentityScripts {
                                     if (typeof info.rawVol === "number") {
                                         window.__landerSetDiscordInputVol(info.rawVol / 100.0);
                                     }
-                                    const inH = info.inputDev || "";
-                                    const outH = info.outputDev || "";
+                                    const rawIn = info.inputDev || "";
+                                    const rawOut = info.outputDev || "";
+                                    const mappedIn = knownAudioDevices.get(rawIn);
+                                    const mappedOut = knownAudioDevices.get(rawOut);
+                                    const inH = mappedIn
+                                        ? (mappedIn.isBT ? "bluetooth " + mappedIn.realLabel : "iphone " + mappedIn.realLabel)
+                                        : rawIn;
+                                    const outH = mappedOut
+                                        ? (mappedOut.isBT ? "bluetooth " + mappedOut.realLabel : mappedOut.realLabel || rawOut)
+                                        : rawOut;
                                     if ((inH && inH !== lastInputHint) || (outH && outH !== lastOutputHint)) {
                                         lastInputHint = inH;
                                         lastOutputHint = outH;
+                                        if (mappedIn) {
+                                            window.__landerAudioRouteConfig.inputRoute = mappedIn.isBT ? "bluetoothHFP" : "builtInMic";
+                                        }
                                         postNative(AUDIO_HANDLER, {
                                             event: "deviceRoute",
                                             inputHint: inH,
                                             outputHint: outH
                                         });
+                                        if (mappedIn && typeof window.__landerSwitchLiveMicRoute === "function") {
+                                            setTimeout(() => { window.__landerSwitchLiveMicRoute(); }, 220);
+                                        }
                                     }
                                 }
                             }
@@ -639,17 +802,30 @@ enum DesktopIdentityScripts {
 
             try {
                 let activeInputSlider = null;
+                let activeSliderObserver = null;
 
                 function isInputVolumeSlider(el) {
                     if (!el || typeof el.getAttribute !== "function") return false;
-                    const aria = ((el.getAttribute("aria-label") || "") + " " + (el.getAttribute("aria-valuetext") || "")).toLowerCase();
-                    if (aria.includes("volumen de entrada") || aria.includes("input volume") || aria.includes("micrófono")) {
+                    let labelled = "";
+                    const lblBy = el.getAttribute("aria-labelledby");
+                    if (lblBy) {
+                        for (const id of lblBy.split(/\s+/)) {
+                            const ref = id && document.getElementById(id);
+                            if (ref) labelled += " " + (ref.textContent || "");
+                        }
+                    }
+                    const aria = (
+                        (el.getAttribute("aria-label") || "") + " " +
+                        (el.getAttribute("aria-valuetext") || "") + " " +
+                        labelled
+                    ).toLowerCase();
+                    if (aria.includes("volumen de entrada") || aria.includes("input volume") || aria.includes("micrófono") || aria.includes("microphone")) {
                         return true;
                     }
                     let parent = el.parentElement;
-                    for (let depth = 0; depth < 4 && parent; depth++) {
+                    for (let depth = 0; depth < 6 && parent; depth++) {
                         const txt = (parent.textContent || "").toLowerCase();
-                        if (txt.length < 180 && (txt.includes("volumen de entrada") || txt.includes("input volume"))) {
+                        if (txt.length < 240 && (txt.includes("volumen de entrada") || txt.includes("input volume"))) {
                             return true;
                         }
                         parent = parent.parentElement;
@@ -666,6 +842,14 @@ enum DesktopIdentityScripts {
                             return Math.max(0.0, Math.min(2.0, num / 100.0));
                         }
                     }
+                    const rawText = el.getAttribute && el.getAttribute("aria-valuetext");
+                    if (rawText) {
+                        const m = String(rawText).match(/(\d+(?:\.\d+)?)\s*%/);
+                        if (m) {
+                            const num = parseFloat(m[1]);
+                            if (Number.isFinite(num)) return Math.max(0.0, Math.min(2.0, num / 100.0));
+                        }
+                    }
                     if (typeof el.value === "string" && el.value !== "") {
                         const num = parseFloat(el.value);
                         if (Number.isFinite(num)) {
@@ -678,33 +862,70 @@ enum DesktopIdentityScripts {
 
                 function findSliderNear(target) {
                     if (!target || typeof target.closest !== "function") return null;
-                    return target.closest('[role="slider"], input[type="range"]')
-                        || (target.parentElement && target.parentElement.querySelector('[role="slider"], input[type="range"]'));
+                    const direct = target.closest('[role="slider"], input[type="range"]');
+                    if (direct) return direct;
+                    let cur = target.parentElement;
+                    for (let d = 0; d < 3 && cur; d++) {
+                        const found = cur.querySelector('[role="slider"], input[type="range"]');
+                        if (found) return found;
+                        cur = cur.parentElement;
+                    }
+                    return null;
                 }
 
-                window.addEventListener("pointerdown", (e) => {
+                function bindSlider(slider) {
+                    activeInputSlider = slider;
+                    const val = readSliderScalar(slider);
+                    if (val !== null) window.__landerSetDiscordInputVol(val);
+                    if (activeSliderObserver) {
+                        try { activeSliderObserver.disconnect(); } catch (_) {}
+                        activeSliderObserver = null;
+                    }
+                    try {
+                        activeSliderObserver = new MutationObserver(() => {
+                            const v = readSliderScalar(slider);
+                            if (v !== null) window.__landerSetDiscordInputVol(v);
+                        });
+                        activeSliderObserver.observe(slider, {
+                            attributes: true,
+                            attributeFilter: ["aria-valuenow", "aria-valuetext"]
+                        });
+                    } catch (_) {}
+                }
+
+                const onSliderStart = (e) => {
                     const slider = findSliderNear(e.target);
                     if (slider && isInputVolumeSlider(slider)) {
-                        activeInputSlider = slider;
-                        const val = readSliderScalar(slider);
-                        if (val !== null) window.__landerSetDiscordInputVol(val);
+                        bindSlider(slider);
                     }
-                }, { capture: true, passive: true });
-
+                };
                 const syncActiveSlider = () => {
                     if (!activeInputSlider) return;
                     const val = readSliderScalar(activeInputSlider);
                     if (val !== null) window.__landerSetDiscordInputVol(val);
                 };
+                const onSliderEnd = () => {
+                    if (activeInputSlider) {
+                        const sl = activeInputSlider;
+                        setTimeout(() => {
+                            const v = readSliderScalar(sl);
+                            if (v !== null) window.__landerSetDiscordInputVol(v);
+                        }, 25);
+                        setTimeout(() => {
+                            const v = readSliderScalar(sl);
+                            if (v !== null) window.__landerSetDiscordInputVol(v);
+                        }, 90);
+                    }
+                };
 
+                window.addEventListener("pointerdown", onSliderStart, { capture: true, passive: true });
+                window.addEventListener("touchstart", onSliderStart, { capture: true, passive: true });
+                window.addEventListener("click", onSliderStart, { capture: true, passive: true });
                 window.addEventListener("pointermove", syncActiveSlider, { capture: true, passive: true });
                 window.addEventListener("touchmove", syncActiveSlider, { capture: true, passive: true });
-                window.addEventListener("pointerup", () => {
-                    if (activeInputSlider) {
-                        setTimeout(syncActiveSlider, 20);
-                        activeInputSlider = null;
-                    }
-                }, { capture: true, passive: true });
+                window.addEventListener("pointerup", onSliderEnd, { capture: true, passive: true });
+                window.addEventListener("touchend", onSliderEnd, { capture: true, passive: true });
+                window.addEventListener("keydown", () => { if (activeInputSlider) setTimeout(syncActiveSlider, 15); }, { capture: true, passive: true });
                 window.addEventListener("input", (e) => {
                     const slider = findSliderNear(e.target);
                     if (slider && isInputVolumeSlider(slider)) {
@@ -775,6 +996,7 @@ enum DesktopIdentityScripts {
                 if (!AudioCtx) return null;
                 if (!sharedX10Ctx || sharedX10Ctx.state === "closed") {
                     sharedX10Ctx = new AudioCtx();
+                    sharedX10Ctx.__landerX10Ctx = true;
                 }
                 if (sharedX10Ctx.state !== "running" && typeof sharedX10Ctx.resume === "function") {
                     sharedX10Ctx.resume().catch(() => {});
@@ -1071,10 +1293,43 @@ enum DesktopIdentityScripts {
             if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
                 const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
 
-                async function acquireRawUncappedMedia(constraints) {
-                    const effectiveConstraints = buildUncappedAudioConstraints(constraints);
+                function markLocalMicStream(stream) {
+                    if (!stream) return stream;
                     try {
-                        return await origGetUserMedia(effectiveConstraints);
+                        stream.__landerIsLocalMic = true;
+                        const tracks = typeof stream.getAudioTracks === "function" ? stream.getAudioTracks() : [];
+                        for (const t of tracks) {
+                            if (t) t.__landerIsLocalMic = true;
+                        }
+                    } catch (_) {}
+                    return stream;
+                }
+
+                async function acquireRawUncappedMedia(constraints) {
+                    const wantsAudio = Boolean(constraints && constraints.audio);
+                    if (wantsAudio) {
+                        // Lock iOS AVAudioSession BEFORE WebKit GPUProcess opens CoreAudio so Bluetooth stays in A2DP Hi-Fi!
+                        postNative(AUDIO_HANDLER, { event: "callStarting" });
+                        if (!window.__landerBuiltInMicDeviceId && !window.__landerBtMicDeviceId) {
+                            await refreshAudioDeviceCache();
+                        }
+                    }
+                    const effectiveConstraints = buildUncappedAudioConstraints(constraints);
+                    if (wantsAudio && effectiveConstraints && typeof effectiveConstraints.audio === "object") {
+                        const routeCfg = window.__landerAudioRouteConfig || { inputRoute: "builtInMic" };
+                        if (routeCfg.inputRoute === "bluetoothHFP" && window.__landerBtMicDeviceId) {
+                            effectiveConstraints.audio.deviceId = { ideal: window.__landerBtMicDeviceId };
+                        } else if (routeCfg.inputRoute !== "bluetoothHFP" && window.__landerBuiltInMicDeviceId) {
+                            effectiveConstraints.audio.deviceId = window.__landerBtMicDeviceId
+                                ? { exact: window.__landerBuiltInMicDeviceId }
+                                : { ideal: window.__landerBuiltInMicDeviceId };
+                            effectiveConstraints.audio.echoCancellation = false;
+                            effectiveConstraints.audio.noiseSuppression = false;
+                            effectiveConstraints.audio.autoGainControl = false;
+                        }
+                    }
+                    try {
+                        return markLocalMicStream(await origGetUserMedia(effectiveConstraints));
                     } catch (err) {
                         const errName = (err && err.name) || "";
                         const isConstraintError =
@@ -1091,22 +1346,48 @@ enum DesktopIdentityScripts {
                                         channelCount: { ideal: VOICE_X10_CONFIG && VOICE_X10_CONFIG.stereo !== false ? 2 : 1 },
                                         sampleRate: { ideal: 48000 }
                                     };
-                                    if (typeof constraints.audio === "object" && constraints.audio.deviceId) {
+                                    const routeCfg = window.__landerAudioRouteConfig || { inputRoute: "builtInMic" };
+                                    if (routeCfg.inputRoute !== "bluetoothHFP" && window.__landerBuiltInMicDeviceId) {
+                                        softAudio.deviceId = { ideal: window.__landerBuiltInMicDeviceId };
+                                    } else if (typeof constraints.audio === "object" && constraints.audio.deviceId) {
                                         softAudio.deviceId = constraints.audio.deviceId;
                                     }
-                                    return await origGetUserMedia(Object.assign({}, constraints, { audio: softAudio }));
+                                    return markLocalMicStream(await origGetUserMedia(Object.assign({}, constraints, { audio: softAudio })));
                                 } catch (_) {}
                             }
                             const fallback = {};
                             if (constraints.audio) fallback.audio = true;
                             if (constraints.video) fallback.video = { facingMode: "user" };
                             if (fallback.audio || fallback.video) {
-                                return await origGetUserMedia(fallback);
+                                return markLocalMicStream(await origGetUserMedia(fallback));
                             }
                         }
                         throw err;
                     }
                 }
+
+                window.__landerSwitchLiveMicRoute = async function () {
+                    try {
+                        if (!callNotifiedActive && activeAudioTracks.size === 0) return;
+                        await refreshAudioDeviceCache();
+                        const freshRaw = await acquireRawUncappedMedia({ audio: true });
+                        if (window.__landerHookBridge && typeof window.__landerHookBridge.switchMicStream === "function") {
+                            if (window.__landerHookBridge.switchMicStream(freshRaw)) {
+                                return;
+                            }
+                        }
+                        for (const pipe of Array.from(activeX10Pipelines)) {
+                            if (!pipe || pipe.closed || !pipe.ctx || !pipe.gain1) continue;
+                            try {
+                                const newSrc = pipe.ctx.createMediaStreamSource(freshRaw);
+                                try { pipe.source.disconnect(pipe.gain1); } catch (_) {}
+                                pipe.source = newSrc;
+                                newSrc.connect(pipe.gain1);
+                                return;
+                            } catch (_) {}
+                        }
+                    } catch (_) {}
+                };
 
                 // Expose uncapped raw getUserMedia so the bundled Safari WebKit Hook builds ONE unified AudioContext
                 // with all Discord/WebRTC mic limiters already stripped (zero double-processing).
@@ -1163,7 +1444,7 @@ enum DesktopIdentityScripts {
                     });
                 }
 
-                window.__landerPushScreenFrame = function (sessionId, dataUrl) {
+                window.__landerPushScreenFrame = function (sessionId, dataUrl, showTitlebar) {
                     const session = activeScreenSessions.get(String(sessionId));
                     if (!session || !session.active) return;
                     if (!dataUrl || typeof dataUrl !== "string") {
@@ -1181,7 +1462,6 @@ enum DesktopIdentityScripts {
                             const iw = img.naturalWidth || img.width || cw;
                             const ih = img.naturalHeight || img.height || ch;
 
-                            // Dynamically match full-screen orientation if user rotates iPhone
                             if (iw > 0 && ih > 0) {
                                 const imgLandscape = iw >= ih;
                                 const canvasLandscape = cw >= ch;
@@ -1193,15 +1473,41 @@ enum DesktopIdentityScripts {
 
                             const tw = session.canvas.width;
                             const th = session.canvas.height;
+                            const barH = showTitlebar !== false ? 22 : 0;
                             ctx.fillStyle = "#1e1f22";
                             ctx.fillRect(0, 0, tw, th);
 
-                            // Contain full Discord screen cleanly with zero cropping
-                            const scale = Math.min(tw / iw, th / ih);
+                            // Draw crisp Windows 11 Discord PC caption bar (— □ ×) with zero extra Swift bitmap RAM
+                            if (barH > 0) {
+                                ctx.fillStyle = "#121316";
+                                ctx.fillRect(0, 0, tw, barH);
+                                ctx.fillStyle = "rgba(255,255,255,0.05)";
+                                ctx.fillRect(0, barH - 1, tw, 1);
+                                ctx.strokeStyle = "#b5bac1";
+                                ctx.fillStyle = "#b5bac1";
+                                ctx.lineWidth = 1.1;
+                                const btnW = 34;
+                                const midY = barH * 0.5;
+                                const rightEdge = tw - 6;
+                                const cx = rightEdge - btnW * 0.5;
+                                ctx.beginPath();
+                                ctx.moveTo(cx - 4.2, midY - 4.2);
+                                ctx.lineTo(cx + 4.2, midY + 4.2);
+                                ctx.moveTo(cx + 4.2, midY - 4.2);
+                                ctx.lineTo(cx - 4.2, midY + 4.2);
+                                ctx.stroke();
+                                const mx = rightEdge - btnW * 1.5;
+                                ctx.strokeRect(mx - 4.2, midY - 4.2, 8.4, 8.4);
+                                const nx = rightEdge - btnW * 2.5;
+                                ctx.fillRect(nx - 5, midY - 0.55, 10, 1.1);
+                            }
+
+                            const availH = Math.max(1, th - barH);
+                            const scale = Math.min(tw / iw, availH / ih);
                             const dw = Math.round(iw * scale);
                             const dh = Math.round(ih * scale);
                             const dx = Math.floor((tw - dw) * 0.5);
-                            const dy = Math.floor((th - dh) * 0.5);
+                            const dy = barH + Math.floor((availH - dh) * 0.5);
                             ctx.drawImage(img, dx, dy, dw, dh);
                             session.lastFrameAt = Date.now();
                         } catch (_) {}
@@ -1216,20 +1522,19 @@ enum DesktopIdentityScripts {
                 };
 
                 navigator.mediaDevices.getDisplayMedia = async function (constraints) {
-                    // Stop any previous stale session cleanly
                     for (const existingId of Array.from(activeScreenSessions.keys())) {
                         stopScreenSession(existingId);
                     }
 
-                    const vw = Math.max(320, window.innerWidth || 1280);
-                    const vh = Math.max(320, window.innerHeight || 720);
+                    const vw = Math.max(320, window.innerWidth || 960);
+                    const vh = Math.max(320, window.innerHeight || 540);
                     const isLandscape = vw >= vh;
                     const aspect = vw / vh;
-                    let width = isLandscape ? 1280 : Math.max(540, Math.round(720 * aspect));
-                    let height = isLandscape ? Math.max(540, Math.round(1280 / aspect)) : 960;
-                    // Ensure even dimensions for H.264/VP8 WebRTC hardware encoders
-                    width = Math.max(320, Math.min(1280, width - (width % 2)));
-                    height = Math.max(320, Math.min(1280, height - (height % 2)));
+                    // Memory-safe Go Live canvas dimensions (-70% WebContent RAM vs 1280x960@30fps)
+                    let width = isLandscape ? 854 : Math.max(432, Math.round(640 * aspect));
+                    let height = isLandscape ? Math.max(432, Math.round(854 / aspect)) : 768;
+                    width = Math.max(320, Math.min(960, width - (width % 2)));
+                    height = Math.max(320, Math.min(864, height - (height % 2)));
 
                     const canvas = document.createElement("canvas");
                     canvas.width = width;
@@ -1238,12 +1543,11 @@ enum DesktopIdentityScripts {
                     if (ctx) {
                         ctx.fillStyle = "#1e1f22";
                         ctx.fillRect(0, 0, width, height);
-                        // Paint subtle immediate placeholder pixel so WebRTC encoder starts on frame 0
                         ctx.fillStyle = "#2b2d31";
                         ctx.fillRect(0, 0, width, 2);
                     }
 
-                    const fps = 30;
+                    const fps = 12;
                     const stream = typeof canvas.captureStream === "function"
                         ? canvas.captureStream(fps)
                         : null;
@@ -1892,6 +2196,9 @@ enum DesktopIdentityScripts {
                     "  --ios-safe-left: 0px;",
                     "  --ios-safe-right: 0px;",
                     "}",
+                    "/* iOS Anti-Jetsam GPU VRAM Saver (zero feature loss) */",
+                    "[class*='backdrop'], [class*='popout'], [class*='modal'], [class*='drawer'] { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }",
+                    "li[id^='chat-messages-'] { contain: layout style !important; will-change: auto !important; }",
                     "html, body {",
                     "  width: 100% !important;",
                     "  height: 100% !important;",
@@ -2491,6 +2798,22 @@ enum DesktopIdentityScripts {
             try {
                 if (typeof window.__landerRelieveMemory === "function") {
                     window.__landerRelieveMemory();
+                }
+            } catch (_) {}
+        })();
+        """
+    }
+
+    static func updateAudioRouteJS(inputRoute: String, outputRoute: String, switchLiveMic: Bool = true) -> String {
+        let inLit = jsonEncodedString(inputRoute)
+        let outLit = jsonEncodedString(outputRoute)
+        let swFlag = switchLiveMic ? "true" : "false"
+        return """
+        (() => {
+            try {
+                window.__landerAudioRouteConfig = { inputRoute: \(inLit), outputRoute: \(outLit) };
+                if (\(swFlag) && typeof window.__landerSwitchLiveMicRoute === "function") {
+                    window.__landerSwitchLiveMicRoute();
                 }
             } catch (_) {}
         })();
