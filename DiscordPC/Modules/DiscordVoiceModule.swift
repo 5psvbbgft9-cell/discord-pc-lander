@@ -953,27 +953,6 @@ final class DiscordVoiceModule: ObservableObject {
             data.append(contentsOf: bytes)
         }
     }
-}
-
-private final class MicTapThrottle: @unchecked Sendable {
-    private let lock = NSLock()
-    private let minInterval: CFAbsoluteTime
-    private var lastEmitTime: CFAbsoluteTime = 0
-
-    init(minInterval: CFAbsoluteTime) {
-        self.minInterval = minInterval
-    }
-
-    func shouldEmit() -> Bool {
-        let now = CFAbsoluteTimeGetCurrent()
-        lock.lock()
-        defer { lock.unlock() }
-        if (now - lastEmitTime) >= minInterval {
-            lastEmitTime = now
-            return true
-        }
-        return false
-    }
 
     // MARK: - Native AVAudioEngine iPhone Mic Bridge (Keeps Bluetooth Locked in 48 kHz Stereo A2DP!)
 
@@ -1083,6 +1062,28 @@ private final class MicTapThrottle: @unchecked Sendable {
         if !keepCallActive {
             refreshActiveRouteName()
         }
+    }
+
+}
+
+private final class MicTapThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minInterval: CFAbsoluteTime
+    private var lastEmitTime: CFAbsoluteTime = 0
+
+    init(minInterval: CFAbsoluteTime) {
+        self.minInterval = minInterval
+    }
+
+    func shouldEmit() -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        if (now - lastEmitTime) >= minInterval {
+            lastEmitTime = now
+            return true
+        }
+        return false
     }
 
 }

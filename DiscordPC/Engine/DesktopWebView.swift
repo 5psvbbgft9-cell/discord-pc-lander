@@ -1851,7 +1851,7 @@ struct DesktopWebView: UIViewRepresentable {
                 // First recovery: show authentic Clyde loading screen and reload cleanly (never blank gray!)
                 controller.loadError = nil
                 controller.isLoading = true
-                armRevealFallback()
+                scheduleRevealFallback()
                 var request = URLRequest(url: targetURL)
                 request.cachePolicy = .useProtocolCachePolicy
                 webView.load(request)
