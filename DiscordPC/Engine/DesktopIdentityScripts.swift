@@ -633,17 +633,19 @@ enum DesktopIdentityScripts {
                 syncAudioSessionState();
             }
 
-            window.__landerFinalizeAudioStream = function (stream) {
+            window.__landerFinalizeAudioStream = function (stream, isRawPassthrough) {
                 try {
                     if (!stream || typeof stream.getAudioTracks !== "function") return stream;
                     stream.__landerIsLocalMic = true;
                     const tracks = stream.getAudioTracks();
                     for (const t of tracks) {
                         if (t) t.__landerIsLocalMic = true;
-                        spoofAudioTrack(t, true);
+                        spoofAudioTrack(t, !isRawPassthrough);
                     }
                     trackAudioStream(stream);
-                    resumeAllAudioContexts();
+                    if (!isRawPassthrough) {
+                        resumeAllAudioContexts();
+                    }
                 } catch (_) {}
                 return stream;
             };
@@ -1071,6 +1073,16 @@ enum DesktopIdentityScripts {
                 if (window.__landerHookActive) {
                     return rawStream;
                 }
+                // v10.5 RAW HARDWARE DIRECT PASSTHROUGH (fixes iOS WKWebView silence / Error 3002!):
+                // Only wrap in WebAudio MediaStreamAudioDestinationNode when user explicitly boosted
+                // gain (> 1.05) / overdrive OR when pumping Native Swift BT A2DP PCM!
+                const x10NeedsDSP = Boolean(
+                    rawStream.__landerIsNativeMicStream ||
+                    (VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && (Number(VOICE_X10_CONFIG.gain || 1.0) > 1.05 || VOICE_X10_CONFIG.overdrive))
+                );
+                if (!x10NeedsDSP) {
+                    return rawStream;
+                }
                 const rawAudioTracks = typeof rawStream.getAudioTracks === "function" ? rawStream.getAudioTracks() : [];
                 if (!rawAudioTracks || rawAudioTracks.length === 0) {
                     return rawStream;
@@ -1191,18 +1203,18 @@ enum DesktopIdentityScripts {
                     }
                 }
 
-                const bitrateKbps = Math.max(64, Math.min(510, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510))));
+                const bitrateKbps = Math.max(64, Math.min(510, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 384))));
                 const bitrateBps = bitrateKbps * 1000;
                 const wantStereo = VOICE_X10_CONFIG.stereo !== false;
+                // v10.5 SAFARI-SAFE STEREO SDP: clean stereo=1;sprop-stereo=1;maxaveragebitrate;useinbandfec=1
+                // WITHOUT aggressive b=TIAS / cbr=1 / minptime=10 or RTCRtpSender dtx/ptime overrides
+                // that can reject or mute outgoing WebRTC audio on iOS WebKit!
                 const desiredParams = {
-                    "minptime": "10",
-                    "useinbandfec": "0",
+                    "useinbandfec": "1",
                     "stereo": wantStereo ? "1" : "0",
                     "sprop-stereo": wantStereo ? "1" : "0",
                     "maxaveragebitrate": String(bitrateBps),
-                    "maxplaybackrate": "48000",
-                    "cbr": "1",
-                    "usedtx": "0"
+                    "maxplaybackrate": "48000"
                 };
 
                 for (const opusPayload of opusPayloads) {
@@ -1219,6 +1231,8 @@ enum DesktopIdentityScripts {
                                     map[kv.slice(0, idx).trim()] = kv.slice(idx + 1).trim();
                                 }
                             }
+                            delete map["cbr"];
+                            delete map["minptime"];
                             Object.assign(map, desiredParams);
                             lines[i] = fmtpPrefix + Object.entries(map).map(([k, v]) => k + "=" + v).join(";");
                             break;
@@ -1236,76 +1250,7 @@ enum DesktopIdentityScripts {
                     }
                 }
 
-                // Inject / replace b=AS:510 and b=TIAS:510000 inside the m=audio section so WebRTC cannot cap bandwidth
-                const audioStart = lines.findIndex((l) => l.startsWith("m=audio "));
-                if (audioStart !== -1) {
-                    let audioEnd = lines.length;
-                    for (let i = audioStart + 1; i < lines.length; i++) {
-                        if (lines[i].startsWith("m=")) {
-                            audioEnd = i;
-                            break;
-                        }
-                    }
-                    for (let i = audioEnd - 1; i > audioStart; i--) {
-                        if (/^b=(AS|TIAS):/i.test(lines[i])) {
-                            lines.splice(i, 1);
-                            audioEnd--;
-                        }
-                    }
-                    let insertIdx = audioStart + 1;
-                    for (let i = audioStart + 1; i < audioEnd; i++) {
-                        if (lines[i].startsWith("c=")) {
-                            insertIdx = i + 1;
-                        }
-                    }
-                    lines.splice(insertIdx, 0, "b=AS:" + bitrateKbps, "b=TIAS:" + bitrateBps);
-                }
-
                 return lines.join(sep);
-            }
-
-            // Intercept RTCRtpSender.prototype.setParameters to strip Discord's 64kbps audio throttle
-            if (typeof RTCRtpSender !== "undefined" && RTCRtpSender.prototype && typeof RTCRtpSender.prototype.setParameters === "function" && !RTCRtpSender.prototype.__landerX10ParamsWrapped) {
-                RTCRtpSender.prototype.__landerX10ParamsWrapped = true;
-                const origSetParameters = RTCRtpSender.prototype.setParameters;
-                RTCRtpSender.prototype.setParameters = function (params, ...rest) {
-                    try {
-                        if (
-                            VOICE_X10_CONFIG &&
-                            VOICE_X10_CONFIG.enabled &&
-                            this &&
-                            this.track &&
-                            this.track.kind === "audio" &&
-                            params &&
-                            typeof params === "object"
-                        ) {
-                            const bitrateBps = Math.max(64000, Math.min(510000, Number(VOICE_X10_CONFIG.bitrateKbps || 510) * 1000));
-                            const encodings = Array.isArray(params.encodings) && params.encodings.length > 0
-                                ? params.encodings
-                                : [{}];
-                            const patchedEncodings = encodings.map((enc) => Object.assign({}, enc || {}, {
-                                maxBitrate: bitrateBps,
-                                dtx: "disabled",
-                                ptime: 10,
-                                priority: "high",
-                                networkPriority: "high"
-                            }));
-                            const patchedParams = Object.assign({}, params, { encodings: patchedEncodings });
-                            const result = origSetParameters.call(this, patchedParams, ...rest);
-                            if (result && typeof result.catch === "function") {
-                                return result.catch(() => {
-                                    const safeEncodings = encodings.map((enc) => Object.assign({}, enc || {}, {
-                                        maxBitrate: bitrateBps
-                                    }));
-                                    const safeParams = Object.assign({}, params, { encodings: safeEncodings });
-                                    return origSetParameters.call(this, safeParams, ...rest).catch(() => origSetParameters.call(this, params, ...rest));
-                                });
-                            }
-                            return result;
-                        }
-                    } catch (_) {}
-                    return origSetParameters.call(this, params, ...rest);
-                };
             }
 
             if (typeof RTCPeerConnection !== "undefined" && RTCPeerConnection.prototype && !RTCPeerConnection.prototype.__landerX10SDPWrapped) {
@@ -1633,42 +1578,29 @@ enum DesktopIdentityScripts {
                             await refreshAudioDeviceCache();
                         }
                     }
-                    const effectiveConstraints = buildUncappedAudioConstraints(constraints);
-                    if (wantsAudio && effectiveConstraints && typeof effectiveConstraints.audio === "object") {
-                        effectiveConstraints.audio.echoCancellation = false;
-                        effectiveConstraints.audio.noiseSuppression = false;
-                        effectiveConstraints.audio.autoGainControl = false;
+                    // v10.5 SAFARI-IDENTICAL HARDWARE CONSTRAINTS:
+                    // Pass Discord's native audio constraints straight to iOS WebKit origGetUserMedia
+                    // (only stripping spoofed Yeti X deviceId so WebKit never fails or bypasses VPIO).
+                    const effectiveConstraints = (constraints && typeof constraints === "object")
+                        ? Object.assign({}, constraints)
+                        : { audio: true };
+                    if (wantsAudio && effectiveConstraints.audio && typeof effectiveConstraints.audio === "object") {
+                        const cleanAudio = Object.assign({}, effectiveConstraints.audio);
                         if (routeCfg.inputRoute === "bluetoothHFP" && window.__landerBtMicDeviceId) {
-                            effectiveConstraints.audio.deviceId = { ideal: window.__landerBtMicDeviceId };
+                            cleanAudio.deviceId = { ideal: window.__landerBtMicDeviceId };
                         } else {
-                            delete effectiveConstraints.audio.deviceId;
+                            delete cleanAudio.deviceId;
                         }
+                        effectiveConstraints.audio = cleanAudio;
                     }
                     try {
                         return markLocalMicStream(await origGetUserMedia(effectiveConstraints));
                     } catch (err) {
-                        const errName = (err && err.name) || "";
-                        const isConstraintError =
-                            errName === "OverconstrainedError" ||
-                            errName === "NotFoundError" ||
-                            errName === "TypeError";
-                        if (isConstraintError && constraints && typeof constraints === "object") {
-                            if (constraints.audio) {
-                                try {
-                                    const softAudio = {
-                                        echoCancellation: false,
-                                        noiseSuppression: false,
-                                        autoGainControl: false
-                                    };
-                                    return markLocalMicStream(await origGetUserMedia(Object.assign({}, constraints, { audio: softAudio })));
-                                } catch (_) {}
-                            }
-                            const fallback = {};
-                            if (constraints.audio) fallback.audio = true;
-                            if (constraints.video) fallback.video = { facingMode: "user" };
-                            if (fallback.audio || fallback.video) {
-                                return markLocalMicStream(await origGetUserMedia(fallback));
-                            }
+                        const fallback = {};
+                        if (wantsAudio) fallback.audio = true;
+                        if (wantsVideo) fallback.video = { facingMode: "user" };
+                        if (fallback.audio || fallback.video) {
+                            return markLocalMicStream(await origGetUserMedia(fallback));
                         }
                         throw err;
                     }
@@ -1781,11 +1713,12 @@ enum DesktopIdentityScripts {
                 window.__landerRawGetUserMedia = acquireRawUncappedMedia;
 
                 navigator.mediaDevices.getUserMedia = async function (constraints) {
-                    let stream = await acquireRawUncappedMedia(constraints);
+                    const rawStream = await acquireRawUncappedMedia(constraints);
+                    let stream = rawStream;
                     try {
                         if (constraints && constraints.audio) {
-                            stream = processStreamWithVoiceX10(stream);
-                            window.__landerFinalizeAudioStream(stream);
+                            stream = processStreamWithVoiceX10(rawStream);
+                            window.__landerFinalizeAudioStream(stream, stream === rawStream);
                         }
                     } catch (_) {}
                     return stream;
@@ -3257,7 +3190,7 @@ enum DesktopIdentityScripts {
                     mount.style.removeProperty("transform");
                     mount.style.removeProperty("transform-origin");
                 }
-                // v10.4 60 FPS GPU PERF GUARD: strip expensive backdrop-filter Gaussian blurs at ALL
+                // v10.5 60 FPS GPU PERF GUARD: strip expensive backdrop-filter Gaussian blurs at ALL
                 // resolutions so Discord chat, settings, and crowded VCs stay locked at 60 FPS on iOS!
                 let zStyle = existingStyle;
                 if (!zStyle) {

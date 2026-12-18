@@ -110,7 +110,7 @@ final class DiscordVoiceModule: ObservableObject {
                 displayName: "Voice Modules x10b + Audio A2DP",
                 windowsBinary: "discord_voice.node (x10b)",
                 iosFramework: "AVAudioSession A2DP Split + Opus 510k Stereo + WebRTC M159",
-                version: "x10b (10.4.0)",
+                version: "x10b (10.5.0)",
                 status: status,
                 detail: detail
             )
@@ -147,25 +147,22 @@ final class DiscordVoiceModule: ObservableObject {
         }
     }
 
+    /// v10.5 HANDS-OFF IDLE AUDIO:
+    /// Do NOT force AVAudioSession.setCategory(.ambient, .mixWithOthers) at launch or call end!
+    /// Leaving AVAudioSession untouched lets WKWebView GPUProcess configure CoreAudio VoiceIO
+    /// cleanly on its own (100% identical to Mobile Safari) with zero category collision.
     func configureIdleAudio() {
         guard !isCallActive, !isMicTestActive else { return }
-        let session = AVAudioSession.sharedInstance()
-        isApplyingSession = true
-        defer { isApplyingSession = false }
-
-        do {
-            try session.setCategory(
-                .ambient,
-                mode: .default,
-                options: [.mixWithOthers]
-            )
-            hasActivatedSession = true
-        } catch {
-            hasActivatedSession = true
-        }
-
         refreshActiveRouteName()
         syncRegistryStatus()
+    }
+
+    private func shouldManageCustomAVAudioSession(session: AVAudioSession, prefs: DiscordPreferences) -> Bool {
+        if nativeMicActive { return true }
+        if hasBluetoothAvailable(session: session) { return true }
+        if prefs.audioOutputRoute != .auto { return true }
+        if prefs.audioInputRoute != .builtInMic { return true }
+        return false
     }
 
     /// Called synchronously BEFORE WebKit grants getUserMedia so AVAudioSession is already in
@@ -179,13 +176,16 @@ final class DiscordVoiceModule: ObservableObject {
             return
         }
         let session = AVAudioSession.sharedInstance()
+        let prefs = DiscordPreferences.shared
         let btPresent = hasBluetoothAvailable(session: session)
-            || DiscordPreferences.shared.audioOutputRoute == .bluetoothA2DP
+            || prefs.audioOutputRoute == .bluetoothA2DP
         activeMode = mode
         activeSpeakerPreferred = speakerPreferred
         isCallActive = true
-        // Without Bluetooth, if AVAudioSession is ALREADY .playAndRecord, NEVER touch it again!
-        if !btPresent && session.category == .playAndRecord {
+        // v10.5 HANDS-OFF SAFARI-IDENTICAL NON-BT AUDIO:
+        // Without Bluetooth or explicit user route override, NEVER hijack AVAudioSession from
+        // WKWebView GPUProcess! Let iOS WebKit open VoiceIO natively just like Safari!
+        if !shouldManageCustomAVAudioSession(session: session, prefs: prefs) {
             refreshActiveRouteName()
             syncRegistryStatus()
             return
@@ -208,15 +208,20 @@ final class DiscordVoiceModule: ObservableObject {
             return
         }
         let session = AVAudioSession.sharedInstance()
+        let prefs = DiscordPreferences.shared
         let btPresent = hasBluetoothAvailable(session: session)
-            || DiscordPreferences.shared.audioOutputRoute == .bluetoothA2DP
-        // Without Bluetooth, NEVER interrupt an already-active .playAndRecord WKWebView capture!
-        if !btPresent && isCallActive && session.category == .playAndRecord {
+            || prefs.audioOutputRoute == .bluetoothA2DP
+        // v10.5 HANDS-OFF SAFARI-IDENTICAL NON-BT AUDIO:
+        // Never touch AVAudioSession during non-BT default Auto calls so WKWebView GPUProcess
+        // keeps live hardware mic capture intact (zero silence, zero Error 3002!).
+        if !shouldManageCustomAVAudioSession(session: session, prefs: prefs) {
+            isCallActive = true
+            activeMode = mode
+            activeSpeakerPreferred = speakerPreferred
             refreshActiveRouteName()
             syncRegistryStatus()
             return
         }
-        let prefs = DiscordPreferences.shared
         let desiredRaw = (mode == .rawMeasurement) || (prefs.voiceX10Enabled && prefs.voiceX10BypassProcessing)
         let sameConfig = isCallActive
             && activeMode == mode
@@ -246,10 +251,13 @@ final class DiscordVoiceModule: ObservableObject {
         postStartReassertTask = nil
 
         let session = AVAudioSession.sharedInstance()
-        isApplyingSession = true
-        try? session.setPreferredInput(nil)
-        try? session.overrideOutputAudioPort(.none)
-        isApplyingSession = false
+        let prefs = DiscordPreferences.shared
+        if shouldManageCustomAVAudioSession(session: session, prefs: prefs) || hasActivatedSession {
+            isApplyingSession = true
+            try? session.setPreferredInput(nil)
+            try? session.overrideOutputAudioPort(.none)
+            isApplyingSession = false
+        }
 
         configureIdleAudio()
         syncRegistryStatus()

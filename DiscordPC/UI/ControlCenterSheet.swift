@@ -101,7 +101,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.4 Stealth")
+                                Text("v10.5 Stealth")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -900,7 +900,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v10.4")
+                    Text("Discord PC by lander v10.5")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

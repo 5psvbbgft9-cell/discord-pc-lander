@@ -64,7 +64,7 @@ final class DiscordRustBridge: @unchecked Sendable {
     }
 
     func version() -> String {
-        takeRustString(discord_rs_version()) ?? "discord-core-rs 10.4.0"
+        takeRustString(discord_rs_version()) ?? "discord-core-rs 10.5.0"
     }
 
     @discardableResult
@@ -191,7 +191,7 @@ final class DiscordRustBridge: @unchecked Sendable {
               let data = json.data(using: .utf8),
               let parsed = try? decoder.decode(RustEngineStats.self, from: data) else {
             return RustEngineStats(
-                version: "10.4.0",
+                version: "10.5.0",
                 arch: "aarch64",
                 cacheEntries: 0,
                 cacheBytes: 0,

@@ -410,32 +410,55 @@ _needsFullDSP:function(){
   }catch(_){}
   return false;
 },
+_dspEngaged:false,
+_swapActiveSendersTrack:function(nt){
+  if(!nt||typeof NET!=='object'||!NET||!Array.isArray(NET.pcs))return;
+  NET.pcs.forEach(function(pc){
+    try{
+      if(!pc||!pc.getSenders)return;
+      pc.getSenders().forEach(function(s){
+        if(s&&s.track&&s.track.kind==='audio'&&typeof s.replaceTrack==='function'){
+          var fn=window.__yexOrigRT||s.replaceTrack;
+          fn.call(s,nt).catch(function(){});
+        }
+      });
+    }catch(_){}
+  });
+},
+_engageDSPFromRaw:function(){
+  var self=this;
+  if(this._upgradingDSP||!this._rawStream)return;
+  var raw=this._rawStream;
+  var liveRaw=raw.active&&raw.getAudioTracks&&raw.getAudioTracks().some(function(t){return t.readyState==='live';});
+  if(!liveRaw)return;
+  this._upgradingDSP=true;
+  this._dspEngaged=true;
+  this.build(raw,true).then(function(newStream){
+    self._upgradingDSP=false;
+    self.processedStream=newStream;
+    if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(newStream,false);}catch(_){}}
+    var nt=newStream&&newStream.getAudioTracks&&newStream.getAudioTracks()[0];
+    self._swapActiveSendersTrack(nt);
+  }).catch(function(){self._upgradingDSP=false;});
+},
 _upgradeFromFastBus:function(){
   var self=this;
   if(!this._isFastBus||this._upgradingDSP||!this._rawStream)return;
   this._upgradingDSP=true;
+  this._dspEngaged=true;
   var raw=this._rawStream;
   this.build(raw,true).then(function(newStream){
     self._upgradingDSP=false;
     self.processedStream=newStream;
+    if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(newStream,false);}catch(_){}}
     var nt=newStream&&newStream.getAudioTracks&&newStream.getAudioTracks()[0];
-    if(nt&&typeof NET==='object'&&NET&&Array.isArray(NET.pcs)){
-      NET.pcs.forEach(function(pc){
-        try{
-          if(!pc||!pc.getSenders)return;
-          pc.getSenders().forEach(function(s){
-            if(s&&s.track&&s.track.kind==='audio'&&typeof s.replaceTrack==='function'){
-              s.replaceTrack(nt).catch(function(){});
-            }
-          });
-        }catch(_){}
-      });
-    }
+    self._swapActiveSendersTrack(nt);
   }).catch(function(){self._upgradingDSP=false;});
 },
 build:function(stream,forceFull){
   var self=this;
   this._rawStream=stream;
+  this._dspEngaged=true;
   this.cleanupOldNodes();
   if(!this.engineCtx||this.engineCtx.state==='closed'){
     var Ctx=window.AudioContext||window.webkitAudioContext;
@@ -798,6 +821,10 @@ this._muteInterval=setInterval(function(){try{if(document.hidden||!self._outTrac
 },
 update:function(){
 try{
+if(!this._dspEngaged){
+  if(this._needsFullDSP()&&this._rawStream){this._engageDSPFromRaw();}
+  return;
+}
 var b=window.BienNodes;
 if(!b||!b.n_gain)return;
 if(this.engineCtx&&this.engineCtx.state!=='running')this.engineCtx.resume().catch(function(){});if(this._isFastBus||b._isFastBus){if(this._needsFullDSP()){this._upgradeFromFastBus();return;}var _fg=(window.__landerVoiceX10Config&&window.__landerVoiceX10Config.enabled)?Math.max(1.0,Math.min(10.0,Number(window.__landerVoiceX10Config.gain)||1.0)):1.0;if(b.micSourceGain)b.micSourceGain.gain.value=(P&&P.micMutedManual)?0:_fg;return;}
@@ -1286,10 +1313,10 @@ if(ln.trim()==='')continue;
 if(ln.indexOf('m=audio')===0){inA=true;out.push(ln);continue;}
 if(ln.indexOf('m=video')===0||ln.indexOf('m=application')===0)inA=false;
 if(inA&&(ln.indexOf('b=AS:')===0||ln.indexOf('b=TIAS:')===0))continue;
-for(var k=0;k<opus.length;k++){var pl=opus[k];if(inA&&ln.indexOf('a=fmtp:'+pl+' ')===0){var ps=ln.substring(7+pl.length+1).split(';');var map={};ps.forEach(function(p){var kv=p.split('=');if(kv[0])map[kv[0].trim()]=kv[1]?kv[1].trim():'';});map['stereo']='1';map['sprop-stereo']='1';map['maxaveragebitrate']=sbr.toString();map['maxplaybackrate']='48000';map['sprop-maxcapturerate']='48000';map['useinbandfec']=P.opusFEC?'1':'0';map['usedtx']=P.opusDTX?'1':'0';map['cbr']='1';map['minptime']='10';ln='a=fmtp:'+pl+' '+Object.keys(map).map(function(k2){return map[k2]?k2+'='+map[k2]:k2;}).join(';');}}
+for(var k=0;k<opus.length;k++){var pl=opus[k];if(inA&&ln.indexOf('a=fmtp:'+pl+' ')===0){var ps=ln.substring(7+pl.length+1).split(';');var map={};ps.forEach(function(p){var kv=p.split('=');if(kv[0])map[kv[0].trim()]=kv[1]?kv[1].trim():'';});delete map['cbr'];delete map['minptime'];delete map['sprop-maxcapturerate'];map['stereo']='1';map['sprop-stereo']='1';map['maxaveragebitrate']=sbr.toString();map['maxplaybackrate']='48000';map['useinbandfec']='1';ln='a=fmtp:'+pl+' '+Object.keys(map).map(function(k2){return map[k2]?k2+'='+map[k2]:k2;}).join(';');}}
 out.push(ln);
 }
-opus.forEach(function(pl){var hasF=out.some(function(l){return l.indexOf('a=fmtp:'+pl+' ')===0;});if(!hasF){var idx=out.findIndex(function(l){return l.indexOf('a=rtpmap:'+pl+' ')===0;});if(idx!==-1)out.splice(idx+1,0,'a=fmtp:'+pl+' stereo=1;sprop-stereo=1;maxaveragebitrate='+sbr+';maxplaybackrate=48000;sprop-maxcapturerate=48000;useinbandfec='+(P.opusFEC?'1':'0')+';usedtx='+(P.opusDTX?'1':'0')+';cbr=1;minptime=10');}});
+opus.forEach(function(pl){var hasF=out.some(function(l){return l.indexOf('a=fmtp:'+pl+' ')===0;});if(!hasF){var idx=out.findIndex(function(l){return l.indexOf('a=rtpmap:'+pl+' ')===0;});if(idx!==-1)out.splice(idx+1,0,'a=fmtp:'+pl+' stereo=1;sprop-stereo=1;maxaveragebitrate='+sbr+';maxplaybackrate=48000;useinbandfec=1');}});
 return out.join('\r\n')+'\r\n';
 }
 function patchedDesc(d){try{if(d&&d.sdp&&d.type!=='rollback'){var s=patchSDP(d.sdp);if(s&&s!==d.sdp)return{type:d.type,sdp:s};}}catch(e){NET.lastErr='patchSDP: '+((e&&e.message)||e);yexErr('patchSDP',e);}return d;}
@@ -1297,12 +1324,12 @@ function onIncomingTrack(event){if(window.__yex_killed)return;if(window.__lander
 function hookPC(pc){
 if(pc.__yexHooked)return pc;
 try{Object.defineProperty(pc,'__yexHooked',{value:true});}catch(e){pc.__yexHooked=true;}
-NET.pcs=NET.pcs.filter(function(p0){try{return p0&&p0.connectionState!=='closed'&&p0.connectionState!=='failed'&&p0.signalingState!=='closed';}catch(_){return false;}});NET.pcs.push(pc);window.__yexRegSwitchAt=Date.now();var _yexSafeClean=function(deadPc){setTimeout(function(){try{var rg=window.__yexEnemyRig;if(!rg||!rg.tracks)return;Object.keys(rg.tracks).forEach(function(k){var tk=rg.tracks[k];if(!tk)return;var dead=!tk.track||tk.track.readyState==='ended'||(deadPc&&tk._pc===deadPc)||(tk._pc&&(tk._pc.connectionState==='closed'||tk._pc.connectionState==='failed'||NET.pcs.indexOf(tk._pc)===-1));if(dead){try{if(tk.src)tk.src.disconnect();}catch(_){}try{if(tk.up)tk.up.disconnect();}catch(_){}try{if(tk.sp)tk.sp.disconnect();}catch(_){}try{if(tk.el){tk.el.pause();tk.el.srcObject=null;tk.el.remove();}}catch(_){}delete rg.tracks[k];}});}catch(_){}},220);};window.__yexPurgeDeadTracks=_yexSafeClean;_yexSafeClean(null);if(typeof pc.addTransceiver==='function'){var _origATr=pc.addTransceiver.bind(pc);pc.addTransceiver=function(trackOrKind){if(!window.__yex_killed&&trackOrKind&&typeof trackOrKind==='object'&&trackOrKind.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){try{return _origATr.apply(pc,[ct].concat([].slice.call(arguments,1)));}catch(_){}}}return _origATr.apply(pc,arguments);};}pc.addEventListener('connectionstatechange',function(){var st=pc.connectionState;if(st==='closed'||st==='failed'||st==='disconnected'){window.__yexRegSwitchAt=Date.now();if(st!=='disconnected')_yexSafeClean(pc);}else if(st==='connecting'||st==='connected'){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);}});pc.addEventListener('iceconnectionstatechange',function(){var ist=pc.iceConnectionState;if(ist==='connected'||ist==='completed'){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);}else if(ist==='failed'||ist==='closed'){_yexSafeClean(pc);}});pc.addEventListener('track',function(ev){window.__yexLastTrackPc=pc;try{onIncomingTrack(ev);}finally{window.__yexLastTrackPc=null;}});setTimeout(function(){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);},250);setTimeout(function(){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);},1100);
+NET.pcs=NET.pcs.filter(function(p0){try{return p0&&p0.connectionState!=='closed'&&p0.connectionState!=='failed'&&p0.signalingState!=='closed';}catch(_){return false;}});NET.pcs.push(pc);window.__yexRegSwitchAt=Date.now();var _yexSafeClean=function(deadPc){setTimeout(function(){try{var rg=window.__yexEnemyRig;if(!rg||!rg.tracks)return;Object.keys(rg.tracks).forEach(function(k){var tk=rg.tracks[k];if(!tk)return;var dead=!tk.track||tk.track.readyState==='ended'||(deadPc&&tk._pc===deadPc)||(tk._pc&&(tk._pc.connectionState==='closed'||tk._pc.connectionState==='failed'||NET.pcs.indexOf(tk._pc)===-1));if(dead){try{if(tk.src)tk.src.disconnect();}catch(_){}try{if(tk.up)tk.up.disconnect();}catch(_){}try{if(tk.sp)tk.sp.disconnect();}catch(_){}try{if(tk.el){tk.el.pause();tk.el.srcObject=null;tk.el.remove();}}catch(_){}delete rg.tracks[k];}});}catch(_){}},220);};window.__yexPurgeDeadTracks=_yexSafeClean;_yexSafeClean(null);if(typeof pc.addTransceiver==='function'){var _origATr=pc.addTransceiver.bind(pc);pc.addTransceiver=function(trackOrKind){if(!window.__yex_killed&&C._dspEngaged&&trackOrKind&&typeof trackOrKind==='object'&&trackOrKind.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){try{return _origATr.apply(pc,[ct].concat([].slice.call(arguments,1)));}catch(_){}}}return _origATr.apply(pc,arguments);};}pc.addEventListener('connectionstatechange',function(){var st=pc.connectionState;if(st==='closed'||st==='failed'||st==='disconnected'){window.__yexRegSwitchAt=Date.now();if(st!=='disconnected')_yexSafeClean(pc);}else if(st==='connecting'||st==='connected'){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);}});pc.addEventListener('iceconnectionstatechange',function(){var ist=pc.iceConnectionState;if(ist==='connected'||ist==='completed'){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);}else if(ist==='failed'||ist==='closed'){_yexSafeClean(pc);}});pc.addEventListener('track',function(ev){window.__yexLastTrackPc=pc;try{onIncomingTrack(ev);}finally{window.__yexLastTrackPc=null;}});setTimeout(function(){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);},250);setTimeout(function(){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);},1100);
 pc.addEventListener('iceconnectionstatechange',function(){if(window.__yexForceAlive)return;window.__yexForceAlive=setInterval(function(){if(!document.hidden&&C.engineCtx&&C.engineCtx.state!=='running')C.engineCtx.resume().catch(function(){});},3500);});
 var origAddTrack=pc.addTrack.bind(pc);
 pc.addTrack=function(track){
 if(window.__yex_killed)return origAddTrack.apply(pc,arguments);
-if(track&&track.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){try{var exS=pc.getSenders&&pc.getSenders().find(function(s){return s.track===ct;});if(exS)return exS;return origAddTrack.apply(pc,[ct].concat([].slice.call(arguments,1)));}catch(e){}}}
+if(C._dspEngaged&&track&&track.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){try{var exS=pc.getSenders&&pc.getSenders().find(function(s){return s.track===ct;});if(exS)return exS;return origAddTrack.apply(pc,[ct].concat([].slice.call(arguments,1)));}catch(e){}}}
 return origAddTrack.apply(pc,arguments);
 };
 var origSLD=pc.setLocalDescription.bind(pc);
@@ -1328,7 +1355,7 @@ if(window.__landerHookUIMode!=='stealth-ui'&&window.RTCRtpSender&&window.RTCRtpS
 var origRT=window.RTCRtpSender.prototype.replaceTrack;window.__yexOrigRT=origRT;
 window.RTCRtpSender.prototype.replaceTrack=function(track){
 if(window.__yex_killed)return origRT.call(this,track);
-if(track&&track.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){ct.enabled=true;return origRT.call(this,ct);}}
+if(C._dspEngaged&&track&&track.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){ct.enabled=true;return origRT.call(this,ct);}}
 return origRT.call(this,track);
 };
 }
@@ -1336,10 +1363,38 @@ if(window.__landerHookUIMode!=='stealth-ui'&&navigator.mediaDevices&&navigator.m
 window.__yex_nativeGUM=nativeGUM;
 navigator.mediaDevices.getUserMedia=function(constraints){
 if(constraints&&constraints.audio){
-var live=C.processedStream&&C.processedStream.active&&C.processedStream.getAudioTracks().some(function(t){return t.readyState==='live';})&&C.engineCtx&&C.engineCtx.state!=='closed';
-if(live){P.micMuted=false;C._lastMuteState=false;try{C.processedStream.getAudioTracks().forEach(function(t){t.enabled=true;});}catch(_){}if(C.engineCtx.state!=='running')C.engineCtx.resume().catch(function(){});try{C.update();}catch(_){}if(window.__yexHealRegion)setTimeout(function(){window.__yexHealRegion(null);},180);return Promise.resolve(C.processedStream);}
-{constraints.audio={echoCancellation:false,noiseSuppression:false,autoGainControl:false};}
-return nativeGUM(constraints).catch(function(){return nativeGUM({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});}).catch(function(){return nativeGUM({audio:true});}).then(function(raw){return C.build(raw).then(function(proc){C.processedStream=proc;if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(proc);}catch(_){}}return proc;}).catch(function(e){yexErr('build',e);if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(raw);}catch(_){}}return raw;});});
+var wantDSP=C._needsFullDSP();
+var rCfg=window.__landerAudioRouteConfig||{};var wantNativeBT=Boolean(rCfg.bluetoothConnected===true&&rCfg.inputRoute!=='bluetoothHFP'&&rCfg.outputRoute!=='speaker'&&rCfg.outputRoute!=='receiver');var curIsNativeBT=Boolean(C._rawStream&&C._rawStream.__landerIsNativeMicStream);if(wantDSP&&C._dspEngaged&&wantNativeBT===curIsNativeBT){
+  var live=C.processedStream&&C.processedStream.active&&C.processedStream.getAudioTracks().some(function(t){return t.readyState==='live';})&&C.engineCtx&&C.engineCtx.state!=='closed';
+  if(live){P.micMuted=false;C._lastMuteState=false;try{C.processedStream.getAudioTracks().forEach(function(t){t.enabled=true;});}catch(_){}if(C.engineCtx.state!=='running')C.engineCtx.resume().catch(function(){});try{C.update();}catch(_){}if(window.__yexHealRegion)setTimeout(function(){window.__yexHealRegion(null);},180);return Promise.resolve(C.processedStream);}
+}
+return nativeGUM(constraints).catch(function(){return nativeGUM({audio:true});}).then(function(raw){
+  var isNativeBT=Boolean(raw&&raw.__landerIsNativeMicStream);
+  var needPipeline=wantDSP||isNativeBT;
+  // v10.5 RAW HARDWARE DIRECT PASSTHROUGH (fixes WebKit #247824 silence & Error 3002 on real iOS!):
+  // When Hook DSP is idle and NOT using Bluetooth A2DP Split, return the untouched hardware
+  // MediaStream directly to Discord with ZERO AudioContext and ZERO MediaStreamAudioDestinationNode!
+  if(!needPipeline){
+    C._dspEngaged=false;
+    C._isFastBus=false;
+    C._rawStream=raw;
+    C.processedStream=null;
+    C._outTrack=(raw&&raw.getAudioTracks&&raw.getAudioTracks()[0])||null;
+    window.BienNodes=null;
+    if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(raw,true);}catch(_){}}
+    return raw;
+  }
+  return C.build(raw,wantDSP).then(function(proc){
+    C.processedStream=proc;
+    if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(proc,false);}catch(_){}}
+    return proc;
+  }).catch(function(e){
+    yexErr('build',e);
+    C._dspEngaged=false;
+    if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(raw,true);}catch(_){}}
+    return raw;
+  });
+});
 }
 return nativeGUM(constraints).catch(function(){return nativeGUM(constraints);});
 };}
@@ -1734,7 +1789,24 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       },
       switchMicStream:function(newRawStream){
         try{
-          if(!newRawStream||typeof C!=="object"||!C||!C.engineCtx||!window.BienNodes)return false;
+          if(!newRawStream||typeof C!=="object"||!C)return false;
+          if(!C._dspEngaged||!C.engineCtx||!window.BienNodes){
+            C._rawStream=newRawStream;
+            if(newRawStream.__landerIsNativeMicStream||C._needsFullDSP()){
+              C.build(newRawStream,C._needsFullDSP()).then(function(proc){
+                C.processedStream=proc;
+                if(typeof window.__landerFinalizeAudioStream==="function"){try{window.__landerFinalizeAudioStream(proc,false);}catch(_){}}
+                var nt=proc&&proc.getAudioTracks&&proc.getAudioTracks()[0];
+                C._swapActiveSendersTrack(nt);
+              }).catch(function(){});
+            }else{
+              if(typeof window.__landerFinalizeAudioStream==="function"){try{window.__landerFinalizeAudioStream(newRawStream,true);}catch(_){}}
+              var rt=newRawStream.getAudioTracks&&newRawStream.getAudioTracks()[0];
+              C._outTrack=rt||null;
+              C._swapActiveSendersTrack(rt);
+            }
+            return true;
+          }
           var ctx=C.engineCtx;
           var b=window.BienNodes;
           var newSrc=(newRawStream.__landerIsNativeMicStream&&typeof window.__landerCreateNativeMicNode==="function")
