@@ -381,9 +381,13 @@ final class DiscordPreferences: ObservableObject {
         }
     }
 
+    private var isBatchUpdatingAudioRoute: Bool = false
+
     @Published var audioInputRoute: AudioInputRoute {
         didSet {
+            guard audioInputRoute != oldValue else { return }
             defaults.set(audioInputRoute.rawValue, forKey: Keys.audioInputRoute)
+            guard !isBatchUpdatingAudioRoute else { return }
             DiscordVoiceModule.shared.applyCurrentRoutePreferences()
             NotificationCenter.default.post(name: .discordAudioRouteDidChange, object: nil)
         }
@@ -391,12 +395,20 @@ final class DiscordPreferences: ObservableObject {
 
     @Published var audioOutputRoute: AudioOutputRoute {
         didSet {
+            guard audioOutputRoute != oldValue else { return }
             defaults.set(audioOutputRoute.rawValue, forKey: Keys.audioOutputRoute)
-            if audioOutputRoute == .speaker {
+            if audioOutputRoute == .speaker && !speakerRoutePreferred {
+                let prevBatch = isBatchUpdatingAudioRoute
+                isBatchUpdatingAudioRoute = true
                 speakerRoutePreferred = true
-            } else if audioOutputRoute == .receiver {
+                isBatchUpdatingAudioRoute = prevBatch
+            } else if audioOutputRoute == .receiver && speakerRoutePreferred {
+                let prevBatch = isBatchUpdatingAudioRoute
+                isBatchUpdatingAudioRoute = true
                 speakerRoutePreferred = false
+                isBatchUpdatingAudioRoute = prevBatch
             }
+            guard !isBatchUpdatingAudioRoute else { return }
             DiscordVoiceModule.shared.applyCurrentRoutePreferences()
             NotificationCenter.default.post(name: .discordAudioRouteDidChange, object: nil)
         }
@@ -528,7 +540,9 @@ final class DiscordPreferences: ObservableObject {
 
     @Published var speakerRoutePreferred: Bool {
         didSet {
+            guard speakerRoutePreferred != oldValue else { return }
             defaults.set(speakerRoutePreferred, forKey: Keys.speakerRoutePreferred)
+            guard !isBatchUpdatingAudioRoute else { return }
             DiscordVoiceModule.shared.applyCurrentRoutePreferences()
         }
     }
@@ -726,6 +740,16 @@ final class DiscordPreferences: ObservableObject {
             return "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":false,\"bitrateKbps\":510}"
         }
         return json
+    }
+
+    func applyBluetoothA2DPSplitPreset() {
+        let prevBatch = isBatchUpdatingAudioRoute
+        isBatchUpdatingAudioRoute = true
+        audioOutputRoute = .bluetoothA2DP
+        audioInputRoute = .builtInMic
+        isBatchUpdatingAudioRoute = prevBatch
+        DiscordVoiceModule.shared.applyCurrentRoutePreferences()
+        NotificationCenter.default.post(name: .discordAudioRouteDidChange, object: nil)
     }
 
     func resetDefaults() {

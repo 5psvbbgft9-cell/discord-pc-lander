@@ -177,6 +177,23 @@ final class DesktopWebController: ObservableObject {
 
     func forwardStealthHookMessage(_ jsonPayload: String) {
         guard let webView = containerView?.webView else { return }
+        if let data = jsonPayload.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (obj["action"] as? String) == "resetParams" {
+            webView.callAsyncJavaScript(
+                """
+                try { localStorage.removeItem('yex_params_v1'); } catch (_) {}
+                if (window.__landerHookBridge && window.__landerHookBridge.applyFromStealthUI) {
+                    window.__landerHookBridge.applyFromStealthUI(payload);
+                }
+                """,
+                arguments: ["payload": jsonPayload],
+                in: nil,
+                in: .page,
+                completionHandler: nil
+            )
+            return
+        }
         webView.callAsyncJavaScript(
             "if(window.__landerHookBridge&&window.__landerHookBridge.applyFromStealthUI){window.__landerHookBridge.applyFromStealthUI(payload);}",
             arguments: ["payload": jsonPayload],
@@ -743,38 +760,55 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let safeZoom = max(result.zoom, 0.02)
         let virtualWidth = Double(viewWidth) / safeZoom
         let virtualHeight = Double(viewHeight) / safeZoom
-        let remainingTransformScale: Double
+        let remainingCssScale: Double
 
-        // v10.5 ZERO-LAG + ZERO-JETSAM NATIVE WKWebView.pageZoom (STRICT 1:1 SCREEN BOUNDS!):
-        // Never inflate WKWebView.bounds beyond the physical screen (which caused 3.2x-4.6x GPU VRAM
-        // explosion, severe scroll/UI lag, and instant Jetsam crashes on iPhone 11 VC join in v10.3/v10.4).
-        // Apple Safari native C++ `webView.pageZoom` scales the entire Discord desktop monitor cleanly
-        // down to 0.20 (covering 100%, 1280p, 1600p Auto, 1920p Full HD, 2K, AND 4K!) at strict 1:1
-        // backing-store VRAM (~5.9 MB) with ZERO CSS `html { zoom }`, ZERO `body { transform }`,
-        // pixel-perfect Floating-UI popouts, full-screen Settings modal, and round/squircle server icons!
-        let minPageZoom = 0.20
-        let targetPageZoom = CGFloat(min(max(safeZoom, minPageZoom), 5.0))
-        remainingTransformScale = (safeZoom < minPageZoom - 0.001)
-            ? max(0.05, min(1.0, safeZoom / minPageZoom))
-            : 1.0
+        // v10.6 EDGE-TO-EDGE + ANTI-JETSAM HYBRID SCALE ARCHITECTURE:
+        // NEVER set WKWebView.pageZoom < 1.0 (which shrinks Discord into the top-left corner on iOS!).
+        // For zoom <= 100%, cap native bounds/CGAffineTransform scale at max(result.pageZoom, 0.55, areaMinScale)
+        // so the GPU backing store stays strictly <= ~18 MB VRAM, and pass any remaining scale (< 55%)
+        // to #app-mount edge-to-edge CSS transform scaling.
+        if result.zoom <= 1.001 {
+            let maxAreaPt2 = 1_050_000.0
+            let areaMinScale = sqrt((Double(viewWidth) * Double(viewHeight)) / maxAreaPt2)
+            let nativeScale = CGFloat(min(1.0, max(result.pageZoom, max(0.55, areaMinScale))))
+            remainingCssScale = max(0.02, min(1.0, result.zoom / Double(nativeScale)))
 
-        lastAppliedNativeScale = 1.0
-        webView.transform = .identity
-        webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
-        webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
-        if abs(webView.pageZoom - targetPageZoom) > 0.001 {
-            webView.pageZoom = targetPageZoom
+            if abs(webView.pageZoom - 1.0) > 0.001 {
+                webView.pageZoom = 1.0
+            }
+            webView.transform = .identity
+            webView.bounds = CGRect(
+                x: 0,
+                y: 0,
+                width: viewWidth / nativeScale,
+                height: viewHeight / nativeScale
+            )
+            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+            webView.transform = CGAffineTransform(scaleX: nativeScale, y: nativeScale)
+
+            lastAppliedNativeScale = nativeScale
+            webView.scrollView.isScrollEnabled = false
+            if webView.scrollView.contentOffset != .zero {
+                webView.scrollView.contentOffset = .zero
+            }
+            effectiveSafeDivisor = CGFloat(max(result.zoom, 0.02))
+        } else {
+            let targetPageZoom = CGFloat(min(result.zoom, 5.0))
+            lastAppliedNativeScale = 1.0
+            webView.transform = .identity
+            webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
+            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+            if abs(webView.pageZoom - targetPageZoom) > 0.001 {
+                webView.pageZoom = targetPageZoom
+            }
+            webView.scrollView.isScrollEnabled = true
+            effectiveSafeDivisor = targetPageZoom
+            remainingCssScale = 1.0
         }
-        let allowScroll = result.zoom > 1.001
-        webView.scrollView.isScrollEnabled = allowScroll
-        if !allowScroll && webView.scrollView.contentOffset != .zero {
-            webView.scrollView.contentOffset = .zero
-        }
-        effectiveSafeDivisor = CGFloat(safeZoom)
 
         if force || zoomChanged || widthChanged || heightChanged {
             let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
-                cssZoom: remainingTransformScale,
+                cssZoom: remainingCssScale,
                 virtualWidth: virtualWidth,
                 virtualHeight: virtualHeight,
                 allowScroll: result.allowScroll
@@ -805,7 +839,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 // MARK: - DesktopWebView
 
 struct DesktopWebView: UIViewRepresentable {
-    private static let sharedProcessPool = WKProcessPool()
+    static let sharedProcessPool = WKProcessPool()
 
     @ObservedObject var controller: DesktopWebController
     let scaleMode: ScaleMode
@@ -1209,20 +1243,26 @@ struct DesktopWebView: UIViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    URLCache.shared.removeAllCachedResponses()
-                    DiscordUpdaterModule.shared.releaseTransientMemory()
-                    DiscordVoiceModule.shared.clearSFXCache()
-                    DiscordRustBridge.shared.cacheClear()
-                    WKWebsiteDataStore.default().removeData(
-                        ofTypes: [WKWebsiteDataTypeMemoryCache],
-                        modifiedSince: Date(timeIntervalSince1970: 0)
-                    ) {}
-                    self.mainWebView?.evaluateJavaScript(
-                        DesktopIdentityScripts.relieveMemoryJS(),
-                        completionHandler: nil
-                    )
+                    self?.trimTransientMemory(includeWebMemory: true)
                 }
+            }
+        }
+
+        private func trimTransientMemory(includeWebMemory: Bool) {
+            URLCache.shared.removeAllCachedResponses()
+            DiscordUpdaterModule.shared.releaseTransientMemory()
+            DiscordVoiceModule.shared.clearSFXCache()
+            DiscordRustBridge.shared.cacheClear()
+            WKWebsiteDataStore.default().removeData(
+                ofTypes: [WKWebsiteDataTypeMemoryCache],
+                modifiedSince: Date(timeIntervalSince1970: 0)
+            ) {}
+            if includeWebMemory {
+                // DesktopIdentityScripts.relieveMemoryJS() invokes window.__landerTrimWebMemory()
+                mainWebView?.evaluateJavaScript(
+                    DesktopIdentityScripts.relieveMemoryJS(),
+                    completionHandler: nil
+                )
             }
         }
 
@@ -1571,6 +1611,8 @@ struct DesktopWebView: UIViewRepresentable {
             let prefs = DiscordPreferences.shared
             switch event {
             case "startNativeMic":
+                // Proactively trim transient native + web caches before spinning up native AVAudioEngine tap
+                trimTransientMemory(includeWebMemory: true)
                 DiscordVoiceModule.shared.startNativeMicCapture()
 
             case "stopNativeMic":
@@ -1583,9 +1625,8 @@ struct DesktopWebView: UIViewRepresentable {
                 )
 
             case "callStarted":
-                // Proactively free transient URL/SFX caches on VC join so WebRTC + Krisp WASM have max RAM headroom
-                URLCache.shared.removeAllCachedResponses()
-                DiscordVoiceModule.shared.clearSFXCache()
+                // Proactively free transient native/WebKit/JS caches on VC join so WebRTC + Krisp have max RAM headroom
+                trimTransientMemory(includeWebMemory: true)
                 DiscordVoiceModule.shared.beginCallAudio(
                     mode: prefs.callAudioMode,
                     speakerPreferred: prefs.speakerRoutePreferred
@@ -1919,13 +1960,7 @@ struct DesktopWebView: UIViewRepresentable {
             stopScreenShareCapture(sessionId: nil)
 
             // Shed transient caches immediately before recovery so Jetsam stays happy.
-            URLCache.shared.removeAllCachedResponses()
-            DiscordUpdaterModule.shared.releaseTransientMemory()
-            DiscordVoiceModule.shared.clearSFXCache()
-            WKWebsiteDataStore.default().removeData(
-                ofTypes: [WKWebsiteDataTypeMemoryCache],
-                modifiedSince: Date(timeIntervalSince1970: 0)
-            ) {}
+            trimTransientMemory(includeWebMemory: false)
 
             let targetURL = webView.url ?? lastStableURL ?? DiscordPreferences.shared.releaseChannel.appURL
 
@@ -2093,7 +2128,7 @@ struct DesktopWebView: UIViewRepresentable {
                 let prefs = DiscordPreferences.shared
                 let needsCustomSession = DiscordVoiceModule.shared.isBluetoothConnected
                     || prefs.audioOutputRoute != .auto
-                    || prefs.audioInputRoute != .builtInMic
+                    || prefs.audioInputRoute == .bluetoothHFP
                 if needsCustomSession && (type == .microphone || type == .cameraAndMicrophone) {
                     DiscordVoiceModule.shared.prepareAndBeginCallAudio(
                         mode: prefs.callAudioMode,

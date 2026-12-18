@@ -108,7 +108,10 @@ struct ContentView: View {
             }
 
             if preferences.showOverlayHUD && !controller.isLoading && controller.loadError == nil {
-                SecureStealthOverlay(passThroughTransparent: true) {
+                SecureStealthOverlay(
+                    passThroughTransparent: true,
+                    isProtected: preferences.streamProofMode
+                ) {
                     DiscordOverlayHUDView(
                         controller: controller,
                         onOpenControls: {
@@ -124,6 +127,7 @@ struct ContentView: View {
             if preferences.hookEnabled && preferences.hookVisible && !controller.isLoading && controller.loadError == nil {
                 SecureStealthOverlay(
                     passThroughTransparent: true,
+                    isProtected: preferences.streamProofMode,
                     clipAllHitsToRects: true,
                     externalRectBox: stealthHookRectBox
                 ) {
@@ -135,7 +139,10 @@ struct ContentView: View {
             }
 
             if preferences.showFloatingControlPill {
-                SecureStealthOverlay(passThroughTransparent: true) {
+                SecureStealthOverlay(
+                    passThroughTransparent: true,
+                    isProtected: preferences.streamProofMode
+                ) {
                     floatingControlPillOverlay
                 }
                 .ignoresSafeArea()
@@ -144,7 +151,10 @@ struct ContentView: View {
             }
 
             if showControls {
-                SecureStealthOverlay(passThroughTransparent: false) {
+                SecureStealthOverlay(
+                    passThroughTransparent: false,
+                    isProtected: preferences.streamProofMode
+                ) {
                     stealthControlCenterModal
                 }
                 .ignoresSafeArea()
@@ -180,7 +190,6 @@ struct ContentView: View {
             controller.pushHookStreamModeUpdate()
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordAudioRouteDidChange)) { _ in
-            DiscordVoiceModule.shared.applyCurrentRoutePreferences()
             controller.pushAudioRouteUpdate(switchLiveMic: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordSafeAreaPrefDidChange)) { _ in
@@ -698,10 +707,16 @@ private struct DesktopLaunchSplash: View {
                     .offset(y: isAnimating ? -3 : 3)
                     .opacity(isAnimating ? 0.96 : 0.78)
 
-                Text("INICIANDO...")
-                    .font(.system(size: 11, weight: .semibold))
-                    .tracking(1.6)
-                    .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
+                VStack(spacing: 6) {
+                    Text("INICIANDO...")
+                        .font(.system(size: 11, weight: .semibold))
+                        .tracking(1.6)
+                        .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
+
+                    Text("Discord PC · v10.6")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
+                }
             }
         }
         .onAppear {

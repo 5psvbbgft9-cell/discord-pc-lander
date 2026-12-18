@@ -20,6 +20,7 @@ struct StealthHookWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        config.processPool = DesktopWebView.sharedProcessPool
         config.preferences.isFraudulentWebsiteWarningEnabled = false
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
@@ -114,6 +115,31 @@ struct StealthHookWebView: UIViewRepresentable {
             self.controller = controller
             self.rectBox = rectBox
             super.init()
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+            let lower = url.absoluteString.lowercased()
+            if lower == "about:blank" || lower.hasPrefix("about:srcdoc") {
+                decisionHandler(.allow)
+                return
+            }
+            // ONLY allow initial loadHTMLString(_, baseURL: "https://discord.com/") while webView.url == nil.
+            // Cancel any reload or external/discord.com navigation so Reset (R) NEVER stacks a 2nd Discord app!
+            if navigationAction.navigationType == .other,
+               url.absoluteString == "https://discord.com/",
+               webView.url == nil {
+                decisionHandler(.allow)
+                return
+            }
+            decisionHandler(.cancel)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

@@ -84,7 +84,7 @@ struct ControlCenterSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                // MARK: Header v9.6 Stealth + Rust Core + WebRTC M159
+                // MARK: Header v10.6 Stealth + Rust Core + WebRTC M159
                 Section {
                     HStack(spacing: 12) {
                         ZStack {
@@ -101,7 +101,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.5 Stealth")
+                                Text("v10.6 Stealth")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -133,6 +133,22 @@ struct ControlCenterSheet: View {
                         Text("v\(rustStats.version) · \(rustStats.arch) · arRPC :\(rustStats.arrpcPort > 0 ? Int(rustStats.arrpcPort) : 6463)")
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundColor(discordGreen)
+                    }
+
+                    HStack {
+                        Label("Memoria Host en vivo", systemImage: "memorychip")
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.8))
+                        Spacer()
+                        Text(String(format: "%.0f MB", DiscordUtilsModule.shared.currentMemoryUsageMB()))
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(discordGreen)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(discordGreen.opacity(0.16))
+                            )
                     }
                 }
                 .listRowBackground(discordSurface)
@@ -619,19 +635,24 @@ struct ControlCenterSheet: View {
                         }
 
                         HStack(spacing: 8) {
+                            let isA2DPSplitPresetActive =
+                                preferences.audioOutputRoute == .bluetoothA2DP
+                                && preferences.audioInputRoute == .builtInMic
                             Button {
                                 DiscordUtilsModule.shared.triggerLightHaptic()
-                                voiceModule.reassertAudioRouteNow()
-                                controller.pushAudioRouteUpdate(switchLiveMic: true)
+                                preferences.applyBluetoothA2DPSplitPreset()
                             } label: {
-                                Label("Reaplicar Bluetooth Hi-Fi + Mic iPhone", systemImage: "headphones")
-                                    .font(.system(size: 12, weight: .semibold))
+                                Label("BT Audífonos (48kHz Stereo A2DP) + Mic iPhone", systemImage: "headphones")
+                                    .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundColor(.white)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 8)
+                                    .padding(.horizontal, 8)
                                     .background(
                                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(discordBlurple)
+                                            .fill(isA2DPSplitPresetActive ? discordGreen : discordBlurple)
                                     )
                             }
                             .buttonStyle(.plain)
@@ -900,7 +921,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v10.5")
+                    Text("Discord PC by lander v10.6")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
