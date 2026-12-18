@@ -2,7 +2,7 @@ use serde::Serialize;
 
 pub const MIN_ZOOM: f64 = 0.01; // 1%
 pub const MAX_ZOOM: f64 = 5.00; // 500%
-// ZERO-JETSAM 2K/4K ZOOM ARCHITECTURE (v10.1):
+// ZERO-JETSAM 2K/4K ZOOM ARCHITECTURE (v10.2):
 // For ALL zoom <= 1.0 (1280p, 1080p, 2K 2560px, 4K 3400px, down to 1%):
 // Keep WKWebView physical bounds 1:1 with the iPhone screen (page_zoom = 1.0) and apply exact
 // layout-level CSS zoom on <html> (css_zoom = zoom). WebKit allocates physical GPU IOSurface

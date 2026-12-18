@@ -40,6 +40,7 @@ final class DesktopWebController: ObservableObject {
 
     fileprivate weak var containerView: DesktopContainerView?
     fileprivate var pendingDeepLinkURL: URL?
+    private var zoomCommitDebounceTask: Task<Void, Never>?
 
     func reload() {
         loadError = nil
@@ -77,7 +78,47 @@ final class DesktopWebController: ObservableObject {
     }
 
     func applyZoom() {
+        zoomCommitDebounceTask?.cancel()
+        zoomCommitDebounceTask = nil
+        containerView?.clearZoomPreview()
         containerView?.applyLayoutAndZoom(force: true)
+    }
+
+    /// 60 FPS zero-reflow GPU preview while dragging zoom slider (no JS/DOM reflow during drag).
+    func previewZoomLive(_ targetZoom: Double) {
+        let clamped = min(max(targetZoom, 0.01), 5.00)
+        zoomCommitDebounceTask?.cancel()
+        zoomCommitDebounceTask = nil
+        currentZoom = clamped
+        if let container = containerView, container.bounds.width > 50, container.bounds.height > 50 {
+            effectiveDesktopWidth = max(64, Int(round(Double(container.bounds.width) / clamped)))
+            effectiveDesktopHeight = max(64, Int(round(Double(container.bounds.height) / clamped)))
+            container.previewZoomTransform(targetZoom: clamped)
+        }
+    }
+
+    /// Commits a single crisp CSS zoom + safe-area pass after slider release.
+    func commitZoom(_ targetZoom: Double) {
+        let clamped = min(max(targetZoom, 0.01), 5.00)
+        zoomCommitDebounceTask?.cancel()
+        zoomCommitDebounceTask = nil
+        let prefs = DiscordPreferences.shared
+        if prefs.scaleMode != .custom {
+            prefs.scaleMode = .custom
+        }
+        prefs.customZoom = clamped
+        containerView?.commitZoomNow(targetZoom: clamped)
+    }
+
+    /// Smooth instant GPU step + 160ms debounced crisp commit for rapid -5%/+5% taps.
+    func adjustZoomSmooth(delta: Double) {
+        let next = min(max(currentZoom + delta, 0.01), 5.00)
+        previewZoomLive(next)
+        zoomCommitDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            guard !Task.isCancelled else { return }
+            self?.commitZoom(next)
+        }
     }
 
     /// Sets customZoom so the virtual PC monitor width equals `targetPixels` (e.g., 1280, 1920, 2560, 3400)
@@ -92,10 +133,7 @@ final class DesktopWebController: ObservableObject {
             screenW = Double(max(bounds.width, 320))
         }
         let targetZoom = min(max(screenW / safeTarget, 0.01), 5.00)
-        let prefs = DiscordPreferences.shared
-        prefs.scaleMode = .custom
-        prefs.customZoom = targetZoom
-        applyZoom()
+        commitZoom(targetZoom)
     }
 
     func sendShortcut(key: String, ctrl: Bool = false, shift: Bool = false, alt: Bool = false) {
@@ -128,6 +166,12 @@ final class DesktopWebController: ObservableObject {
 
     func pushHookVisibilityUpdate() {
         let js = DesktopIdentityScripts.setHookUserVisibleJS(visible: false)
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func pushDesktopTitlebarUpdate() {
+        let visible = DiscordPreferences.shared.showDesktopTitlebar ? "true" : "false"
+        let js = "if(window.__landerSetShowWinControls){window.__landerSetShowWinControls(\(visible));}"
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
@@ -290,7 +334,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
     var scaleMode: ScaleMode = .auto {
         didSet {
-            if oldValue != scaleMode {
+            if oldValue != scaleMode && !isPreviewingZoom {
                 applyLayoutAndZoom(force: true)
             }
         }
@@ -298,7 +342,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
     var customZoom: Double = 0.65 {
         didSet {
-            if abs(oldValue - customZoom) > 0.001 && scaleMode == .custom {
+            if abs(oldValue - customZoom) > 0.001 && scaleMode == .custom && !isPreviewingZoom {
                 applyLayoutAndZoom(force: true)
             }
         }
@@ -315,7 +359,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
     private var lastAppliedSize: CGSize = .zero
     private var lastAppliedSafeArea: UIEdgeInsets = .zero
+    private var lastAppliedRespectSafeArea: Bool = true
     private var lastAppliedZoom: Double = -1
+    private var isPreviewingZoom: Bool = false
     private static var keyboardWindowsHidden: Bool = false
 
     init(webView: WKWebView) {
@@ -626,7 +672,44 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         return bounds.width > bounds.height
     }
 
+    func previewZoomTransform(targetZoom: Double) {
+        guard bounds.width > 50, bounds.height > 50 else { return }
+        isPreviewingZoom = true
+        let base = max(lastAppliedZoom > 0 ? lastAppliedZoom : 1.0, 0.02)
+        let ratio = CGFloat(min(max(targetZoom / base, 0.25), 4.0))
+        webView.transform = CGAffineTransform(scaleX: ratio, y: ratio)
+    }
+
+    func clearZoomPreview() {
+        isPreviewingZoom = false
+    }
+
+    func commitZoomNow(targetZoom: Double) {
+        isPreviewingZoom = true
+        scaleMode = .custom
+        customZoom = targetZoom
+        isPreviewingZoom = false
+        applyLayoutAndZoom(force: true)
+    }
+
+    private func effectiveSafeAreaInsets() -> UIEdgeInsets {
+        let containerSafe = safeAreaInsets
+        let respectHorizontal = DiscordPreferences.shared.respectHorizontalSafeArea
+        guard respectHorizontal else {
+            return UIEdgeInsets(top: containerSafe.top, left: 0, bottom: 0, right: 0)
+        }
+        let windowSafe = window?.safeAreaInsets ?? .zero
+        return UIEdgeInsets(
+            top: containerSafe.top,
+            left: max(containerSafe.left, windowSafe.left),
+            bottom: 0,
+            right: max(containerSafe.right, windowSafe.right)
+        )
+    }
+
     func applyLayoutAndZoom(force: Bool) {
+        if !force && isPreviewingZoom { return }
+        if force { isPreviewingZoom = false }
         let viewWidth = bounds.width
         let viewHeight = bounds.height
         guard viewWidth > 50, viewHeight > 50 else { return }
@@ -640,15 +723,18 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             customZoom: customZoom
         )
 
+        let effectiveSafe = effectiveSafeAreaInsets()
+        let respectSafe = DiscordPreferences.shared.respectHorizontalSafeArea
         let widthChanged = abs(viewWidth - lastAppliedSize.width) > 1.5
         let heightChanged = abs(viewHeight - lastAppliedSize.height) > 1.5
-        let safeChanged = safeAreaInsets != lastAppliedSafeArea
+        let safeChanged = effectiveSafe != lastAppliedSafeArea || respectSafe != lastAppliedRespectSafeArea
         let zoomChanged = abs(result.zoom - lastAppliedZoom) > 0.002
 
         guard force || widthChanged || heightChanged || safeChanged || zoomChanged else { return }
 
         lastAppliedSize = bounds.size
-        lastAppliedSafeArea = safeAreaInsets
+        lastAppliedSafeArea = effectiveSafe
+        lastAppliedRespectSafeArea = respectSafe
         lastAppliedZoom = result.zoom
 
         let effectiveSafeDivisor: CGFloat
@@ -692,10 +778,10 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
 
         if force || safeChanged || zoomChanged || widthChanged || heightChanged {
-            let topInset = safeAreaInsets.top / effectiveSafeDivisor
-            let bottomInset = safeAreaInsets.bottom / effectiveSafeDivisor
-            let leftInset = safeAreaInsets.left / effectiveSafeDivisor
-            let rightInset = safeAreaInsets.right / effectiveSafeDivisor
+            let topInset = effectiveSafe.top / effectiveSafeDivisor
+            let bottomInset = effectiveSafe.bottom / effectiveSafeDivisor
+            let leftInset = effectiveSafe.left / effectiveSafeDivisor
+            let rightInset = effectiveSafe.right / effectiveSafeDivisor
 
             let safeAreaJS = DesktopIdentityScripts.updateSafeAreaJS(
                 top: topInset,
@@ -940,12 +1026,7 @@ struct DesktopWebView: UIViewRepresentable {
         }
         container.onAdjustZoom = { delta in
             Task { @MainActor in
-                let prefs = DiscordPreferences.shared
-                let base = prefs.scaleMode == .custom ? prefs.customZoom : capturedController.currentZoom
-                let next = min(max(base + delta, 0.01), 5.00)
-                prefs.scaleMode = .custom
-                prefs.customZoom = next
-                capturedController.applyZoom()
+                capturedController.adjustZoomSmooth(delta: delta)
             }
         }
         container.onResetZoom = {
@@ -1237,11 +1318,10 @@ struct DesktopWebView: UIViewRepresentable {
                     }
 
                     if let image = snapshotImage {
-                        let includeCaptionBar = DiscordPreferences.shared.showDesktopTitlebar
                         let base64JPEG: String? = await withCheckedContinuation { continuation in
                             DispatchQueue.global(qos: .userInitiated).async {
                                 autoreleasepool {
-                                    if let data = image.jpegData(compressionQuality: 0.38), !data.isEmpty {
+                                    if let data = image.jpegData(compressionQuality: 0.42), !data.isEmpty {
                                         continuation.resume(returning: data.base64EncodedString())
                                     } else {
                                         continuation.resume(returning: nil)
@@ -1259,8 +1339,8 @@ struct DesktopWebView: UIViewRepresentable {
                             self.screenShareLastPushAt = CFAbsoluteTimeGetCurrent()
                             let dataURL = "data:image/jpeg;base64,\(b64)"
                             webView.callAsyncJavaScript(
-                                "if(window.__landerPushScreenFrame)window.__landerPushScreenFrame(sid,url,bar);",
-                                arguments: ["sid": sessionId, "url": dataURL, "bar": includeCaptionBar],
+                                "if(window.__landerPushScreenFrame)window.__landerPushScreenFrame(sid,url);",
+                                arguments: ["sid": sessionId, "url": dataURL],
                                 in: nil,
                                 in: .page,
                                 completionHandler: nil
@@ -1792,6 +1872,7 @@ struct DesktopWebView: UIViewRepresentable {
             controller.pushAudioRouteUpdate(switchLiveMic: false)
             controller.pushVoiceX10Update()
             controller.pushHookVisibilityUpdate()
+            controller.pushDesktopTitlebarUpdate()
             controller.pushHookStreamModeUpdate()
 
             if DiscordPreferences.shared.rpcEnabled {

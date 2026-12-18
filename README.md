@@ -1,4 +1,4 @@
-# Discord PC by lander — v10.1 (Equibop iOS Port)
+# Discord PC by lander — v10.2 (Equibop iOS Port)
 
 Cliente nativo de **Discord PC Original (Windows Desktop)** para iPhone (`com.lander.discordpc`), basado en la arquitectura open-source de **Equibop / Equicord**:
 
@@ -8,6 +8,11 @@ Cliente nativo de **Discord PC Original (Windows Desktop)** para iPhone (`com.la
 - **WebRTC.xcframework M159 ARM64** + audio de voz/videollamadas y segundo plano.
 - **Núcleo compilado en Rust ARM64 (`libdiscord_core_rs.a`)**: servidor local `arRPC` (`127.0.0.1:6463`), Krisp DSP, Zlib Gateway y verificación SHA-256.
 - **Zoom Libre 1%–500% desbloqueable** con botón flotante movible, barra rápida inline y centro de control (toque 3 dedos / doble toque 2 dedos / agitar).
+
+## Novedades v10.2
+- **Fix definitivo Micrófono Error 3002 (con y sin Bluetooth):** Eliminado el espía global de `GainNode(0)` que confundía la puerta interna de silencio/VAD de Discord con volumen 0% y bloqueaba el audio del micrófono en silencio permanente. En modo sin Bluetooth, `AVAudioSession` ahora usa `.default` sin reiniciar la ruta de voz ni pelear con `WKWebView`.
+- **Fix definitivo Zoom de lados e iconos de servidores:** Corrección de WebKit Bug 23113 para `<svg><foreignObject>` bajo CSS `zoom` (los iconos de servidores y avatares con máscara ya no se agrandan ni se cortan a los lados) y respeto real a los márgenes seguros horizontales del iPhone (con interruptor en el Centro de control).
+- **Barra de Zoom 60 FPS instantánea (sin congelamiento):** Arrastrar el deslizador de zoom ahora previsualiza por GPU a 60 FPS sin reflows del DOM y aplica un único reajuste nítido al soltar el dedo.
 
 ## Novedades v10.1
 

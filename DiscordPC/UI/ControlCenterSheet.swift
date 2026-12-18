@@ -39,6 +39,7 @@ struct ControlCenterSheet: View {
     @State private var rpcFeedback: String? = nil
     @State private var diskCacheSummaryText: String = ""
     @State private var rustStats: RustEngineStats = DiscordRustBridge.shared.engineStats()
+    @State private var draggingZoom: Double? = nil
 
     private let discordDarkBG = Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255)
     private let discordSurface = Color(red: 43 / 255, green: 45 / 255, blue: 49 / 255)
@@ -55,15 +56,12 @@ struct ControlCenterSheet: View {
     private var liveZoomBinding: Binding<Double> {
         Binding(
             get: {
-                preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom
+                draggingZoom ?? (preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom)
             },
             set: { newValue in
                 let clamped = min(max(newValue, 0.01), 5.00)
-                if preferences.scaleMode != .custom {
-                    preferences.scaleMode = .custom
-                }
-                preferences.customZoom = clamped
-                controller.applyZoom()
+                draggingZoom = clamped
+                controller.previewZoomLive(clamped)
             }
         )
     }
@@ -103,7 +101,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.1 Stealth")
+                                Text("v10.2 Stealth")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -157,10 +155,8 @@ struct ControlCenterSheet: View {
                         HStack(spacing: 10) {
                             Button {
                                 DiscordUtilsModule.shared.triggerLightHaptic()
-                                let next = min(max(liveZoomBinding.wrappedValue - 0.05, 0.01), 5.00)
-                                preferences.scaleMode = .custom
-                                preferences.customZoom = next
-                                controller.applyZoom()
+                                draggingZoom = nil
+                                controller.adjustZoomSmooth(delta: -0.05)
                             } label: {
                                 Text("-5%")
                                     .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -171,15 +167,19 @@ struct ControlCenterSheet: View {
                             }
                             .buttonStyle(.plain)
 
-                            Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01)
-                                .tint(discordBlurple)
+                            Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01) { editing in
+                                if !editing {
+                                    let finalZoom = draggingZoom ?? liveZoomBinding.wrappedValue
+                                    draggingZoom = nil
+                                    controller.commitZoom(finalZoom)
+                                }
+                            }
+                            .tint(discordBlurple)
 
                             Button {
                                 DiscordUtilsModule.shared.triggerLightHaptic()
-                                let next = min(max(liveZoomBinding.wrappedValue + 0.05, 0.01), 5.00)
-                                preferences.scaleMode = .custom
-                                preferences.customZoom = next
-                                controller.applyZoom()
+                                draggingZoom = nil
+                                controller.adjustZoomSmooth(delta: 0.05)
                             } label: {
                                 Text("+5%")
                                     .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -197,6 +197,7 @@ struct ControlCenterSheet: View {
                                     && abs(controller.effectiveDesktopWidth - Int(preset.width)) < 90
                                 Button {
                                     DiscordUtilsModule.shared.triggerLightHaptic()
+                                    draggingZoom = nil
                                     controller.setTargetVirtualResolution(widthPixels: preset.width)
                                 } label: {
                                     VStack(spacing: 2) {
@@ -219,6 +220,7 @@ struct ControlCenterSheet: View {
 
                             Button {
                                 DiscordUtilsModule.shared.triggerLightHaptic()
+                                draggingZoom = nil
                                 preferences.scaleMode = .auto
                                 controller.applyZoom()
                             } label: {
@@ -247,9 +249,8 @@ struct ControlCenterSheet: View {
                                         && Int(round(preferences.customZoom * 100)) == pct
                                     Button {
                                         DiscordUtilsModule.shared.triggerLightHaptic()
-                                        preferences.scaleMode = .custom
-                                        preferences.customZoom = Double(pct) / 100.0
-                                        controller.applyZoom()
+                                        draggingZoom = nil
+                                        controller.commitZoom(Double(pct) / 100.0)
                                     } label: {
                                         Text("\(pct)%")
                                             .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -282,6 +283,9 @@ struct ControlCenterSheet: View {
                         }
                     }
                     .padding(.vertical, 2)
+
+                    Toggle("Respetar márgenes seguros laterales (notch)", isOn: $preferences.respectHorizontalSafeArea)
+                        .tint(discordBlurple)
                 } header: {
                     Text("Zoom PC (1% – 500%)")
                 } footer: {
@@ -896,7 +900,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v10.1")
+                    Text("Discord PC by lander v10.2")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
@@ -926,6 +930,12 @@ struct ControlCenterSheet: View {
         }
         .preferredColorScheme(.dark)
         .tint(discordBlurple)
+        .onDisappear {
+            if let pending = draggingZoom {
+                draggingZoom = nil
+                controller.commitZoom(pending)
+            }
+        }
         .onAppear {
             diskCacheSummaryText = equicordManager.diskCacheSummary()
             rustStats = DiscordRustBridge.shared.engineStats()

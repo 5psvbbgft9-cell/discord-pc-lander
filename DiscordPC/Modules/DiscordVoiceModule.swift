@@ -110,7 +110,7 @@ final class DiscordVoiceModule: ObservableObject {
                 displayName: "Voice Modules x10b + Audio A2DP",
                 windowsBinary: "discord_voice.node (x10b)",
                 iosFramework: "AVAudioSession A2DP Split + Opus 510k Stereo + WebRTC M159",
-                version: "x10b (10.1.0)",
+                version: "x10b (10.2.0)",
                 status: status,
                 detail: detail
             )
@@ -177,8 +177,15 @@ final class DiscordVoiceModule: ObservableObject {
         activeMode = mode
         activeSpeakerPreferred = speakerPreferred
         isCallActive = true
-        applyCallSession(mode: mode, speakerPreferred: speakerPreferred, allowForceCycle: true)
-        schedulePostStartRouteGuard()
+        let session = AVAudioSession.sharedInstance()
+        let btPresent = hasBluetoothAvailable(session: session)
+            || DiscordPreferences.shared.audioOutputRoute == .bluetoothA2DP
+        // Without Bluetooth, NEVER force-cycle AVAudioSession (.setActive(false)) or run aggressive
+        // route guards that fight WKWebView's GPUProcess VoiceIO mic capture!
+        applyCallSession(mode: mode, speakerPreferred: speakerPreferred, allowForceCycle: btPresent)
+        if btPresent {
+            schedulePostStartRouteGuard()
+        }
         syncRegistryStatus()
     }
 
@@ -534,13 +541,16 @@ final class DiscordVoiceModule: ObservableObject {
         let sessionMode: AVAudioSession.Mode
         var options: AVAudioSession.CategoryOptions = [.mixWithOthers]
 
+        // Use .default (Apple's zero-conflict WKWebView GPUProcess mode) for WebKit getUserMedia calls;
+        // .measurement is reserved for native mic level test so CoreAudio never silences WebKit capture.
+        let allowMeasurement = useRawMeasurement && isMicTestActive
         if prefs.audioOutputRoute == .speaker {
-            sessionMode = useRawMeasurement ? .measurement : .default
+            sessionMode = allowMeasurement ? .measurement : .default
             options.insert(.defaultToSpeaker)
         } else if prefs.audioOutputRoute == .receiver {
-            sessionMode = useRawMeasurement ? .measurement : .voiceChat
+            sessionMode = allowMeasurement ? .measurement : .voiceChat
         } else if prefs.audioInputRoute == .bluetoothHFP {
-            sessionMode = useRawMeasurement ? .measurement : .voiceChat
+            sessionMode = allowMeasurement ? .measurement : .voiceChat
             options.insert(.allowBluetooth)
             options.insert(.allowBluetoothA2DP)
         } else if wantsA2DPSplit {
@@ -550,7 +560,7 @@ final class DiscordVoiceModule: ObservableObject {
             sessionMode = .default
             options.insert(.allowBluetoothA2DP)
         } else {
-            sessionMode = useRawMeasurement ? .measurement : .default
+            sessionMode = allowMeasurement ? .measurement : .default
             options.insert(.allowBluetoothA2DP)
             if speakerPreferred && !btAvailable && !hasExternalAudioRoute(session: session) {
                 options.insert(.defaultToSpeaker)

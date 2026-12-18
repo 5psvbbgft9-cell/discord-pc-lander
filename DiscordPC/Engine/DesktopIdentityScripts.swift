@@ -681,94 +681,15 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             };
 
-            // Direct Discord Local-Mic GainNode Spy:
-            // Discord Web's WebRTCInput applies "Volumen de entrada" (0%..200%) directly onto a GainNode
-            // fed by its mic MediaStreamAudioSourceNode. Spying on that GainNode mirrors Discord's live
-            // input volume 1:1 with zero delay (0% = true digital silence).
-            try {
-                const AudioCtxCtor = window.AudioContext || window.webkitAudioContext;
-                if (AudioCtxCtor && AudioCtxCtor.prototype && !AudioCtxCtor.prototype.__landerVolSpyInstalled) {
-                    AudioCtxCtor.prototype.__landerVolSpyInstalled = true;
-                    const localMicNodes = new WeakSet();
-                    const spiedGainNodes = new WeakSet();
-
-                    function attachGainParamSpy(gainNode) {
-                        if (!gainNode || !gainNode.gain || spiedGainNodes.has(gainNode)) return;
-                        spiedGainNodes.add(gainNode);
-                        const param = gainNode.gain;
-                        const proto = Object.getPrototypeOf(param);
-                        const valDesc = proto && Object.getOwnPropertyDescriptor(proto, "value");
-                        if (valDesc && valDesc.set && valDesc.get) {
-                            try {
-                                Object.defineProperty(param, "value", {
-                                    configurable: true,
-                                    get() {
-                                        return valDesc.get.call(this);
-                                    },
-                                    set(v) {
-                                        valDesc.set.call(this, v);
-                                        if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 2.5) {
-                                            window.__landerSetDiscordInputVol(v);
-                                        }
-                                    }
-                                });
-                            } catch (_) {}
-                        }
-                        for (const mName of ["setValueAtTime", "setTargetAtTime", "linearRampToValueAtTime"]) {
-                            const origM = param[mName];
-                            if (typeof origM === "function") {
-                                param[mName] = function (v) {
-                                    if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 2.5) {
-                                        window.__landerSetDiscordInputVol(v);
-                                    }
-                                    return origM.apply(this, arguments);
-                                };
-                            }
-                        }
-                    }
-
-                    const origCreateMSS = AudioCtxCtor.prototype.createMediaStreamSource;
-                    if (typeof origCreateMSS === "function") {
-                        AudioCtxCtor.prototype.createMediaStreamSource = function (stream) {
-                            const srcNode = origCreateMSS.apply(this, arguments);
-                            try {
-                                if (!this.__yexEngineCtx && !this.__landerX10Ctx && !this.__landerNativeMicCtx && stream) {
-                                    const tracks = typeof stream.getAudioTracks === "function" ? stream.getAudioTracks() : [];
-                                    const isLocal = Boolean(stream.__landerIsLocalMic) || tracks.some((t) => t && t.__landerIsLocalMic);
-                                    if (isLocal) {
-                                        localMicNodes.add(srcNode);
-                                    }
-                                }
-                            } catch (_) {}
-                            return srcNode;
-                        };
-                    }
-
-                    if (typeof AudioNode !== "undefined" && AudioNode.prototype && typeof AudioNode.prototype.connect === "function") {
-                        const origConnect = AudioNode.prototype.connect;
-                        AudioNode.prototype.connect = function (dest) {
-                            try {
-                                if (localMicNodes.has(this) && dest && dest.context && !dest.context.__yexEngineCtx && !dest.context.__landerX10Ctx && !dest.context.__landerNativeMicCtx) {
-                                    if (dest.gain && typeof GainNode !== "undefined" && dest instanceof GainNode) {
-                                        attachGainParamSpy(dest);
-                                        if (typeof dest.gain.value === "number" && dest.gain.value >= 0 && dest.gain.value <= 2.5) {
-                                            window.__landerSetDiscordInputVol(dest.gain.value);
-                                        }
-                                    } else {
-                                        localMicNodes.add(dest);
-                                    }
-                                }
-                            } catch (_) {}
-                            return origConnect.apply(this, arguments);
-                        };
-                    }
-                }
-            } catch (_) {}
-
+            // NOTE (v10.2): NEVER spy on Discord's internal AudioContext GainNodes!
+            // Discord connects local mic MediaStreamSource to internal VAD-gate / keepalive / mute GainNodes
+            // whose gain starts at 0. Mirroring those 0-gain nodes back into C.discordInputVolGain created a
+            // permanent silence deadlock (Discord Error: 3002). Input Volume is now synced EXCLUSIVELY from
+            // MediaEngineStore (user changes) and the real "Volumen de entrada" DOM slider.
             try {
                 const initEngine = parseDiscordMediaEngineVolume(window.localStorage && window.localStorage.getItem("MediaEngineStore"));
-                if (initEngine && typeof initEngine.rawVol === "number") {
-                    currentDiscordInputVol = Math.max(0.0, Math.min(2.0, initEngine.rawVol / 100.0));
+                if (initEngine && typeof initEngine.rawVol === "number" && initEngine.rawVol > 0) {
+                    currentDiscordInputVol = Math.max(0.05, Math.min(2.0, initEngine.rawVol / 100.0));
                 }
             } catch (_) {}
             window.__landerDiscordInputVol = currentDiscordInputVol;
@@ -1795,7 +1716,7 @@ enum DesktopIdentityScripts {
                     });
                 }
 
-                window.__landerPushScreenFrame = function (sessionId, dataUrl, showTitlebar) {
+                window.__landerPushScreenFrame = function (sessionId, dataUrl) {
                     const session = activeScreenSessions.get(String(sessionId));
                     if (!session || !session.active) return;
                     if (!dataUrl || typeof dataUrl !== "string") {
@@ -1808,58 +1729,28 @@ enum DesktopIdentityScripts {
                         if (!session.active) return;
                         try {
                             const ctx = session.ctx;
-                            const cw = session.canvas.width;
-                            const ch = session.canvas.height;
-                            const iw = img.naturalWidth || img.width || cw;
-                            const ih = img.naturalHeight || img.height || ch;
+                            const iw = img.naturalWidth || img.width || session.canvas.width;
+                            const ih = img.naturalHeight || img.height || session.canvas.height;
 
-                            if (iw > 0 && ih > 0) {
-                                const imgLandscape = iw >= ih;
-                                const canvasLandscape = cw >= ch;
-                                if (imgLandscape !== canvasLandscape) {
-                                    session.canvas.width = ch;
-                                    session.canvas.height = cw;
-                                }
+                            // Exact edge-to-edge 1:1 aspect match (ZERO top/bottom/side letterbox borders
+                            // and ZERO fake double titlebar — Discord's integrated titlebar is captured live!)
+                            let tw = iw;
+                            let th = ih;
+                            const maxDim = 854;
+                            if (tw > maxDim || th > maxDim) {
+                                const ratio = maxDim / Math.max(tw, th);
+                                tw = Math.round(tw * ratio);
+                                th = Math.round(th * ratio);
+                            }
+                            tw = Math.max(240, tw - (tw % 2));
+                            th = Math.max(240, th - (th % 2));
+
+                            if (session.canvas.width !== tw || session.canvas.height !== th) {
+                                session.canvas.width = tw;
+                                session.canvas.height = th;
                             }
 
-                            const tw = session.canvas.width;
-                            const th = session.canvas.height;
-                            const barH = showTitlebar !== false ? 22 : 0;
-                            ctx.fillStyle = "#1e1f22";
-                            ctx.fillRect(0, 0, tw, th);
-
-                            // Draw crisp Windows 11 Discord PC caption bar (— □ ×) with zero extra Swift bitmap RAM
-                            if (barH > 0) {
-                                ctx.fillStyle = "#121316";
-                                ctx.fillRect(0, 0, tw, barH);
-                                ctx.fillStyle = "rgba(255,255,255,0.05)";
-                                ctx.fillRect(0, barH - 1, tw, 1);
-                                ctx.strokeStyle = "#b5bac1";
-                                ctx.fillStyle = "#b5bac1";
-                                ctx.lineWidth = 1.1;
-                                const btnW = 34;
-                                const midY = barH * 0.5;
-                                const rightEdge = tw - 6;
-                                const cx = rightEdge - btnW * 0.5;
-                                ctx.beginPath();
-                                ctx.moveTo(cx - 4.2, midY - 4.2);
-                                ctx.lineTo(cx + 4.2, midY + 4.2);
-                                ctx.moveTo(cx + 4.2, midY - 4.2);
-                                ctx.lineTo(cx - 4.2, midY + 4.2);
-                                ctx.stroke();
-                                const mx = rightEdge - btnW * 1.5;
-                                ctx.strokeRect(mx - 4.2, midY - 4.2, 8.4, 8.4);
-                                const nx = rightEdge - btnW * 2.5;
-                                ctx.fillRect(nx - 5, midY - 0.55, 10, 1.1);
-                            }
-
-                            const availH = Math.max(1, th - barH);
-                            const scale = Math.min(tw / iw, availH / ih);
-                            const dw = Math.round(iw * scale);
-                            const dh = Math.round(ih * scale);
-                            const dx = Math.floor((tw - dw) * 0.5);
-                            const dy = barH + Math.floor((availH - dh) * 0.5);
-                            ctx.drawImage(img, dx, dy, dw, dh);
+                            ctx.drawImage(img, 0, 0, tw, th);
                             session.lastFrameAt = Date.now();
                         } catch (_) {}
                         postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: String(sessionId) });
@@ -1876,16 +1767,15 @@ enum DesktopIdentityScripts {
                     for (const existingId of Array.from(activeScreenSessions.keys())) {
                         stopScreenSession(existingId);
                     }
-
-                    const vw = Math.max(320, window.innerWidth || 960);
-                    const vh = Math.max(320, window.innerHeight || 540);
+                    const vw = Math.max(320, window.innerWidth || 896);
+                    const vh = Math.max(240, window.innerHeight || 414);
                     const isLandscape = vw >= vh;
                     const aspect = vw / vh;
-                    // Memory-safe Go Live canvas dimensions (-70% WebContent RAM vs 1280x960@30fps)
-                    let width = isLandscape ? 854 : Math.max(432, Math.round(640 * aspect));
-                    let height = isLandscape ? Math.max(432, Math.round(854 / aspect)) : 768;
-                    width = Math.max(320, Math.min(960, width - (width % 2)));
-                    height = Math.max(320, Math.min(864, height - (height % 2)));
+                    // Memory-safe Go Live canvas matching exact iPhone aspect ratio (zero bottom/side borders!)
+                    let width = isLandscape ? 854 : Math.max(240, Math.round(768 * aspect));
+                    let height = isLandscape ? Math.max(240, Math.round(854 / aspect)) : 768;
+                    width = Math.max(240, Math.min(854, width - (width % 2)));
+                    height = Math.max(240, Math.min(854, height - (height % 2)));
 
                     const canvas = document.createElement("canvas");
                     canvas.width = width;
@@ -3000,6 +2890,139 @@ enum DesktopIdentityScripts {
                     }, 12000);
                 }
 
+                // Authentic Windows Discord PC inline window buttons (— □ ×) integrated directly
+                // inside Discord's own top titlebar trailing row so they scale 1:1 with Discord zoom
+                // and look identical to real Windows Discord PC (zero detached double bar).
+                let showWinControls = true;
+                let winControlsStyleMounted = false;
+
+                function ensureWinControlsStyle() {
+                    if (winControlsStyleMounted && document.getElementById("lander-win-controls-css")) return;
+                    const st = document.createElement("style");
+                    st.id = "lander-win-controls-css";
+                    st.textContent = [
+                        "#lander-win-controls {",
+                        "  display: inline-flex !important;",
+                        "  align-items: center !important;",
+                        "  height: 100% !important;",
+                        "  margin-left: 4px !important;",
+                        "  flex-shrink: 0 !important;",
+                        "  -webkit-app-region: no-drag !important;",
+                        "}",
+                        "#lander-win-controls.lander-hidden {",
+                        "  display: none !important;",
+                        "}",
+                        "#lander-win-controls .lander-win-sep {",
+                        "  width: 1px;",
+                        "  height: 14px;",
+                        "  background: rgba(255, 255, 255, 0.08);",
+                        "  margin: 0 4px 0 2px;",
+                        "  flex-shrink: 0;",
+                        "}",
+                        "#lander-win-controls .lander-win-btn {",
+                        "  appearance: none;",
+                        "  border: 0;",
+                        "  background: transparent;",
+                        "  color: var(--interactive-normal, #b5bac1);",
+                        "  width: 30px;",
+                        "  height: 100%;",
+                        "  min-height: 24px;",
+                        "  padding: 0;",
+                        "  margin: 0;",
+                        "  display: inline-flex;",
+                        "  align-items: center;",
+                        "  justify-content: center;",
+                        "  cursor: pointer;",
+                        "  border-radius: 0;",
+                        "  transition: background-color 0.1s ease, color 0.1s ease;",
+                        "}",
+                        "#lander-win-controls .lander-win-btn:hover,",
+                        "#lander-win-controls .lander-win-btn:active {",
+                        "  background: rgba(255, 255, 255, 0.09);",
+                        "  color: #ffffff;",
+                        "}",
+                        "#lander-win-controls .lander-win-btn.lander-win-close:hover,",
+                        "#lander-win-controls .lander-win-btn.lander-win-close:active {",
+                        "  background: #da373c;",
+                        "  color: #ffffff;",
+                        "}"
+                    ].join("\n");
+                    (document.head || document.documentElement).appendChild(st);
+                    winControlsStyleMounted = true;
+                }
+
+                function findDiscordTopBarTrailing() {
+                    const candidates = document.querySelectorAll("[class*='bar_'] > [class*='trailing_'], [class*='titleBar_'] > [class*='trailing_']");
+                    for (const el of candidates) {
+                        if (!el || el.id === "lander-win-controls") continue;
+                        const oh = el.offsetHeight || 0;
+                        const rect = el.getBoundingClientRect();
+                        if (oh >= 16 && oh <= 64 && rect.top >= -4 && rect.top <= 48 && (el.offsetWidth || rect.width) > 4) {
+                            return el;
+                        }
+                    }
+                    return null;
+                }
+
+                function mountWinControlsIfNeeded() {
+                    try {
+                        ensureWinControlsStyle();
+                        let box = document.getElementById("lander-win-controls");
+                        const trailing = findDiscordTopBarTrailing();
+                        if (!trailing) return;
+                        if (!box) {
+                            box = document.createElement("div");
+                            box.id = "lander-win-controls";
+                            box.setAttribute("aria-label", "Window Controls");
+                            box.innerHTML =
+                                '<span class="lander-win-sep" aria-hidden="true"></span>' +
+                                '<button type="button" class="lander-win-btn" data-win-act="min" aria-label="Minimize">' +
+                                  '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M1 5.5H9" stroke="currentColor" stroke-width="1.15" stroke-linecap="square"/></svg>' +
+                                '</button>' +
+                                '<button type="button" class="lander-win-btn" data-win-act="max" aria-label="Maximize">' +
+                                  '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="1.5" y="1.5" width="7" height="7" stroke="currentColor" stroke-width="1.1"/></svg>' +
+                                '</button>' +
+                                '<button type="button" class="lander-win-btn lander-win-close" data-win-act="close" aria-label="Close">' +
+                                  '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5" stroke="currentColor" stroke-width="1.15" stroke-linecap="square"/></svg>' +
+                                '</button>';
+                        }
+                        box.classList.toggle("lander-hidden", !showWinControls);
+                        if (box.parentElement !== trailing || trailing.lastElementChild !== box) {
+                            trailing.appendChild(box);
+                        }
+                    } catch (_) {}
+                }
+
+                window.__landerSetShowWinControls = function (visible) {
+                    showWinControls = Boolean(visible);
+                    const box = document.getElementById("lander-win-controls");
+                    if (box) {
+                        box.classList.toggle("lander-hidden", !showWinControls);
+                    }
+                    if (showWinControls) {
+                        mountWinControlsIfNeeded();
+                    }
+                };
+
+                mountWinControlsIfNeeded();
+                let winCtrlTimer = null;
+                const winCtrlObserver = new MutationObserver(() => {
+                    if (winCtrlTimer !== null) return;
+                    winCtrlTimer = setTimeout(() => {
+                        winCtrlTimer = null;
+                        if (!document.getElementById("lander-win-controls")) {
+                            mountWinControlsIfNeeded();
+                        }
+                    }, 350);
+                });
+                const winCtrlTarget = document.getElementById("app-mount") || document.body || document.documentElement;
+                if (winCtrlTarget) {
+                    winCtrlObserver.observe(winCtrlTarget, { childList: true, subtree: true });
+                }
+                setInterval(() => {
+                    if (!document.hidden) mountWinControlsIfNeeded();
+                }, 2500);
+
                 // Safety disconnect for appReadyObserver in case page stays minimal
                 setTimeout(() => {
                     if (appReadyObserver) {
@@ -3088,7 +3111,11 @@ enum DesktopIdentityScripts {
                     "html { zoom: \(z) !important; width: \(vw)px !important; height: \(vh)px !important; max-width: \(vw)px !important; max-height: \(vh)px !important; overflow: hidden !important; -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }" +
                     "body, #app-mount { width: \(vw)px !important; height: \(vh)px !important; min-width: \(vw)px !important; min-height: \(vh)px !important; max-width: \(vw)px !important; max-height: \(vh)px !important; overflow: hidden !important; transform: none !important; -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }" +
                     "[class*='layerContainer_'] { width: \(vw)px !important; height: \(vh)px !important; }" +
-                    "#app-mount * { -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }";
+                    "[class*='app_'], [class*='appMount_'], [class*='layers_'], [class*='layer_'], [class*='base_'] { max-width: none !important; }" +
+                    "#app-mount * { -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }" +
+                    // iOS WebKit Bug 23113 fix: WKWebView resets CSS zoom inside SVG <foreignObject>,
+                    // which blew up Discord left-rail server icons & status-masked avatars to 100%.
+                    "@supports (-webkit-touch-callout: none) { svg foreignObject > * { transform: scale(\(z)) !important; transform-origin: 0 0 !important; } }";
             } else {
                 window.__landerVirtualWidth = 0;
                 window.__landerVirtualHeight = 0;

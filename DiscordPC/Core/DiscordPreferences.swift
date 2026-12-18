@@ -10,6 +10,8 @@ extension Notification.Name {
     static let discordHookVisibilityDidChange = Notification.Name("DiscordPC.hookVisibilityDidChange")
     static let discordStreamModeDidChange = Notification.Name("DiscordPC.streamModeDidChange")
     static let discordAudioRouteDidChange = Notification.Name("DiscordPC.audioRouteDidChange")
+    static let discordSafeAreaPrefDidChange = Notification.Name("DiscordPC.safeAreaPrefDidChange")
+    static let discordTitlebarPrefDidChange = Notification.Name("DiscordPC.titlebarPrefDidChange")
 }
 
 enum DiscordReleaseChannel: String, CaseIterable, Identifiable {
@@ -288,6 +290,7 @@ final class DiscordPreferences: ObservableObject {
         static let hookNativeStealthUI = "v97.hookNativeStealthUI"
         static let streamProofMode = "v96.streamProofMode"
         static let hideKeyboardWhileRecording = "v96.hideKeyboardWhileRecording"
+        static let respectHorizontalSafeArea = "v102.respectHorizontalSafeArea"
         static let migratedV90Equibop = "v90.migratedEquibopDefaults"
         static let migratedV93CleanPill = "v93.migratedCleanPill"
         static let migratedV94VoiceX10 = "v94.migratedVoiceX10"
@@ -319,6 +322,13 @@ final class DiscordPreferences: ObservableObject {
         }
     }
 
+    @Published var respectHorizontalSafeArea: Bool {
+        didSet {
+            defaults.set(respectHorizontalSafeArea, forKey: Keys.respectHorizontalSafeArea)
+            NotificationCenter.default.post(name: .discordSafeAreaPrefDidChange, object: nil)
+        }
+    }
+
     @Published var orientationMode: OrientationMode {
         didSet {
             defaults.set(orientationMode.rawValue, forKey: Keys.orientationMode)
@@ -341,6 +351,7 @@ final class DiscordPreferences: ObservableObject {
     @Published var showDesktopTitlebar: Bool {
         didSet {
             defaults.set(showDesktopTitlebar, forKey: Keys.showDesktopTitlebar)
+            NotificationCenter.default.post(name: .discordTitlebarPrefDidChange, object: nil)
         }
     }
 
@@ -583,6 +594,7 @@ final class DiscordPreferences: ObservableObject {
         let needsV96Migration = !defaults.bool(forKey: Keys.migratedV96StealthClean)
         let needsV97Migration = !defaults.bool(forKey: Keys.migratedV97TrueModulesAndBT)
 
+        self.respectHorizontalSafeArea = defaults.object(forKey: Keys.respectHorizontalSafeArea) as? Bool ?? false
         self.fullDesktopNativeShim = defaults.object(forKey: Keys.fullDesktopNativeShim) as? Bool ?? true
         if needsV9Migration {
             self.equicordEnabled = true
@@ -720,6 +732,7 @@ final class DiscordPreferences: ObservableObject {
         releaseChannel = .stable
         scaleMode = .auto
         customZoom = 0.65
+        respectHorizontalSafeArea = false
         orientationMode = .auto
         fullDesktopNativeShim = true
         equicordEnabled = true

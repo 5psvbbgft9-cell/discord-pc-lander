@@ -12,6 +12,7 @@ struct ContentView: View {
     @GestureState private var pillDragDelta: CGSize = .zero
     @State private var modalDragOffset: CGFloat = 0
     @State private var stealthHookRectBox = StealthRectBox()
+    @State private var draggingQuickZoom: Double? = nil
 
     private let discordDarkBG = Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255)
     private let discordSurface = Color(red: 43 / 255, green: 45 / 255, blue: 49 / 255)
@@ -49,15 +50,12 @@ struct ContentView: View {
     private var liveZoomBinding: Binding<Double> {
         Binding(
             get: {
-                preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom
+                draggingQuickZoom ?? (preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom)
             },
             set: { newValue in
                 let clamped = min(max(newValue, 0.01), 5.00)
-                if preferences.scaleMode != .custom {
-                    preferences.scaleMode = .custom
-                }
-                preferences.customZoom = clamped
-                controller.applyZoom()
+                draggingQuickZoom = clamped
+                controller.previewZoomLive(clamped)
             }
         )
     }
@@ -67,11 +65,6 @@ struct ContentView: View {
             discordDarkBG.ignoresSafeArea()
 
             VStack(spacing: 0) {
-                if preferences.showDesktopTitlebar {
-                    windowsDesktopTitlebar
-                        .ignoresSafeArea(.container, edges: .horizontal)
-                }
-
                 DesktopWebView(
                     controller: controller,
                     scaleMode: preferences.scaleMode,
@@ -190,6 +183,12 @@ struct ContentView: View {
             DiscordVoiceModule.shared.applyCurrentRoutePreferences()
             controller.pushAudioRouteUpdate(switchLiveMic: true)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .discordSafeAreaPrefDidChange)) { _ in
+            controller.applyZoom()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .discordTitlebarPrefDidChange)) { _ in
+            controller.pushDesktopTitlebarUpdate()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .discordDeviceDidShake)) { _ in
             openControlsSheet()
         }
@@ -225,70 +224,6 @@ struct ContentView: View {
     }
 
     // MARK: - Windows Discord PC Titlebar (Authentic — □ × Caption Controls)
-
-    private var windowsDesktopTitlebar: some View {
-        let captionGlyph = Color(red: 181 / 255, green: 186 / 255, blue: 193 / 255)
-        let titlebarBG = Color(red: 18 / 255, green: 19 / 255, blue: 22 / 255)
-
-        return HStack(spacing: 0) {
-            Spacer(minLength: 0)
-
-            // Authentic Windows 11 Discord PC Caption Controls (—  □  ×)
-            HStack(spacing: 0) {
-                Button {
-                    DiscordUtilsModule.shared.triggerLightHaptic()
-                } label: {
-                    Rectangle()
-                        .fill(captionGlyph)
-                        .frame(width: 10, height: 1.1)
-                        .frame(width: 34, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Minimizar ventana PC")
-
-                Button {
-                    DiscordUtilsModule.shared.triggerLightHaptic()
-                } label: {
-                    Rectangle()
-                        .stroke(captionGlyph, lineWidth: 1.05)
-                        .frame(width: 8.5, height: 8.5)
-                        .frame(width: 34, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Maximizar ventana PC")
-
-                Button {
-                    DiscordUtilsModule.shared.triggerLightHaptic()
-                } label: {
-                    ZStack {
-                        Rectangle()
-                            .fill(captionGlyph)
-                            .frame(width: 10.5, height: 1.1)
-                            .rotationEffect(.degrees(45))
-                        Rectangle()
-                            .fill(captionGlyph)
-                            .frame(width: 10.5, height: 1.1)
-                            .rotationEffect(.degrees(-45))
-                    }
-                    .frame(width: 34, height: 22)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Cerrar ventana PC")
-            }
-            .padding(.trailing, 6)
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 22)
-        .background(titlebarBG)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color.white.opacity(0.04))
-                .frame(height: 0.5)
-        }
-    }
 
     // MARK: - Hardware-Invisible Control Center Modal
 
@@ -424,17 +359,14 @@ struct ContentView: View {
     }
 
     private var activeZoomPercent: Int {
-        let z = preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom
+        let z = draggingQuickZoom ?? (preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom)
         return Int(round(min(max(z, 0.01), 5.00) * 100.0))
     }
 
     private func stepZoom(by delta: Double) {
         DiscordUtilsModule.shared.triggerLightHaptic()
-        let current = preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom
-        let next = min(max(current + delta, 0.01), 5.00)
-        preferences.scaleMode = .custom
-        preferences.customZoom = next
-        controller.applyZoom()
+        draggingQuickZoom = nil
+        controller.adjustZoomSmooth(delta: delta)
     }
 
     private var floatingControlPillOverlay: some View {
@@ -471,7 +403,7 @@ struct ContentView: View {
 
             Spacer()
         }
-        .padding(.top, preferences.showDesktopTitlebar ? 26 : 8)
+        .padding(.top, 8)
         .padding(.trailing, 10)
         .padding(.leading, 10)
     }
@@ -588,6 +520,7 @@ struct ContentView: View {
                     let isNear = abs(controller.effectiveDesktopWidth - Int(preset.width)) < 90
                     Button {
                         DiscordUtilsModule.shared.triggerLightHaptic()
+                        draggingQuickZoom = nil
                         controller.setTargetVirtualResolution(widthPixels: preset.width)
                     } label: {
                         VStack(spacing: 1) {
@@ -613,8 +546,14 @@ struct ContentView: View {
                 Text("+Res")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(discordGreen)
-                Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01)
-                    .tint(discordBlurple)
+                Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01) { editing in
+                    if !editing {
+                        let finalZoom = draggingQuickZoom ?? liveZoomBinding.wrappedValue
+                        draggingQuickZoom = nil
+                        controller.commitZoom(finalZoom)
+                    }
+                }
+                .tint(discordBlurple)
                 Text("+Zoom")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(.white.opacity(0.75))
@@ -626,9 +565,8 @@ struct ContentView: View {
                         let selected = preferences.scaleMode == .custom && activeZoomPercent == pct
                         Button {
                             DiscordUtilsModule.shared.triggerLightHaptic()
-                            preferences.scaleMode = .custom
-                            preferences.customZoom = Double(pct) / 100.0
-                            controller.applyZoom()
+                            draggingQuickZoom = nil
+                            controller.commitZoom(Double(pct) / 100.0)
                         } label: {
                             Text("\(pct)%")
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -660,6 +598,10 @@ struct ContentView: View {
 
     private func openControlsSheet() {
         DiscordUtilsModule.shared.triggerLightHaptic()
+        if let pending = draggingQuickZoom {
+            draggingQuickZoom = nil
+            controller.commitZoom(pending)
+        }
         showQuickZoomBar = false
         modalDragOffset = 0
         showControls = true
