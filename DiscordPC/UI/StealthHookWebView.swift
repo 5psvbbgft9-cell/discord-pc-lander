@@ -20,6 +20,7 @@ struct StealthHookWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        config.preferences.isFraudulentWebsiteWarningEnabled = false
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
@@ -86,6 +87,7 @@ struct StealthHookWebView: UIViewRepresentable {
         ucc.removeAllUserScripts()
         uiView.navigationDelegate = nil
         uiView.stopLoading()
+        uiView.loadHTMLString("", baseURL: nil)
     }
 
     private final class WeakStealthScriptProxy: NSObject, WKScriptMessageHandler {

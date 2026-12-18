@@ -73,9 +73,13 @@ final class DiscordVoiceModule: ObservableObject {
     private var postStartReassertTask: Task<Void, Never>?
     private var nativeMicEngine: AVAudioEngine?
     private var nativeMicActive: Bool = false
+    private var nativeMicConfigObserver: NSObjectProtocol?
+    private var nativeMicHealthTask: Task<Void, Never>?
+    private var nativeMicRestartTask: Task<Void, Never>?
     /// Callback delivering compact Base64 Int16 mono PCM frames (48 kHz / hardware rate) to WKWebView AudioBridge.
     var onNativeMicPCMChunk: (@Sendable (String, Double) -> Void)?
     var onNativeMicFailed: (@MainActor () -> Void)?
+    var onBluetoothStateChanged: (@MainActor (Bool) -> Void)?
 
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
@@ -106,7 +110,7 @@ final class DiscordVoiceModule: ObservableObject {
                 displayName: "Voice Modules x10b + Audio A2DP",
                 windowsBinary: "discord_voice.node (x10b)",
                 iosFramework: "AVAudioSession A2DP Split + Opus 510k Stereo + WebRTC M159",
-                version: "x10b (10.0.0)",
+                version: "x10b (10.1.0)",
                 status: status,
                 detail: detail
             )
@@ -181,6 +185,13 @@ final class DiscordVoiceModule: ObservableObject {
     func beginCallAudio(mode: CallAudioMode, speakerPreferred: Bool) {
         if isMicTestActive {
             stopMicLevelTest()
+        }
+        // If Native AVAudioEngine iPhone Mic Bridge is already running, AVAudioSession is ALREADY
+        // configured & locked in 48 kHz Stereo A2DP + Built-in Mic — do NOT re-call setCategory()
+        // on top of a running AVAudioEngine!
+        if nativeMicActive && isCallActive {
+            syncRegistryStatus()
+            return
         }
         let prefs = DiscordPreferences.shared
         let desiredRaw = (mode == .rawMeasurement) || (prefs.voiceX10Enabled && prefs.voiceX10BypassProcessing)
@@ -447,7 +458,7 @@ final class DiscordVoiceModule: ObservableObject {
                     self.applyCallSession(
                         mode: self.activeMode,
                         speakerPreferred: self.activeSpeakerPreferred,
-                        allowForceCycle: true
+                        allowForceCycle: !self.nativeMicActive
                     )
                     self.syncRegistryStatus()
                 } else {
@@ -586,7 +597,7 @@ final class DiscordVoiceModule: ObservableObject {
 
             // If WebKit GPUProcess left iOS stuck on low-quality Bluetooth HFP SCO or builtInSpeaker
             // while user wants A2DP Hi-Fi + iPhone Mic, force a clean deactivate/reactivate cycle.
-            if allowForceCycle && wantsA2DPSplit {
+            if allowForceCycle && !nativeMicActive && wantsA2DPSplit {
                 let stuckOnHFP = session.currentRoute.outputs.contains(where: { $0.portType == .bluetoothHFP })
                     || session.currentRoute.inputs.contains(where: { $0.portType == .bluetoothHFP })
                 let stuckOnSpeaker = btAvailable
@@ -635,7 +646,12 @@ final class DiscordVoiceModule: ObservableObject {
         let outputs = session.currentRoute.outputs
         let inputs = session.currentRoute.inputs
 
-        isBluetoothConnected = hasBluetoothAvailable(session: session)
+        let prevBT = isBluetoothConnected
+        let nextBT = hasBluetoothAvailable(session: session)
+        isBluetoothConnected = nextBT
+        if prevBT != nextBT {
+            onBluetoothStateChanged?(nextBT)
+        }
 
         if let primaryIn = inputs.first {
             switch primaryIn.portType {
@@ -742,11 +758,15 @@ final class DiscordVoiceModule: ObservableObject {
                 if type == .ended {
                     let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue ?? 0)
                     if self.isCallActive {
-                        self.applyCallSession(
-                            mode: self.activeMode,
-                            speakerPreferred: self.activeSpeakerPreferred
-                        )
-                        self.schedulePostStartRouteGuard()
+                        if self.nativeMicActive {
+                            self.startNativeMicCapture()
+                        } else {
+                            self.applyCallSession(
+                                mode: self.activeMode,
+                                speakerPreferred: self.activeSpeakerPreferred
+                            )
+                            self.schedulePostStartRouteGuard()
+                        }
                         self.syncRegistryStatus()
                     } else if options.contains(.shouldResume) && self.hasActivatedSession {
                         self.configureIdleAudio()
@@ -960,8 +980,12 @@ final class DiscordVoiceModule: ObservableObject {
     /// Captures the iPhone's built-in microphone natively via AVAudioEngine while keeping
     /// AVAudioSession in `.playAndRecord` + `.default` + `[.allowBluetoothA2DP, .mixWithOthers]`
     /// (STRICTLY WITHOUT `.allowBluetooth` HFP). Because WKWebView never opens `getUserMedia`
-    /// in WebKit's GPUProcess, Bluetooth headphones NEVER degrade from A2DP Stereo to HFP mono!
+    /// in WebKit's GPUProcess when Bluetooth A2DP Split is active, Bluetooth headphones NEVER
+    /// degrade from 48 kHz Stereo A2DP to 8 kHz HFP mono!
     func startNativeMicCapture() {
+        if isMicTestActive {
+            stopMicLevelTest()
+        }
         let prefs = DiscordPreferences.shared
         isCallActive = true
         activeMode = prefs.callAudioMode
@@ -972,6 +996,9 @@ final class DiscordVoiceModule: ObservableObject {
             guard let self else { return }
             self.stopNativeMicCapture(keepCallActive: true)
 
+            // CRITICAL: Configure & force-cycle AVAudioSession STRICTLY BEFORE creating AVAudioEngine!
+            // Never call session.setActive(false) after engine.start() — doing so immediately kills
+            // AVAudioEngine's hardware IO unit and silences the mic tap!
             self.applyCallSession(
                 mode: prefs.callAudioMode,
                 speakerPreferred: prefs.speakerRoutePreferred,
@@ -980,16 +1007,14 @@ final class DiscordVoiceModule: ObservableObject {
 
             let engine = AVAudioEngine()
             let inputNode = engine.inputNode
-            let rawInputFmt = inputNode.inputFormat(forBus: 0)
-            let tapFormat: AVAudioFormat? = (rawInputFmt.sampleRate >= 8000 && rawInputFmt.channelCount > 0)
-                ? rawInputFmt
-                : nil
-
-            // ~40ms buffer @ 48 kHz (~24 chunks/sec -> crisp low-latency audio & minimal CPU)
-            let bufferFrames: AVAudioFrameCount = 1920
+            // ~42ms buffer @ 48 kHz (~23 packets/sec) -> low latency, ultra-low IPC overhead
+            let bufferFrames: AVAudioFrameCount = 2048
             let chunkCallback = self.onNativeMicPCMChunk
+            let counter = NativeMicChunkCounter()
 
-            inputNode.installTap(onBus: 0, bufferSize: bufferFrames, format: tapFormat) { buffer, _ in
+            // Pass format: nil so CoreAudio always uses the hardware inputNode format cleanly
+            // without throwing format-mismatch exceptions across Bluetooth/sample-rate transitions.
+            inputNode.installTap(onBus: 0, bufferSize: bufferFrames, format: nil) { buffer, _ in
                 guard let cb = chunkCallback,
                       let floatData = buffer.floatChannelData else {
                     return
@@ -1013,10 +1038,29 @@ final class DiscordVoiceModule: ObservableObject {
                         pcm16[i] = Int16(s * 32767.0)
                     }
                 }
+                counter.increment()
                 let b64 = pcm16.withUnsafeBytes { rawBuf in
                     Data(rawBuf).base64EncodedString()
                 }
                 cb(b64, sr)
+            }
+
+            self.nativeMicConfigObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.nativeMicActive, self.isCallActive else { return }
+                    if let current = self.nativeMicEngine, !current.isRunning {
+                        self.nativeMicRestartTask?.cancel()
+                        self.nativeMicRestartTask = Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            guard !Task.isCancelled, let self, self.nativeMicActive, self.isCallActive else { return }
+                            self.startNativeMicCapture()
+                        }
+                    }
+                }
             }
 
             engine.prepare()
@@ -1024,15 +1068,27 @@ final class DiscordVoiceModule: ObservableObject {
                 try engine.start()
                 self.nativeMicEngine = engine
                 self.nativeMicActive = true
-                // Re-assert A2DP Stereo + Built-in Mic right after AVAudioEngine starts
-                self.applyCallSession(
-                    mode: prefs.callAudioMode,
-                    speakerPreferred: prefs.speakerRoutePreferred,
-                    allowForceCycle: true
-                )
-                self.schedulePostStartRouteGuard()
+                self.refreshActiveRouteName()
+                self.syncRegistryStatus()
+
+                // 1.5s hardware tap health watchdog: if iOS blocked or stalled AVAudioEngine capture
+                // (zero PCM packets delivered), fail cleanly so JS falls back to native getUserMedia.
+                self.nativeMicHealthTask?.cancel()
+                self.nativeMicHealthTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard !Task.isCancelled, let self, self.nativeMicActive else { return }
+                    let running = self.nativeMicEngine?.isRunning ?? false
+                    if !running || counter.value() == 0 {
+                        self.stopNativeMicCapture(keepCallActive: true)
+                        self.onNativeMicFailed?()
+                    }
+                }
             } catch {
                 inputNode.removeTap(onBus: 0)
+                if let obs = self.nativeMicConfigObserver {
+                    NotificationCenter.default.removeObserver(obs)
+                    self.nativeMicConfigObserver = nil
+                }
                 self.nativeMicEngine = nil
                 self.nativeMicActive = false
                 self.onNativeMicFailed?()
@@ -1043,10 +1099,12 @@ final class DiscordVoiceModule: ObservableObject {
         case .granted:
             beginEngine()
         case .undetermined:
-            session.requestRecordPermission { granted in
-                if granted {
-                    Task { @MainActor in
+            session.requestRecordPermission { [weak self] granted in
+                Task { @MainActor in
+                    if granted {
                         beginEngine()
+                    } else {
+                        self?.onNativeMicFailed?()
                     }
                 }
             }
@@ -1058,6 +1116,14 @@ final class DiscordVoiceModule: ObservableObject {
     }
 
     func stopNativeMicCapture(keepCallActive: Bool = false) {
+        nativeMicHealthTask?.cancel()
+        nativeMicHealthTask = nil
+        nativeMicRestartTask?.cancel()
+        nativeMicRestartTask = nil
+        if let obs = nativeMicConfigObserver {
+            NotificationCenter.default.removeObserver(obs)
+            nativeMicConfigObserver = nil
+        }
         if let engine = nativeMicEngine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -1069,6 +1135,23 @@ final class DiscordVoiceModule: ObservableObject {
         }
     }
 
+}
+
+private final class NativeMicChunkCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count: Int = 0
+
+    func increment() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    func value() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
 }
 
 private final class MicTapThrottle: @unchecked Sendable {

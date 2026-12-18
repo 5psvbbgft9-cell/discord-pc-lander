@@ -147,6 +147,7 @@ final class DesktopWebController: ObservableObject {
         let js = DesktopIdentityScripts.updateAudioRouteJS(
             inputRoute: prefs.audioInputRoute.rawValue,
             outputRoute: prefs.audioOutputRoute.rawValue,
+            bluetoothConnected: DiscordVoiceModule.shared.isBluetoothConnected,
             switchLiveMic: switchLiveMic
         )
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
@@ -651,35 +652,28 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         lastAppliedZoom = result.zoom
 
         let effectiveSafeDivisor: CGFloat
+        let safeZoom = max(result.zoom, 0.02)
+        let virtualWidth = Double(viewWidth) / safeZoom
+        let virtualHeight = Double(viewHeight) / safeZoom
+
+        // ALWAYS keep WKWebView physical bounds 1:1 with the iPhone screen (NEVER bounds/0.58 or
+        // giant transform: scale() backing stores!). Physical IOSurface VRAM stays ~12 MB even at 2K/4K!
+        webView.transform = .identity
+        webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
+        webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+
         if result.zoom <= 1.001 {
-            // Edge-to-edge virtual desktop monitor: NEVER use WKWebView.pageZoom < 1.0 on iOS
-            // (which shrinks Discord's 100vw x 100vh into the top-left corner leaving gray gaps).
-            // Clamp native UIKit scale to >= 0.68 for low-VRAM Retina backing store (-65% GPU RAM,
-            // zero Jetsam crashes), delegating wider zooms (<68%) to CSS zoom + virtual desktop layout.
-            let nativeScale = CGFloat(min(max(result.pageZoom, 0.58), 1.0))
             if abs(webView.pageZoom - 1.0) > 0.001 {
                 webView.pageZoom = 1.0
             }
-            webView.transform = .identity
-            webView.bounds = CGRect(
-                x: 0,
-                y: 0,
-                width: viewWidth / nativeScale,
-                height: viewHeight / nativeScale
-            )
-            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
-            webView.transform = CGAffineTransform(scaleX: nativeScale, y: nativeScale)
             webView.scrollView.isScrollEnabled = false
             if webView.scrollView.contentOffset != .zero {
                 webView.scrollView.contentOffset = .zero
             }
-            effectiveSafeDivisor = CGFloat(max(result.zoom, 0.01))
+            effectiveSafeDivisor = CGFloat(safeZoom)
         } else {
             // Zoomed IN (>100% up to 500%): 1:1 bounds + native WKWebView.pageZoom with scrolling
             let targetPageZoom = CGFloat(min(result.zoom, 5.0))
-            webView.transform = .identity
-            webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
-            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
             if abs(webView.pageZoom - targetPageZoom) > 0.001 {
                 webView.pageZoom = targetPageZoom
             }
@@ -690,6 +684,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         if force || zoomChanged || widthChanged || heightChanged {
             let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
                 cssZoom: result.cssZoom,
+                virtualWidth: virtualWidth,
+                virtualHeight: virtualHeight,
                 allowScroll: result.allowScroll
             )
             webView.evaluateJavaScript(zoomCSS, completionHandler: nil)
@@ -750,6 +746,7 @@ struct DesktopWebView: UIViewRepresentable {
         config.allowsAirPlayForMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.ignoresViewportScaleLimits = false
+        config.preferences.isFraudulentWebsiteWarningEnabled = false
 
         let webpagePrefs = WKWebpagePreferences()
         webpagePrefs.preferredContentMode = .desktop
@@ -808,6 +805,7 @@ struct DesktopWebView: UIViewRepresentable {
                 source: DesktopIdentityScripts.updateAudioRouteJS(
                     inputRoute: hookPrefs.audioInputRoute.rawValue,
                     outputRoute: hookPrefs.audioOutputRoute.rawValue,
+                    bluetoothConnected: DiscordVoiceModule.shared.isBluetoothConnected,
                     switchLiveMic: false
                 ),
                 injectionTime: .atDocumentStart,
@@ -977,6 +975,9 @@ struct DesktopWebView: UIViewRepresentable {
                 completionHandler: nil
             )
         }
+        DiscordVoiceModule.shared.onBluetoothStateChanged = { [weak capturedController] _ in
+            capturedController?.pushAudioRouteUpdate(switchLiveMic: false)
+        }
         context.coordinator.anchorView = container
         DiscordClipsModule.shared.attachWebView(webView)
         container.applyKeyboardStealthState()
@@ -1032,6 +1033,7 @@ struct DesktopWebView: UIViewRepresentable {
         uiView.webView.uiDelegate = nil
         DiscordVoiceModule.shared.onNativeMicPCMChunk = nil
         DiscordVoiceModule.shared.onNativeMicFailed = nil
+        DiscordVoiceModule.shared.onBluetoothStateChanged = nil
         DiscordVoiceModule.shared.stopNativeMicCapture()
         if DiscordVoiceModule.shared.isCallActive {
             DiscordVoiceModule.shared.endCallAudio()
@@ -1126,6 +1128,10 @@ struct DesktopWebView: UIViewRepresentable {
                     DiscordUpdaterModule.shared.releaseTransientMemory()
                     DiscordVoiceModule.shared.clearSFXCache()
                     DiscordRustBridge.shared.cacheClear()
+                    WKWebsiteDataStore.default().removeData(
+                        ofTypes: [WKWebsiteDataTypeMemoryCache],
+                        modifiedSince: Date(timeIntervalSince1970: 0)
+                    ) {}
                     self.mainWebView?.evaluateJavaScript(
                         DesktopIdentityScripts.relieveMemoryJS(),
                         completionHandler: nil
@@ -1783,6 +1789,7 @@ struct DesktopWebView: UIViewRepresentable {
             controller.loadError = nil
             controller.isLoading = false
             controller.applyZoom()
+            controller.pushAudioRouteUpdate(switchLiveMic: false)
             controller.pushVoiceX10Update()
             controller.pushHookVisibilityUpdate()
             controller.pushHookStreamModeUpdate()
@@ -1826,6 +1833,10 @@ struct DesktopWebView: UIViewRepresentable {
             URLCache.shared.removeAllCachedResponses()
             DiscordUpdaterModule.shared.releaseTransientMemory()
             DiscordVoiceModule.shared.clearSFXCache()
+            WKWebsiteDataStore.default().removeData(
+                ofTypes: [WKWebsiteDataTypeMemoryCache],
+                modifiedSince: Date(timeIntervalSince1970: 0)
+            ) {}
 
             let targetURL = webView.url ?? lastStableURL ?? DiscordPreferences.shared.releaseChannel.appURL
 

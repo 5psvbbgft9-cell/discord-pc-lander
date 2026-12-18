@@ -404,7 +404,7 @@ else if(ctx.state==='suspended'||ctx.state==='interrupted'){ctx.resume().catch(f
 };
 if(ctx.state!=='running'){ctx.resume().catch(function(){});}
 return this.loadWorklets(ctx).then(function(){
-var source=ctx.createMediaStreamSource(stream);
+var source=(stream&&stream.__landerIsNativeMicStream&&typeof window.__landerCreateNativeMicNode==='function')?window.__landerCreateNativeMicNode(ctx):ctx.createMediaStreamSource(stream);if(stream&&stream.__landerIsNativeMicStream&&source){try{source.mediaStream=stream;}catch(_){}}
 var dest=ctx.createMediaStreamDestination();
 try{dest.channelCount=2;}catch(e){}try{dest.channelCountMode='explicit';}catch(e){}try{dest.channelInterpretation='speakers';}catch(e){}
 var micSourceGain=ctx.createGain();
@@ -1600,9 +1600,12 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           if(!newRawStream||typeof C!=="object"||!C||!C.engineCtx||!window.BienNodes)return false;
           var ctx=C.engineCtx;
           var b=window.BienNodes;
-          var newSrc=ctx.createMediaStreamSource(newRawStream);
+          var newSrc=(newRawStream.__landerIsNativeMicStream&&typeof window.__landerCreateNativeMicNode==="function")
+            ?window.__landerCreateNativeMicNode(ctx)
+            :ctx.createMediaStreamSource(newRawStream);
+          if(newRawStream.__landerIsNativeMicStream&&newSrc){try{newSrc.mediaStream=newRawStream;}catch(_){}}
           try{if(b.source&&b.micSourceGain)b.source.disconnect(b.micSourceGain);}catch(_){}
-          try{if(b.source&&b.source.mediaStream){b.source.mediaStream.getAudioTracks().forEach(function(t){try{t.stop();}catch(_){}});}}catch(_){}
+          try{if(b.source&&b.source.mediaStream&&b.source.mediaStream!==newRawStream){b.source.mediaStream.getAudioTracks().forEach(function(t){try{t.stop();}catch(_){}});}}catch(_){}
           b.source=newSrc;
           if(b.micSourceGain)newSrc.connect(b.micSourceGain);
           if(ctx.state!=="running")ctx.resume().catch(function(){});

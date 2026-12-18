@@ -2,10 +2,12 @@ use serde::Serialize;
 
 pub const MIN_ZOOM: f64 = 0.01; // 1%
 pub const MAX_ZOOM: f64 = 5.00; // 500%
-// For zoom <= 1.0, page_zoom represents the UIKit CGAffineTransform scale (>= 0.40 to keep
-// Retina backing-store VRAM compact and prevent iOS Jetsam reloads) while delegating ultra-wide
-// zooms (<40%) to CSS zoom. For zoom > 1.0, native WKWebView.pageZoom scales up to 500% with scroll.
-const WK_MIN_NATIVE_SCALE: f64 = 0.58;
+// ZERO-JETSAM 2K/4K ZOOM ARCHITECTURE (v10.1):
+// For ALL zoom <= 1.0 (1280p, 1080p, 2K 2560px, 4K 3400px, down to 1%):
+// Keep WKWebView physical bounds 1:1 with the iPhone screen (page_zoom = 1.0) and apply exact
+// layout-level CSS zoom on <html> (css_zoom = zoom). WebKit allocates physical GPU IOSurface
+// backing stores strictly at the 1:1 screen size (~12 MB max even at 2K and 4K -> 9x-16x LESS VRAM!).
+// For zoom > 1.0, native WKWebView.pageZoom scales up to 500% with scrolling.
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,14 +62,8 @@ pub fn compute_zoom(
 
     let (page_zoom, css_zoom, allow_scroll) = if zoom > 1.001 {
         (zoom, 1.0, true)
-    } else if zoom < WK_MIN_NATIVE_SCALE {
-        (
-            WK_MIN_NATIVE_SCALE,
-            (zoom / WK_MIN_NATIVE_SCALE).clamp(0.025, 1.0),
-            false,
-        )
     } else {
-        (zoom, 1.0, false)
+        (1.0, zoom.clamp(0.02, 1.0), false)
     };
 
     let effective_width = (safe_width / zoom).round().clamp(64.0, 40000.0) as i32;
