@@ -2,12 +2,12 @@ use serde::Serialize;
 
 pub const MIN_ZOOM: f64 = 0.01; // 1%
 pub const MAX_ZOOM: f64 = 5.00; // 500%
-// ZERO-BUG + ZERO-JETSAM ZOOM ARCHITECTURE (v10.3):
+// ZERO-BUG + ZERO-JETSAM ZOOM ARCHITECTURE (v10.4):
 // NEVER use CSS `html { zoom }` (which breaks iOS WebKit Floating-UI popouts, 100vh Settings modals,
 // and SVG <foreignObject> server icons). Instead, Swift applies pure native UIKit WKWebView bounds +
 // CGAffineTransform up to the device-safe VRAM budget (1920px @2x / 1600px @3x -> 100% native WebKit
 // layout, zero CSS zoom/transform!), and delegates only ultra-wide 2K/4K overflow to GPU body transform.
-const WK_MIN_NATIVE_SCALE: f64 = 0.465;
+const WK_MIN_NATIVE_SCALE: f64 = 0.56;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

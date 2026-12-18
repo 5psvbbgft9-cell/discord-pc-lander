@@ -134,11 +134,13 @@ struct StealthHookWebView: UIViewRepresentable {
         func startMeterSync() {
             stopMeterSync()
             meterTask = Task { @MainActor [weak self] in
+                var lastPayload = ""
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 280_000_000)
+                    try? await Task.sleep(nanoseconds: 500_000_000)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
                     self.controller.evaluateHookJS("window.__landerHookBridge && window.__landerHookBridge.getMeter ? window.__landerHookBridge.getMeter() : null") { raw in
-                        guard let jsonStr = raw as? String, !jsonStr.isEmpty else { return }
+                        guard let jsonStr = raw as? String, !jsonStr.isEmpty, jsonStr != lastPayload else { return }
+                        lastPayload = jsonStr
                         hookWV.callAsyncJavaScript(
                             "if(window.__landerUpdateStealthMeter)window.__landerUpdateStealthMeter(rawJson);",
                             arguments: ["rawJson": jsonStr],

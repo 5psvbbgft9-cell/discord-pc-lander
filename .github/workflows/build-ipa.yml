@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.3 Stealth + x10b + Full Zoom)
+name: Build Discord PC by lander IPA (iOS v10.4 Stealth + x10b + Full Zoom)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.3 Equibop + Rust + Voice x10b + Stealth)
+    name: Compilar DiscordPC-Lander.ipa (v10.4 Equibop + Rust + Voice x10b + Stealth)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.3
+      - name: Checkout Discord PC by lander v10.4
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -76,7 +76,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.3)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.4)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -92,7 +92,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.3)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.4)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -116,15 +116,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.3 — Fix Micrófono Error 3002 (AudioContext pre-desbloqueado + Watchdog RMS auto-recuperación AVAudioEngine + sin race de AVAudioSession) + Fix Zoom Nativo sin html{zoom} (popouts en su lugar, Configuración pantalla completa e iconos redondos/squircle perfectos) + Barra de Zoom 60 FPS sin congelamiento + Anti-Jetsam 2K/4K + Pantalla de inicio original de Discord PC + Hook original by lander en Modo Stream hardware 100% invisible + Volumen de Entrada 0%-200% corregido en serie real + Audio Bluetooth A2DP Stereo Hi-Fi con Micrófono del iPhone + Equicord 380+ plugins + WebRTC M159 + Rust ARM64; tamaño: ${IPA_SIZE}), listo para AltStore, SideStore, Sideloadly o TrollStore."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.4 — Fix Definitivo Micrófono (sin .mixWithOthers en .playAndRecord + Motor Lean Fast-Bus 3 nodos sin sobrecarga de AudioWorklets + Native BT A2DP sin silent-skip) + Cero Reinicios al entrar a VC (VRAM 1600pt + sin colisión CoreAudio) + Optimización 60 FPS sin lag + Fix Zoom Nativo sin html{zoom} (popouts en su lugar, Configuración pantalla completa e iconos redondos/squircle perfectos) + Barra de Zoom 60 FPS sin congelamiento + Anti-Jetsam 2K/4K + Pantalla de inicio original de Discord PC + Hook original by lander en Modo Stream hardware 100% invisible + Volumen de Entrada 0%-200% corregido en serie real + Audio Bluetooth A2DP Stereo Hi-Fi con Micrófono del iPhone + Equicord 380+ plugins + WebRTC M159 + Rust ARM64; tamaño: ${IPA_SIZE}), listo para AltStore, SideStore, Sideloadly o TrollStore."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.3 (Equibop iOS Port .ipa)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.4 (Equibop iOS Port .ipa)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.3 (Equibop iOS Port .ipa)" \
+              --title "Discord PC by lander v10.4 (Equibop iOS Port .ipa)" \
               --notes "$RELEASE_NOTES"
           fi
 

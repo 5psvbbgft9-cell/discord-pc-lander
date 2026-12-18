@@ -751,9 +751,12 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             // Settings modal, NO square SVG server icons!) by scaling WKWebView bounds+CGAffineTransform
             // up to a device-safe VRAM budget (1920pt @2x = 27MB max; 1600pt @3x = 42MB max).
             // Only ultra-wide 2K/4K overflow (> maxNativeWidthPt) uses a clean GPU body transform!
+            // v10.4 ANTI-JETSAM VC CAP: 1600pt max native width keeps 100%, 1280p Compacta, AND
+            // 1600p Auto HD 100% pure native UIKit (zero CSS zoom, zero CSS transform!) while capping
+            // backing-store VRAM at ~18.9 MB on iPhone 11 @2x so joining huge VCs NEVER triggers Jetsam!
             let screenScale = max(Double(window?.screen.scale ?? UIScreen.main.scale), 2.0)
-            let maxNativeWidthPt = screenScale <= 2.1 ? 1920.0 : 1600.0
-            let minNativeScale = min(1.0, max(Double(viewWidth) / maxNativeWidthPt, 0.42))
+            let maxNativeWidthPt = screenScale <= 2.1 ? 1600.0 : 1500.0
+            let minNativeScale = min(1.0, max(Double(viewWidth) / maxNativeWidthPt, 0.48))
             let nativeScale = min(1.0, max(safeZoom, minNativeScale))
             remainingTransformScale = (safeZoom < nativeScale - 0.001)
                 ? max(0.05, min(1.0, safeZoom / nativeScale))
@@ -1604,6 +1607,9 @@ struct DesktopWebView: UIViewRepresentable {
                 )
 
             case "callStarted":
+                // Proactively free transient URL/SFX caches on VC join so WebRTC + Krisp WASM have max RAM headroom
+                URLCache.shared.removeAllCachedResponses()
+                DiscordVoiceModule.shared.clearSFXCache()
                 DiscordVoiceModule.shared.beginCallAudio(
                     mode: prefs.callAudioMode,
                     speakerPreferred: prefs.speakerRoutePreferred

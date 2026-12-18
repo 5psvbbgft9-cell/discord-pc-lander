@@ -110,7 +110,7 @@ final class DiscordVoiceModule: ObservableObject {
                 displayName: "Voice Modules x10b + Audio A2DP",
                 windowsBinary: "discord_voice.node (x10b)",
                 iosFramework: "AVAudioSession A2DP Split + Opus 510k Stereo + WebRTC M159",
-                version: "x10b (10.3.0)",
+                version: "x10b (10.4.0)",
                 status: status,
                 detail: detail
             )
@@ -155,15 +155,12 @@ final class DiscordVoiceModule: ObservableObject {
 
         do {
             try session.setCategory(
-                .playback,
+                .ambient,
                 mode: .default,
                 options: [.mixWithOthers]
             )
-            try session.setActive(true, options: [])
             hasActivatedSession = true
         } catch {
-            try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
-            try? session.setActive(true, options: [])
             hasActivatedSession = true
         }
 
@@ -187,13 +184,13 @@ final class DiscordVoiceModule: ObservableObject {
         activeMode = mode
         activeSpeakerPreferred = speakerPreferred
         isCallActive = true
-        // Without Bluetooth, if AVAudioSession is ALREADY .playAndRecord, do NOT touch it again!
+        // Without Bluetooth, if AVAudioSession is ALREADY .playAndRecord, NEVER touch it again!
         if !btPresent && session.category == .playAndRecord {
             refreshActiveRouteName()
             syncRegistryStatus()
             return
         }
-        applyCallSession(mode: mode, speakerPreferred: speakerPreferred, allowForceCycle: btPresent)
+        applyCallSession(mode: mode, speakerPreferred: speakerPreferred, allowForceCycle: false)
         if btPresent {
             schedulePostStartRouteGuard()
         }
@@ -235,7 +232,7 @@ final class DiscordVoiceModule: ObservableObject {
         isCallActive = true
         activeMode = mode
         activeSpeakerPreferred = speakerPreferred
-        applyCallSession(mode: mode, speakerPreferred: speakerPreferred, allowForceCycle: btPresent)
+        applyCallSession(mode: mode, speakerPreferred: speakerPreferred, allowForceCycle: false)
         if btPresent {
             schedulePostStartRouteGuard()
         }
@@ -560,10 +557,11 @@ final class DiscordVoiceModule: ObservableObject {
         let btAvailable = hasBluetoothAvailable(session: session)
 
         let sessionMode: AVAudioSession.Mode
-        var options: AVAudioSession.CategoryOptions = [.mixWithOthers]
+        // CRITICAL iOS 17/18/26 FIX (v10.4): NEVER put `.mixWithOthers` on `.playAndRecord`!
+        // `.mixWithOthers` tells CoreAudio to treat the app as a passive mixer and causes
+        // WKWebView's GPUProcess getUserMedia microphone capture to deliver all-zero silence!
+        var options: AVAudioSession.CategoryOptions = []
 
-        // Use .default (Apple's zero-conflict WKWebView GPUProcess mode) for WebKit getUserMedia calls;
-        // .measurement is reserved for native mic level test so CoreAudio never silences WebKit capture.
         let allowMeasurement = useRawMeasurement && isMicTestActive
         if prefs.audioOutputRoute == .speaker {
             sessionMode = allowMeasurement ? .measurement : .default
@@ -575,9 +573,7 @@ final class DiscordVoiceModule: ObservableObject {
             options.insert(.allowBluetooth)
             options.insert(.allowBluetoothA2DP)
         } else if wantsA2DPSplit {
-            // CRITICAL iOS 17/18 CoreAudio rule: .playAndRecord + .default + [.allowBluetoothA2DP]
-            // (WITHOUT .allowBluetooth HFP and WITHOUT .voiceChat/.measurement) keeps Bluetooth
-            // headphones in 48kHz Stereo A2DP while capturing from iPhone's built-in microphone.
+            // Keeps Bluetooth headphones in 48kHz Stereo A2DP while capturing from iPhone's built-in mic
             sessionMode = .default
             options.insert(.allowBluetoothA2DP)
         } else {
@@ -635,7 +631,7 @@ final class DiscordVoiceModule: ObservableObject {
                     && session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker || $0.portType == .builtInReceiver })
                 if stuckOnHFP || stuckOnSpeaker {
                     try? session.setActive(false, options: [])
-                    try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .mixWithOthers])
+                    try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP])
                     try? session.setPreferredSampleRate(48_000.0)
                     applyInputsAndOutputs()
                     try session.setActive(true, options: [])
@@ -836,7 +832,9 @@ final class DiscordVoiceModule: ObservableObject {
                         )
                     }
                 case .categoryChange, .override, .routeConfigurationChange:
-                    if canReassert && self.needsRouteCorrection(session: AVAudioSession.sharedInstance()) {
+                    let session = AVAudioSession.sharedInstance()
+                    let wantsA2DP = self.shouldUseA2DPSplit(session: session, prefs: DiscordPreferences.shared)
+                    if wantsA2DP && canReassert && self.needsRouteCorrection(session: session) {
                         self.applyCallSession(
                             mode: self.activeMode,
                             speakerPreferred: self.activeSpeakerPreferred
@@ -1030,10 +1028,11 @@ final class DiscordVoiceModule: ObservableObject {
             // CRITICAL: Configure & force-cycle AVAudioSession STRICTLY BEFORE creating AVAudioEngine!
             // Never call session.setActive(false) after engine.start() — doing so immediately kills
             // AVAudioEngine's hardware IO unit and silences the mic tap!
+            let btPresentNow = self.hasBluetoothAvailable(session: session)
             self.applyCallSession(
                 mode: prefs.callAudioMode,
                 speakerPreferred: prefs.speakerRoutePreferred,
-                allowForceCycle: true
+                allowForceCycle: btPresentNow
             )
 
             let engine = AVAudioEngine()
@@ -1044,8 +1043,8 @@ final class DiscordVoiceModule: ObservableObject {
                 self.onNativeMicFailed?()
                 return
             }
-            // ~42ms buffer @ 48 kHz (~23 packets/sec) -> low latency, ultra-low IPC overhead
-            let bufferFrames: AVAudioFrameCount = 2048
+            // ~85ms buffer @ 48 kHz (~11 packets/sec) -> crisp voice + 55% less WebKit IPC load
+            let bufferFrames: AVAudioFrameCount = 4096
             let chunkCallback = self.onNativeMicPCMChunk
             let counter = NativeMicChunkCounter()
 

@@ -899,39 +899,51 @@ enum DesktopIdentityScripts {
                     } catch (_) {}
                 }
 
-                const onSliderStart = (e) => {
-                    const slider = findSliderNear(e.target);
-                    if (slider && isInputVolumeSlider(slider)) {
-                        bindSlider(slider);
-                    }
-                };
+                let sliderMoveBound = false;
                 const syncActiveSlider = () => {
                     if (!activeInputSlider) return;
                     const val = readSliderScalar(activeInputSlider);
                     if (val !== null) window.__landerSetDiscordInputVol(val);
                 };
+                const detachSliderMove = () => {
+                    if (!sliderMoveBound) return;
+                    sliderMoveBound = false;
+                    window.removeEventListener("pointermove", syncActiveSlider, { capture: true });
+                    window.removeEventListener("touchmove", syncActiveSlider, { capture: true });
+                };
+                const onSliderStart = (e) => {
+                    const slider = findSliderNear(e.target);
+                    if (slider && isInputVolumeSlider(slider)) {
+                        bindSlider(slider);
+                        if (!sliderMoveBound) {
+                            sliderMoveBound = true;
+                            window.addEventListener("pointermove", syncActiveSlider, { capture: true, passive: true });
+                            window.addEventListener("touchmove", syncActiveSlider, { capture: true, passive: true });
+                        }
+                    }
+                };
                 const onSliderEnd = () => {
+                    detachSliderMove();
                     if (activeInputSlider) {
                         const sl = activeInputSlider;
                         setTimeout(() => {
                             const v = readSliderScalar(sl);
                             if (v !== null) window.__landerSetDiscordInputVol(v);
-                        }, 25);
+                        }, 30);
                         setTimeout(() => {
                             const v = readSliderScalar(sl);
                             if (v !== null) window.__landerSetDiscordInputVol(v);
-                        }, 90);
+                            if (!document.contains(sl)) activeInputSlider = null;
+                        }, 120);
                     }
                 };
 
                 window.addEventListener("pointerdown", onSliderStart, { capture: true, passive: true });
                 window.addEventListener("touchstart", onSliderStart, { capture: true, passive: true });
                 window.addEventListener("click", onSliderStart, { capture: true, passive: true });
-                window.addEventListener("pointermove", syncActiveSlider, { capture: true, passive: true });
-                window.addEventListener("touchmove", syncActiveSlider, { capture: true, passive: true });
                 window.addEventListener("pointerup", onSliderEnd, { capture: true, passive: true });
+                window.addEventListener("pointercancel", onSliderEnd, { capture: true, passive: true });
                 window.addEventListener("touchend", onSliderEnd, { capture: true, passive: true });
-                window.addEventListener("keydown", () => { if (activeInputSlider) setTimeout(syncActiveSlider, 15); }, { capture: true, passive: true });
                 window.addEventListener("input", (e) => {
                     const slider = findSliderNear(e.target);
                     if (slider && isInputVolumeSlider(slider)) {
@@ -955,24 +967,11 @@ enum DesktopIdentityScripts {
                     };
                 }
 
-                // Active-call lightweight 180ms sync for MediaEngineStore & any visible Discord Input Volume slider
+                // Zero-DOM-scan 1500ms MediaEngineStore sync (slider changes are 100% event-driven!)
                 let lastPolledStoreStr = "";
                 setInterval(() => {
                     try {
-                        if (!callNotifiedActive && !activeInputSlider) return;
-                        if (activeInputSlider && document.contains(activeInputSlider)) {
-                            const v = readSliderScalar(activeInputSlider);
-                            if (v !== null) window.__landerSetDiscordInputVol(v);
-                        } else {
-                            const sliders = document.querySelectorAll('[role="slider"], input[type="range"]');
-                            for (const sl of sliders) {
-                                if (isInputVolumeSlider(sl)) {
-                                    const v = readSliderScalar(sl);
-                                    if (v !== null) window.__landerSetDiscordInputVol(v);
-                                    break;
-                                }
-                            }
-                        }
+                        if (document.hidden || !callNotifiedActive) return;
                         const rawStore = window.localStorage && window.localStorage.getItem("MediaEngineStore");
                         if (rawStore && rawStore !== lastPolledStoreStr) {
                             lastPolledStoreStr = rawStore;
@@ -982,7 +981,7 @@ enum DesktopIdentityScripts {
                             }
                         }
                     } catch (_) {}
-                }, 180);
+                }, 1500);
             } catch (_) {}
 
             window.__landerRelieveMemory = function () {
@@ -1403,29 +1402,31 @@ enum DesktopIdentityScripts {
                 window.__landerCreateNativeMicNode = function (ctx) {
                     if (!ctx) return null;
                     window.__landerNativeMicTargetSR = ctx.sampleRate || 48000;
-                    const silentGain = ctx.createGain();
-                    silentGain.gain.value = 0;
+                    // CRITICAL iOS WebKit fix: NEVER connect gain=0 into ScriptProcessorNode!
+                    // WebKit's silent-input optimization skips onaudioprocess when input is exact 0.
+                    // Using 1e-7 (-140 dBFS, inaudible) forces WebKit to pump every audio block reliably!
+                    const wakeGain = ctx.createGain();
+                    wakeGain.gain.value = 1e-7;
                     const osc = ctx.createOscillator();
                     osc.frequency.value = 1;
-                    osc.connect(silentGain);
+                    osc.connect(wakeGain);
 
-                    const proc = ctx.createScriptProcessor(1024, 1, 2);
+                    const proc = ctx.createScriptProcessor(2048, 1, 2);
                     proc.onaudioprocess = function (ev) {
                         const outL = ev.outputBuffer.getChannelData(0);
                         const outR = ev.outputBuffer.numberOfChannels > 1 ? ev.outputBuffer.getChannelData(1) : null;
                         window.__landerReadNativeMicSamples(outL, outR, outL.length);
                     };
-                    silentGain.connect(proc);
+                    wakeGain.connect(proc);
 
-                    // Mandatory iOS WebKit render-thread trigger: connect a 0-gain sink to ctx.destination
-                    // and pin strong references on ctx so WebKit GC never stops onaudioprocess.
+                    // Mandatory iOS WebKit pull-graph anchor (1e-8 sink prevents WebKit destination prune)
                     const keepAliveSink = ctx.createGain();
-                    keepAliveSink.gain.value = 0;
+                    keepAliveSink.gain.value = 1e-8;
                     proc.connect(keepAliveSink);
                     keepAliveSink.connect(ctx.destination);
                     try { osc.start(); } catch (_) {}
 
-                    ctx.__landerNativeMicKeepAlive = { osc, silentGain, proc, keepAliveSink };
+                    ctx.__landerNativeMicKeepAlive = { osc, wakeGain, proc, keepAliveSink };
                     return proc;
                 };
 
@@ -1482,9 +1483,9 @@ enum DesktopIdentityScripts {
                                 }
                             }
                         }
-                        // Keep latency crisp (<120ms queued)
-                        if (nativeMicAvail > 5760) {
-                            const drop = nativeMicAvail - 3840;
+                        // Keep latency crisp (<200ms queued for 85ms 4096-frame Swift batches)
+                        if (nativeMicAvail > 10240) {
+                            const drop = nativeMicAvail - 6144;
                             nativeMicRead = (nativeMicRead + drop) & (ringLen - 1);
                             nativeMicAvail -= drop;
                         }
@@ -1680,30 +1681,39 @@ enum DesktopIdentityScripts {
                 window.__landerPromoteToNativeSwiftMic = function () {
                     try {
                         const now = Date.now();
-                        if (nativeMicRunning || (now - lastNativePromoteAt) < 8000 || now < nativeMicFallbackUntil) {
+                        if (nativeMicRunning || (now - lastNativePromoteAt) < 12000 || now < nativeMicFallbackUntil) {
                             return false;
                         }
                         lastNativePromoteAt = now;
-                        const nativeStream = acquireNativeBuiltInMicStream();
-                        if (!nativeStream) return false;
-                        if (window.__landerHookBridge && typeof window.__landerHookBridge.switchMicStream === "function") {
-                            if (window.__landerHookBridge.switchMicStream(nativeStream)) {
-                                return true;
+                        try {
+                            if (window.BienNodes && window.BienNodes.source && window.BienNodes.source.mediaStream) {
+                                window.BienNodes.source.mediaStream.getAudioTracks().forEach((t) => {
+                                    try { t.stop(); } catch (_) {}
+                                });
                             }
-                        }
-                        for (const pipe of Array.from(activeX10Pipelines)) {
-                            if (!pipe || pipe.closed || !pipe.ctx || !pipe.gain1) continue;
+                        } catch (_) {}
+                        setTimeout(() => {
                             try {
-                                const newSrc = window.__landerCreateNativeMicNode(pipe.ctx);
-                                if (!newSrc) continue;
-                                try { pipe.source.disconnect(pipe.gain1); } catch (_) {}
-                                pipe.source = newSrc;
-                                newSrc.connect(pipe.gain1);
-                                if (pipe.ctx.state !== "running") pipe.ctx.resume().catch(() => {});
-                                return true;
+                                const nativeStream = acquireNativeBuiltInMicStream();
+                                if (!nativeStream) return;
+                                if (window.__landerHookBridge && typeof window.__landerHookBridge.switchMicStream === "function") {
+                                    if (window.__landerHookBridge.switchMicStream(nativeStream)) return;
+                                }
+                                for (const pipe of Array.from(activeX10Pipelines)) {
+                                    if (!pipe || pipe.closed || !pipe.ctx || !pipe.gain1) continue;
+                                    try {
+                                        const newSrc = window.__landerCreateNativeMicNode(pipe.ctx);
+                                        if (!newSrc) continue;
+                                        try { pipe.source.disconnect(pipe.gain1); } catch (_) {}
+                                        pipe.source = newSrc;
+                                        newSrc.connect(pipe.gain1);
+                                        if (pipe.ctx.state !== "running") pipe.ctx.resume().catch(() => {});
+                                        return;
+                                    } catch (_) {}
+                                }
                             } catch (_) {}
-                        }
-                        return false;
+                        }, 180);
+                        return true;
                     } catch (_) {
                         return false;
                     }
@@ -3112,22 +3122,34 @@ enum DesktopIdentityScripts {
 
                 mountWinControlsIfNeeded();
                 let winCtrlTimer = null;
-                const winCtrlObserver = new MutationObserver(() => {
-                    if (winCtrlTimer !== null) return;
-                    winCtrlTimer = setTimeout(() => {
-                        winCtrlTimer = null;
-                        if (!document.getElementById("lander-win-controls")) {
-                            mountWinControlsIfNeeded();
-                        }
-                    }, 350);
-                });
+                let winCtrlObserver = null;
                 const winCtrlTarget = document.getElementById("app-mount") || document.body || document.documentElement;
-                if (winCtrlTarget) {
+                if (winCtrlTarget && !document.getElementById("lander-win-controls")) {
+                    winCtrlObserver = new MutationObserver(() => {
+                        if (winCtrlTimer !== null) return;
+                        winCtrlTimer = setTimeout(() => {
+                            winCtrlTimer = null;
+                            mountWinControlsIfNeeded();
+                            if (document.getElementById("lander-win-controls") && winCtrlObserver) {
+                                try { winCtrlObserver.disconnect(); } catch (_) {}
+                                winCtrlObserver = null;
+                            }
+                        }, 400);
+                    });
                     winCtrlObserver.observe(winCtrlTarget, { childList: true, subtree: true });
+                    // Hard cutoff after 15s so we NEVER observe Discord chat/VC mutations forever (massive 60 FPS win!)
+                    setTimeout(() => {
+                        if (winCtrlObserver) {
+                            try { winCtrlObserver.disconnect(); } catch (_) {}
+                            winCtrlObserver = null;
+                        }
+                    }, 15000);
                 }
                 setInterval(() => {
-                    if (!document.hidden) mountWinControlsIfNeeded();
-                }, 2500);
+                    if (!document.hidden && !document.getElementById("lander-win-controls")) {
+                        mountWinControlsIfNeeded();
+                    }
+                }, 4000);
 
                 // Safety disconnect for appReadyObserver in case page stays minimal
                 setTimeout(() => {
@@ -3235,19 +3257,16 @@ enum DesktopIdentityScripts {
                     mount.style.removeProperty("transform");
                     mount.style.removeProperty("transform-origin");
                 }
-                if (\(vwInt) >= 1750) {
-                    let zStyle = existingStyle;
-                    if (!zStyle) {
-                        zStyle = document.createElement("style");
-                        zStyle.id = "lander-css-zoom-override";
-                        (document.head || root).appendChild(zStyle);
-                    }
-                    // Anti-Jetsam high-res VRAM guard at Full HD (1920p) with zero layout interference
-                    zStyle.textContent =
-                        "#app-mount * { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; will-change: auto !important; }";
-                } else if (existingStyle) {
-                    existingStyle.remove();
+                // v10.4 60 FPS GPU PERF GUARD: strip expensive backdrop-filter Gaussian blurs at ALL
+                // resolutions so Discord chat, settings, and crowded VCs stay locked at 60 FPS on iOS!
+                let zStyle = existingStyle;
+                if (!zStyle) {
+                    zStyle = document.createElement("style");
+                    zStyle.id = "lander-css-zoom-override";
+                    (document.head || root).appendChild(zStyle);
                 }
+                zStyle.textContent =
+                    "#app-mount * { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }";
             }
             root.style.setProperty("overflow", "\(scrollMode)", "important");
             if (body) {
