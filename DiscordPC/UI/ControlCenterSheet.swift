@@ -103,7 +103,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v9.9 Stealth")
+                                Text("v10.0 Stealth")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -319,16 +319,6 @@ struct ControlCenterSheet: View {
                         }
                     }
                     .tint(discordBlurple)
-
-                    Toggle(isOn: $preferences.hookNativeStealthUI) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Hook en Modo Stream (Capa Segura Hardware)")
-                            Text("Monta tu Hook original 'by lander' dentro de capa segura anti-captura (invisible en Go Live y grabaciones)")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .tint(discordGreen)
 
                     Toggle("Mostrar barra flotante de Zoom", isOn: $preferences.showFloatingControlPill)
                         .tint(discordBlurple)
@@ -906,7 +896,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v9.9")
+                    Text("Discord PC by lander v10.0")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

@@ -153,7 +153,7 @@ fn handle_client(mut stream: TcpStream) {
             }
         }
     } else {
-        let body = r#"{"service":"discord_pc_arrpc","version":"9.9.0","runtime":"rust-arm64"}"#;
+        let body = r#"{"service":"discord_pc_arrpc","version":"10.0.0","runtime":"rust-arm64"}"#;
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),

@@ -128,7 +128,7 @@ struct ContentView: View {
                 .zIndex(40)
             }
 
-            if preferences.hookEnabled && preferences.hookVisible && preferences.hookNativeStealthUI && !controller.isLoading && controller.loadError == nil {
+            if preferences.hookEnabled && preferences.hookVisible && !controller.isLoading && controller.loadError == nil {
                 SecureStealthOverlay(
                     passThroughTransparent: true,
                     clipAllHitsToRects: true,

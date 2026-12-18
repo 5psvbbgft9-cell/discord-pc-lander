@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v9.9 Stealth + x10b + Full Zoom)
+name: Build Discord PC by lander IPA (iOS v10.0 Stealth + x10b + Full Zoom)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v9.9 Equibop + Rust + Voice x10b + Stealth)
+    name: Compilar DiscordPC-Lander.ipa (v10.0 Equibop + Rust + Voice x10b + Stealth)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v9.9
+      - name: Checkout Discord PC by lander v10.0
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -76,7 +76,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v9.9)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.0)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -92,7 +92,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v9.9)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.0)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -116,15 +116,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v9.9 — Anti-Jetsam profundo -65% VRAM GPU + Go Live sin reinicios + Pantalla de inicio original de Discord PC + Hook original by lander en Modo Stream hardware 100% invisible + Volumen de Entrada 0%-200% corregido en serie real + Audio Bluetooth A2DP Stereo Hi-Fi con Micrófono del iPhone + Equicord 380+ plugins + WebRTC M159 + Rust ARM64; tamaño: ${IPA_SIZE}), listo para AltStore, SideStore, Sideloadly o TrollStore."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.0 — Anti-Jetsam profundo -65% VRAM GPU + Go Live sin reinicios + Pantalla de inicio original de Discord PC + Hook original by lander en Modo Stream hardware 100% invisible + Volumen de Entrada 0%-200% corregido en serie real + Audio Bluetooth A2DP Stereo Hi-Fi con Micrófono del iPhone + Equicord 380+ plugins + WebRTC M159 + Rust ARM64; tamaño: ${IPA_SIZE}), listo para AltStore, SideStore, Sideloadly o TrollStore."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v9.9 (Equibop iOS Port .ipa)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.0 (Equibop iOS Port .ipa)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v9.9 (Equibop iOS Port .ipa)" \
+              --title "Discord PC by lander v10.0 (Equibop iOS Port .ipa)" \
               --notes "$RELEASE_NOTES"
           fi
 

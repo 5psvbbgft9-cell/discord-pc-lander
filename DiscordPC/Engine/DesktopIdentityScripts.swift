@@ -479,10 +479,12 @@ enum DesktopIdentityScripts {
                     origEnumerateDevicesFn = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
                     navigator.mediaDevices.enumerateDevices = async function () {
                         const list = await refreshAudioDeviceCache();
-                        if (!Array.isArray(list)) return list;
+                        const srcList = Array.isArray(list) ? list : [];
                         let builtInCount = 0;
-                        return list.map((dev) => {
+                        let hasAudioInput = false;
+                        const mapped = srcList.map((dev) => {
                             if (!dev || dev.kind !== "audioinput") return dev;
+                            hasAudioInput = true;
                             const rawLabel = String(dev.label || "");
                             const cls = classifyMicLabel(rawLabel);
                             let displayLabel;
@@ -491,12 +493,12 @@ enum DesktopIdentityScripts {
                             } else {
                                 builtInCount++;
                                 displayLabel = builtInCount === 1
-                                    ? "Micrófono del iPhone (Yeti X)"
-                                    : "Micrófono del iPhone #" + builtInCount;
+                                    ? YETI_X_LABEL
+                                    : YETI_X_LABEL + " #" + builtInCount;
                             }
                             return {
                                 deviceId: dev.deviceId || "default",
-                                groupId: dev.groupId || "",
+                                groupId: dev.groupId || "lander-yeti-x",
                                 kind: "audioinput",
                                 label: displayLabel,
                                 toJSON() {
@@ -509,6 +511,24 @@ enum DesktopIdentityScripts {
                                 }
                             };
                         });
+                        // Guarantee Discord always sees "Micrófono (Yeti X)" even when WebKit hides devices before origGetUserMedia
+                        if (!hasAudioInput) {
+                            mapped.unshift({
+                                deviceId: "default",
+                                groupId: "lander-yeti-x",
+                                kind: "audioinput",
+                                label: YETI_X_LABEL,
+                                toJSON() {
+                                    return {
+                                        deviceId: this.deviceId,
+                                        groupId: this.groupId,
+                                        kind: this.kind,
+                                        label: this.label
+                                    };
+                                }
+                            });
+                        }
+                        return mapped;
                     };
                 }
             } catch (_) {}
@@ -1160,7 +1180,7 @@ enum DesktopIdentityScripts {
 
             // Opus Stereo + 510kbps High-Bitrate SDP patcher matching PC discord_voice x10b
             function mungeOpusStereoSDP(sdp) {
-                if (typeof sdp !== "string" || !sdp || !VOICE_X10_CONFIG || !VOICE_X10_CONFIG.enabled) {
+                if (typeof sdp !== "string" || !sdp) {
                     return sdp;
                 }
                 const sep = sdp.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
@@ -1297,7 +1317,7 @@ enum DesktopIdentityScripts {
                     if (typeof origFn !== "function") continue;
                     RTCPeerConnection.prototype[methodName] = function (desc, ...rest) {
                         try {
-                            if (desc && typeof desc.sdp === "string" && VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled) {
+                            if (desc && typeof desc.sdp === "string") {
                                 const patchedSdp = mungeOpusStereoSDP(desc.sdp);
                                 if (patchedSdp && patchedSdp !== desc.sdp) {
                                     const nextDesc = { type: desc.type, sdp: patchedSdp };
@@ -1361,8 +1381,13 @@ enum DesktopIdentityScripts {
                 let nativeMicAvail = 0;
                 let nativeMicRunning = false;
 
+                let nativeMicPacketCount = 0;
                 window.__landerPushNativeMicPCM = function (b64, srcSampleRate) {
                     if (!nativeMicRunning || !b64) return;
+                    nativeMicPacketCount++;
+                    if (nativeMicCtx && nativeMicCtx.state !== "running" && nativeMicCtx.state !== "closed") {
+                        nativeMicCtx.resume().catch(() => {});
+                    }
                     try {
                         const bin = atob(b64);
                         const len = bin.length;
@@ -1465,16 +1490,38 @@ enum DesktopIdentityScripts {
                             };
                             silentGain.connect(nativeMicProc);
                             nativeMicProc.connect(nativeMicDest);
+                            // CRITICAL iOS WebKit fix: ScriptProcessorNode MUST also connect through a 0-gain sink
+                            // to audioContext.destination or iOS WebKit's audio render thread NEVER fires onaudioprocess!
+                            const keepAliveSink = nativeMicCtx.createGain();
+                            keepAliveSink.gain.value = 0;
+                            nativeMicProc.connect(keepAliveSink);
+                            keepAliveSink.connect(nativeMicCtx.destination);
                             try { osc.start(); } catch (_) {}
                         }
                         if (nativeMicCtx.state !== "running") {
                             nativeMicCtx.resume().catch(() => {});
                         }
                         nativeMicRunning = true;
+                        nativeMicPacketCount = 0;
                         postNative(AUDIO_HANDLER, { event: "startNativeMic" });
                         const outStream = nativeMicDest.stream;
                         const track = outStream && outStream.getAudioTracks && outStream.getAudioTracks()[0];
                         if (!track) return null;
+                        spoofAudioTrack(track, true);
+                        try {
+                            const baseSettings = typeof track.getSettings === "function" ? track.getSettings() : {};
+                            track.getSettings = function () {
+                                return Object.assign({}, baseSettings, {
+                                    deviceId: "default",
+                                    groupId: "lander-yeti-x",
+                                    channelCount: 2,
+                                    sampleRate: 48000,
+                                    autoGainControl: false,
+                                    echoCancellation: false,
+                                    noiseSuppression: false
+                                });
+                            };
+                        } catch (_) {}
                         if (!track.__landerNativeStopPatched) {
                             track.__landerNativeStopPatched = true;
                             const origStop = track.stop.bind(track);
@@ -1569,6 +1616,18 @@ enum DesktopIdentityScripts {
                         throw err;
                     }
                 }
+
+                window.__landerNativeMicFallback = async function () {
+                    try {
+                        nativeMicRunning = false;
+                        const fallbackRaw = markLocalMicStream(await origGetUserMedia({
+                            audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+                        }));
+                        if (window.__landerHookBridge && typeof window.__landerHookBridge.switchMicStream === "function") {
+                            window.__landerHookBridge.switchMicStream(fallbackRaw);
+                        }
+                    } catch (_) {}
+                };
 
                 window.__landerSwitchLiveMicRoute = async function () {
                     try {
@@ -2409,6 +2468,8 @@ enum DesktopIdentityScripts {
                     "/* iOS Anti-Jetsam GPU VRAM Saver (zero feature loss) */",
                     "[class*='backdrop'], [class*='popout'], [class*='modal'], [class*='drawer'] { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }",
                     "li[id^='chat-messages-'] { contain: layout style !important; will-change: auto !important; }",
+                    "[class*='membersWrap_'] [role='listitem'], [class*='member_'] { content-visibility: auto !important; contain-intrinsic-size: auto 44px !important; contain: layout style !important; }",
+                    "[class*='tile_'], [class*='participant_'] { contain: layout style !important; }",
                     "html, body, #app-mount {",
                     "  -webkit-text-size-adjust: 100% !important;",
                     "  text-size-adjust: 100% !important;",

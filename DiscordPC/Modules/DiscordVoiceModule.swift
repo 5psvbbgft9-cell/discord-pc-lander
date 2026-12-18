@@ -75,6 +75,7 @@ final class DiscordVoiceModule: ObservableObject {
     private var nativeMicActive: Bool = false
     /// Callback delivering compact Base64 Int16 mono PCM frames (48 kHz / hardware rate) to WKWebView AudioBridge.
     var onNativeMicPCMChunk: (@Sendable (String, Double) -> Void)?
+    var onNativeMicFailed: (@MainActor () -> Void)?
 
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
@@ -105,7 +106,7 @@ final class DiscordVoiceModule: ObservableObject {
                 displayName: "Voice Modules x10b + Audio A2DP",
                 windowsBinary: "discord_voice.node (x10b)",
                 iosFramework: "AVAudioSession A2DP Split + Opus 510k Stereo + WebRTC M159",
-                version: "x10b (9.9.0)",
+                version: "x10b (10.0.0)",
                 status: status,
                 detail: detail
             )
@@ -979,20 +980,23 @@ final class DiscordVoiceModule: ObservableObject {
 
             let engine = AVAudioEngine()
             let inputNode = engine.inputNode
-            let hwFormat = inputNode.outputFormat(forBus: 0)
-            let sampleRate = hwFormat.sampleRate > 8000 ? hwFormat.sampleRate : 48_000.0
+            let rawInputFmt = inputNode.inputFormat(forBus: 0)
+            let tapFormat: AVAudioFormat? = (rawInputFmt.sampleRate >= 8000 && rawInputFmt.channelCount > 0)
+                ? rawInputFmt
+                : nil
 
-            // ~42ms buffer @ 48 kHz (~23 chunks/sec -> ultra-low CPU & smooth ring buffer)
-            let bufferFrames: AVAudioFrameCount = 2048
+            // ~40ms buffer @ 48 kHz (~24 chunks/sec -> crisp low-latency audio & minimal CPU)
+            let bufferFrames: AVAudioFrameCount = 1920
             let chunkCallback = self.onNativeMicPCMChunk
 
-            inputNode.installTap(onBus: 0, bufferSize: bufferFrames, format: hwFormat) { buffer, _ in
+            inputNode.installTap(onBus: 0, bufferSize: bufferFrames, format: tapFormat) { buffer, _ in
                 guard let cb = chunkCallback,
                       let floatData = buffer.floatChannelData else {
                     return
                 }
                 let frameCount = Int(buffer.frameLength)
                 guard frameCount > 0 else { return }
+                let sr = buffer.format.sampleRate > 8000 ? buffer.format.sampleRate : 48_000.0
                 let chCount = max(1, Int(buffer.format.channelCount))
                 var pcm16 = [Int16](repeating: 0, count: frameCount)
                 if chCount == 1 {
@@ -1012,7 +1016,7 @@ final class DiscordVoiceModule: ObservableObject {
                 let b64 = pcm16.withUnsafeBytes { rawBuf in
                     Data(rawBuf).base64EncodedString()
                 }
-                cb(b64, sampleRate)
+                cb(b64, sr)
             }
 
             engine.prepare()
@@ -1031,6 +1035,7 @@ final class DiscordVoiceModule: ObservableObject {
                 inputNode.removeTap(onBus: 0)
                 self.nativeMicEngine = nil
                 self.nativeMicActive = false
+                self.onNativeMicFailed?()
             }
         }
 
@@ -1046,7 +1051,7 @@ final class DiscordVoiceModule: ObservableObject {
                 }
             }
         case .denied:
-            break
+            onNativeMicFailed?()
         @unknown default:
             beginEngine()
         }

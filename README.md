@@ -1,4 +1,4 @@
-# Discord PC by lander — v9.9 (Equibop iOS Port)
+# Discord PC by lander — v10.0 (Equibop iOS Port)
 
 Cliente nativo de **Discord PC Original (Windows Desktop)** para iPhone (`com.lander.discordpc`), basado en la arquitectura open-source de **Equibop / Equicord**:
 
@@ -8,6 +8,14 @@ Cliente nativo de **Discord PC Original (Windows Desktop)** para iPhone (`com.la
 - **WebRTC.xcframework M159 ARM64** + audio de voz/videollamadas y segundo plano.
 - **Núcleo compilado en Rust ARM64 (`libdiscord_core_rs.a`)**: servidor local `arRPC` (`127.0.0.1:6463`), Krisp DSP, Zlib Gateway y verificación SHA-256.
 - **Zoom Libre 1%–500% desbloqueable** con botón flotante movible, barra rápida inline y centro de control (toque 3 dedos / doble toque 2 dedos / agitar).
+
+## Novedades v10.0
+
+- **Micrófono nativo 100% funcional con Bluetooth A2DP Hi-Fi**: corregido el bucle de renderizado de `ScriptProcessorNode` en WebKit iOS (conectado a `destination` en silencio), formato de captura nativo `inputFormat` en `AVAudioEngine`, dispositivo `"Micrófono (Yeti X)"` siempre visible en `enumerateDevices()` y fallback automático.
+- **Cero reinicios en canales con mucha gente**: eliminada la creación masiva de `<audio>` y `AnalyserNode` por cada participante en `onIncomingTrack`, desactivado `__yexConfiMod` (que acumulaba 2 MB por paquete de Gateway) y añadido `content-visibility: auto` en listas de miembros + piso nativo `0.58` para reducir VRAM GPU.
+- **Un solo Hook (solo Modo Stream)**: eliminado por completo el Hook duplicado no-stealth y sus funciones de plataforma/estado inyectadas dentro de Discord.
+- **Teclado libre al transmitir (Go Live)**: puedes abrir el teclado y escribir normalmente mientras transmites sin que el teclado salga jamás en tu transmisión.
+- **Estéreo real y paneo perfecto de las demás personas**: SDP `stereo=1;sprop-stereo=1;maxplaybackrate=48000;cbr=1` siempre activo en recepción y transmisión + salida A2DP Estéreo sin downmix mono.
 
 ## Novedades v9.9
 

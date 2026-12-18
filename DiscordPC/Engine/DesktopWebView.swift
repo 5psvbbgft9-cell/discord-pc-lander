@@ -121,16 +121,13 @@ final class DesktopWebController: ObservableObject {
     }
 
     func pushHookStreamModeUpdate() {
-        let hideHtml = DiscordPreferences.shared.hookNativeStealthUI || isStreamStealthActive
-        let js = DesktopIdentityScripts.setHookStreamHiddenJS(hidden: hideHtml)
+        let js = DesktopIdentityScripts.setHookStreamHiddenJS(hidden: true)
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
         containerView?.applyKeyboardStealthState()
     }
 
     func pushHookVisibilityUpdate() {
-        let prefs = DiscordPreferences.shared
-        let showHtmlHook = prefs.hookVisible && !prefs.hookNativeStealthUI
-        let js = DesktopIdentityScripts.setHookUserVisibleJS(visible: showHtmlHook)
+        let js = DesktopIdentityScripts.setHookUserVisibleJS(visible: false)
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
@@ -405,21 +402,14 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     }
 
     func applyKeyboardStealthState() {
-        if isKeyboardStealthActive() {
-            endEditing(true)
-            window?.endEditing(true)
-            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-            controller?.blurFocusedWebInput()
-            Self.setSystemKeyboardWindowsHidden(true)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if self.isKeyboardStealthActive() {
-                    Self.setSystemKeyboardWindowsHidden(true)
-                }
-            }
-        } else if Self.keyboardWindowsHidden {
+        // NEVER force-close or hide the keyboard from the user!
+        // During Discord Go Live, WKWebView.takeSnapshot() captures ONLY the WebView GPU surface,
+        // so UIRemoteKeyboardWindow is ALREADY 100% invisible to stream viewers while remaining
+        // fully open and usable for typing on your iPhone screen.
+        if Self.keyboardWindowsHidden {
             Self.setSystemKeyboardWindowsHidden(false)
         }
+        lockScrollForKeyboard()
     }
 
     @objc private func handleKeyboardNotification(_ notification: Notification) {
@@ -666,7 +656,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             // (which shrinks Discord's 100vw x 100vh into the top-left corner leaving gray gaps).
             // Clamp native UIKit scale to >= 0.68 for low-VRAM Retina backing store (-65% GPU RAM,
             // zero Jetsam crashes), delegating wider zooms (<68%) to CSS zoom + virtual desktop layout.
-            let nativeScale = CGFloat(min(max(result.pageZoom, 0.50), 1.0))
+            let nativeScale = CGFloat(min(max(result.pageZoom, 0.58), 1.0))
             if abs(webView.pageZoom - 1.0) > 0.001 {
                 webView.pageZoom = 1.0
             }
@@ -824,14 +814,10 @@ struct DesktopWebView: UIViewRepresentable {
                 forMainFrameOnly: true
             )
         )
-        let initialHtmlHookVisible = hookPrefs.hookVisible && !hookPrefs.hookNativeStealthUI
-        let initialStreamHidden = hookPrefs.hookNativeStealthUI || (
-            hookPrefs.streamProofMode && (
-                UIScreen.main.isCaptured ||
-                controller.isScreenSharing ||
-                DiscordClipsModule.shared.isRecording
-            )
-        )
+        // Non-stealth HTML Hook completely removed: main Discord WebView ALWAYS runs engineOnly=true
+        // with zero Hook DOM/CSS, while the ONLY visual Hook is the hardware-invisible StealthHookWebView.
+        let initialHtmlHookVisible = false
+        let initialStreamHidden = true
         userContent.addUserScript(
             WKUserScript(
                 source: DesktopIdentityScripts.setHookUserVisibleJS(visible: initialHtmlHookVisible),
@@ -850,7 +836,7 @@ struct DesktopWebView: UIViewRepresentable {
             if let hookScript = DiscordUpdaterModule.shared.hookUserScript(
                 streamHiddenInitially: initialStreamHidden,
                 userVisibleInitially: initialHtmlHookVisible,
-                engineOnly: hookPrefs.hookNativeStealthUI
+                engineOnly: true
             ) {
                 userContent.addUserScript(hookScript)
             }
@@ -985,6 +971,12 @@ struct DesktopWebView: UIViewRepresentable {
                 )
             }
         }
+        DiscordVoiceModule.shared.onNativeMicFailed = { [weak webView] in
+            webView?.evaluateJavaScript(
+                "if(window.__landerNativeMicFallback)window.__landerNativeMicFallback();",
+                completionHandler: nil
+            )
+        }
         context.coordinator.anchorView = container
         DiscordClipsModule.shared.attachWebView(webView)
         container.applyKeyboardStealthState()
@@ -1039,6 +1031,7 @@ struct DesktopWebView: UIViewRepresentable {
         uiView.webView.navigationDelegate = nil
         uiView.webView.uiDelegate = nil
         DiscordVoiceModule.shared.onNativeMicPCMChunk = nil
+        DiscordVoiceModule.shared.onNativeMicFailed = nil
         DiscordVoiceModule.shared.stopNativeMicCapture()
         if DiscordVoiceModule.shared.isCallActive {
             DiscordVoiceModule.shared.endCallAudio()
