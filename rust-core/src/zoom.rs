@@ -2,12 +2,12 @@ use serde::Serialize;
 
 pub const MIN_ZOOM: f64 = 0.01; // 1%
 pub const MAX_ZOOM: f64 = 5.00; // 500%
-// ZERO-JETSAM 2K/4K ZOOM ARCHITECTURE (v10.2):
-// For ALL zoom <= 1.0 (1280p, 1080p, 2K 2560px, 4K 3400px, down to 1%):
-// Keep WKWebView physical bounds 1:1 with the iPhone screen (page_zoom = 1.0) and apply exact
-// layout-level CSS zoom on <html> (css_zoom = zoom). WebKit allocates physical GPU IOSurface
-// backing stores strictly at the 1:1 screen size (~12 MB max even at 2K and 4K -> 9x-16x LESS VRAM!).
-// For zoom > 1.0, native WKWebView.pageZoom scales up to 500% with scrolling.
+// ZERO-BUG + ZERO-JETSAM ZOOM ARCHITECTURE (v10.3):
+// NEVER use CSS `html { zoom }` (which breaks iOS WebKit Floating-UI popouts, 100vh Settings modals,
+// and SVG <foreignObject> server icons). Instead, Swift applies pure native UIKit WKWebView bounds +
+// CGAffineTransform up to the device-safe VRAM budget (1920px @2x / 1600px @3x -> 100% native WebKit
+// layout, zero CSS zoom/transform!), and delegates only ultra-wide 2K/4K overflow to GPU body transform.
+const WK_MIN_NATIVE_SCALE: f64 = 0.465;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,8 +62,14 @@ pub fn compute_zoom(
 
     let (page_zoom, css_zoom, allow_scroll) = if zoom > 1.001 {
         (zoom, 1.0, true)
+    } else if zoom < WK_MIN_NATIVE_SCALE {
+        (
+            WK_MIN_NATIVE_SCALE,
+            (zoom / WK_MIN_NATIVE_SCALE).clamp(0.02, 1.0),
+            false,
+        )
     } else {
-        (1.0, zoom.clamp(0.02, 1.0), false)
+        (zoom, 1.0, false)
     };
 
     let effective_width = (safe_width / zoom).round().clamp(64.0, 40000.0) as i32;

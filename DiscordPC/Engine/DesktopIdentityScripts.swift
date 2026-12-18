@@ -415,9 +415,38 @@ enum DesktopIdentityScripts {
                 }
             } catch (_) {}
 
-            // Auto-resume suspended/interrupted AudioContexts when user drags Discord Input Volume slider or taps UI
-            for (const evName of ["pointerup", "touchend", "input", "change"]) {
+            // Pre-unlock a gesture-activated AudioContext on the very first user tap so iOS WKWebView
+            // NEVER starts lander_hook.js's C.engineCtx in suspended/silent state when joining voice!
+            function ensurePreUnlockedAudioContext() {
+                try {
+                    const Ctx = window.AudioContext || window.webkitAudioContext;
+                    if (!Ctx) return;
+                    if (!window.__landerPreUnlockedCtx || window.__landerPreUnlockedCtx.state === "closed") {
+                        try {
+                            window.__landerPreUnlockedCtx = new Ctx({ latencyHint: "interactive", sampleRate: 48000 });
+                        } catch (_) {
+                            window.__landerPreUnlockedCtx = new Ctx();
+                        }
+                    }
+                    const pctx = window.__landerPreUnlockedCtx;
+                    if (pctx && pctx.state !== "running" && typeof pctx.resume === "function") {
+                        pctx.resume().catch(() => {});
+                    }
+                    if (pctx && !pctx.__landerPrimed) {
+                        pctx.__landerPrimed = true;
+                        const buf = pctx.createBuffer(1, 1, pctx.sampleRate || 48000);
+                        const bs = pctx.createBufferSource();
+                        bs.buffer = buf;
+                        bs.connect(pctx.destination);
+                        bs.start(0);
+                    }
+                } catch (_) {}
+            }
+
+            // Auto-resume suspended/interrupted AudioContexts when user taps UI or drags volume slider
+            for (const evName of ["pointerdown", "touchstart", "pointerup", "touchend", "click", "input", "change"]) {
                 window.addEventListener(evName, () => {
+                    ensurePreUnlockedAudioContext();
                     if (activeAudioTracks.size > 0 || window.__landerHookActive) {
                         resumeAllAudioContexts();
                     }
@@ -761,13 +790,43 @@ enum DesktopIdentityScripts {
                         (el.getAttribute("aria-valuetext") || "") + " " +
                         labelled
                     ).toLowerCase();
-                    if (aria.includes("volumen de entrada") || aria.includes("input volume") || aria.includes("micrófono") || aria.includes("microphone")) {
+                    if (
+                        aria.includes("sensibilidad") ||
+                        aria.includes("sensitivity") ||
+                        aria.includes("umbral") ||
+                        aria.includes("threshold") ||
+                        aria.includes("atenuaci") ||
+                        aria.includes("attenuation") ||
+                        aria.includes("db")
+                    ) {
+                        return false;
+                    }
+                    const minAttr = parseFloat(el.getAttribute("aria-valuemin") || el.min || "0");
+                    if (Number.isFinite(minAttr) && minAttr < 0) {
+                        return false;
+                    }
+                    if (
+                        aria.includes("volumen de entrada") ||
+                        aria.includes("input volume") ||
+                        aria.includes("volumen del micrófono") ||
+                        aria.includes("volumen del microfono") ||
+                        aria.includes("microphone volume")
+                    ) {
                         return true;
                     }
                     let parent = el.parentElement;
-                    for (let depth = 0; depth < 6 && parent; depth++) {
+                    for (let depth = 0; depth < 5 && parent; depth++) {
                         const txt = (parent.textContent || "").toLowerCase();
-                        if (txt.length < 240 && (txt.includes("volumen de entrada") || txt.includes("input volume"))) {
+                        if (
+                            txt.length < 220 &&
+                            !txt.includes("sensibilidad") &&
+                            !txt.includes("sensitivity") &&
+                            !txt.includes("db") &&
+                            (txt.includes("volumen de entrada") ||
+                             txt.includes("input volume") ||
+                             txt.includes("volumen del micrófono") ||
+                             txt.includes("microphone volume"))
+                        ) {
                             return true;
                         }
                         parent = parent.parentElement;
@@ -777,10 +836,15 @@ enum DesktopIdentityScripts {
 
                 function readSliderScalar(el) {
                     if (!el) return null;
+                    const minAttr = parseFloat((el.getAttribute && el.getAttribute("aria-valuemin")) || el.min || "0");
+                    if (Number.isFinite(minAttr) && minAttr < 0) return null;
+                    const rawTextCheck = String((el.getAttribute && el.getAttribute("aria-valuetext")) || "").toLowerCase();
+                    if (rawTextCheck.includes("db")) return null;
                     const rawNow = el.getAttribute && el.getAttribute("aria-valuenow");
                     if (rawNow !== null && rawNow !== "") {
                         const num = parseFloat(rawNow);
                         if (Number.isFinite(num)) {
+                            if (num < 0) return null;
                             return Math.max(0.0, Math.min(2.0, num / 100.0));
                         }
                     }
@@ -1283,9 +1347,9 @@ enum DesktopIdentityScripts {
                 rawAudio.googNoiseSuppression = false;
                 rawAudio.googHighpassFilter = false;
                 rawAudio.googTypingNoiseDetection = false;
-                rawAudio.channelCount = VOICE_X10_CONFIG.stereo !== false ? 2 : 1;
-                rawAudio.sampleRate = 48000;
-                rawAudio.sampleSize = 16;
+                delete rawAudio.channelCount;
+                delete rawAudio.sampleRate;
+                delete rawAudio.sampleSize;
                 return Object.assign({}, constraints, { audio: rawAudio });
             }
 
@@ -1558,20 +1622,25 @@ enum DesktopIdentityScripts {
 
                     if (wantsAudio) {
                         if (nativeMicRunning) stopNativeMicBridge();
-                        postNative(AUDIO_HANDLER, { event: "callStarting" });
-                        if (!window.__landerBuiltInMicDeviceId && !window.__landerBtMicDeviceId) {
+                        // Only notify callStarting pre-emptively when Bluetooth is present;
+                        // for non-BT, WKUIDelegate.requestMediaCapturePermissionFor configures
+                        // .playAndRecord synchronously BEFORE granting permission (zero race!).
+                        if (routeCfg.bluetoothConnected === true) {
+                            postNative(AUDIO_HANDLER, { event: "callStarting" });
+                        }
+                        if (routeCfg.inputRoute === "bluetoothHFP" && !window.__landerBtMicDeviceId) {
                             await refreshAudioDeviceCache();
                         }
                     }
                     const effectiveConstraints = buildUncappedAudioConstraints(constraints);
                     if (wantsAudio && effectiveConstraints && typeof effectiveConstraints.audio === "object") {
+                        effectiveConstraints.audio.echoCancellation = false;
+                        effectiveConstraints.audio.noiseSuppression = false;
+                        effectiveConstraints.audio.autoGainControl = false;
                         if (routeCfg.inputRoute === "bluetoothHFP" && window.__landerBtMicDeviceId) {
                             effectiveConstraints.audio.deviceId = { ideal: window.__landerBtMicDeviceId };
-                        } else if (routeCfg.inputRoute !== "bluetoothHFP" && window.__landerBuiltInMicDeviceId) {
-                            effectiveConstraints.audio.deviceId = { ideal: window.__landerBuiltInMicDeviceId };
-                            effectiveConstraints.audio.echoCancellation = false;
-                            effectiveConstraints.audio.noiseSuppression = false;
-                            effectiveConstraints.audio.autoGainControl = false;
+                        } else {
+                            delete effectiveConstraints.audio.deviceId;
                         }
                     }
                     try {
@@ -1603,6 +1672,42 @@ enum DesktopIdentityScripts {
                         throw err;
                     }
                 }
+
+                // Universal Self-Healing Promoter: if WebKit's GPUProcess getUserMedia stream
+                // outputs strictly 0.0000 digital silence on iOS 17/18/26, seamlessly promote
+                // to Swift's in-process AVAudioEngine PCM bridge inside the live AudioContext!
+                let lastNativePromoteAt = 0;
+                window.__landerPromoteToNativeSwiftMic = function () {
+                    try {
+                        const now = Date.now();
+                        if (nativeMicRunning || (now - lastNativePromoteAt) < 8000 || now < nativeMicFallbackUntil) {
+                            return false;
+                        }
+                        lastNativePromoteAt = now;
+                        const nativeStream = acquireNativeBuiltInMicStream();
+                        if (!nativeStream) return false;
+                        if (window.__landerHookBridge && typeof window.__landerHookBridge.switchMicStream === "function") {
+                            if (window.__landerHookBridge.switchMicStream(nativeStream)) {
+                                return true;
+                            }
+                        }
+                        for (const pipe of Array.from(activeX10Pipelines)) {
+                            if (!pipe || pipe.closed || !pipe.ctx || !pipe.gain1) continue;
+                            try {
+                                const newSrc = window.__landerCreateNativeMicNode(pipe.ctx);
+                                if (!newSrc) continue;
+                                try { pipe.source.disconnect(pipe.gain1); } catch (_) {}
+                                pipe.source = newSrc;
+                                newSrc.connect(pipe.gain1);
+                                if (pipe.ctx.state !== "running") pipe.ctx.resume().catch(() => {});
+                                return true;
+                            } catch (_) {}
+                        }
+                        return false;
+                    } catch (_) {
+                        return false;
+                    }
+                };
 
                 window.__landerNativeMicFallback = async function () {
                     try {
@@ -2838,7 +2943,8 @@ enum DesktopIdentityScripts {
                     const imgSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
                     if (imgSrcDesc && imgSrcDesc.set && imgSrcDesc.get) {
                         const rewriteHiResAvatarUrl = (url) => {
-                            if (typeof url !== "string" || (window.__landerVirtualWidth || 0) < 1750) return url;
+                            const effW = Math.max(window.__landerVirtualWidth || 0, window.innerWidth || 0);
+                            if (typeof url !== "string" || effW < 1750) return url;
                             if (url.indexOf("cdn.discordapp.com/") === -1 && url.indexOf("media.discordapp.net/") === -1) return url;
                             if (url.indexOf("/avatars/") === -1 && url.indexOf("/icons/") === -1 && url.indexOf("/emojis/") === -1 && url.indexOf("/avatar-decorations") === -1) return url;
                             return url.replace(/([?&]size=)(?:128|160|240|256|300|320|480|512|600|640|1024|2048|4096)\b/i, "$164");
@@ -3100,22 +3206,18 @@ enum DesktopIdentityScripts {
                     zStyle.id = "lander-css-zoom-override";
                     (document.head || root).appendChild(zStyle);
                 }
-                // ZERO-JETSAM 2K/4K ENGINE:
-                // Use layout-level CSS zoom on <html> (NEVER transform: scale() on a 2560x1181 element!)
-                // WebKit computes layout at exact \(vwInt)x\(vhInt) desktop pixels while allocating physical
-                // GPU IOSurface backing stores strictly at the zoomed 1:1 iPhone screen size (~12 MB max
-                // even at 2K and 4K -> 9x-16x LESS VRAM!). Explicit px dimensions keep 100% edge-to-edge
-                // fill in Safari/WKWebView where 100vw does not divide by zoom, and -webkit-text-size-adjust: none
-                // completely blocks iOS Text Autosizer giant fonts!
+                // v10.3 ULTRA-WIDE 2K/4K OVERFLOW TRANSFORM (NEVER CSS `html { zoom }`!):
+                // Normal resolutions (100%, 1280p, 1600p Auto, 1920p Full HD) use 100% pure native UIKit
+                // WKWebView bounds+CGAffineTransform with cssZoom === 1.0 (zero CSS zoom, zero CSS transform!).
+                // Only ultra-wide 2K/4K overflow (> maxNativeWidthPt) enters this branch, using GPU
+                // `body { transform: scale(rem) }` so Floating-UI popouts, 100vh Settings modals, AND
+                // round/squircle SVG <foreignObject> server icons ALL render 100% natively without bugs!
                 zStyle.textContent =
-                    "html { zoom: \(z) !important; width: \(vw)px !important; height: \(vh)px !important; max-width: \(vw)px !important; max-height: \(vh)px !important; overflow: hidden !important; -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }" +
-                    "body, #app-mount { width: \(vw)px !important; height: \(vh)px !important; min-width: \(vw)px !important; min-height: \(vh)px !important; max-width: \(vw)px !important; max-height: \(vh)px !important; overflow: hidden !important; transform: none !important; -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }" +
+                    "html { zoom: 1 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }" +
+                    "body { position: relative !important; width: \(vw)px !important; height: \(vh)px !important; min-width: \(vw)px !important; min-height: \(vh)px !important; max-width: \(vw)px !important; max-height: \(vh)px !important; overflow: hidden !important; transform: scale(\(z)) !important; transform-origin: 0 0 !important; -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }" +
+                    "#app-mount { width: 100% !important; height: 100% !important; min-width: 100% !important; min-height: 100% !important; max-width: none !important; max-height: none !important; overflow: hidden !important; transform: none !important; }" +
                     "[class*='layerContainer_'] { width: \(vw)px !important; height: \(vh)px !important; }" +
-                    "[class*='app_'], [class*='appMount_'], [class*='layers_'], [class*='layer_'], [class*='base_'] { max-width: none !important; }" +
-                    "#app-mount * { -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }" +
-                    // iOS WebKit Bug 23113 fix: WKWebView resets CSS zoom inside SVG <foreignObject>,
-                    // which blew up Discord left-rail server icons & status-masked avatars to 100%.
-                    "@supports (-webkit-touch-callout: none) { svg foreignObject > * { transform: scale(\(z)) !important; transform-origin: 0 0 !important; } }";
+                    "#app-mount * { -webkit-text-size-adjust: none !important; text-size-adjust: none !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; will-change: auto !important; }";
             } else {
                 window.__landerVirtualWidth = 0;
                 window.__landerVirtualHeight = 0;
@@ -3124,6 +3226,8 @@ enum DesktopIdentityScripts {
                 if (body) {
                     body.style.removeProperty("width");
                     body.style.removeProperty("height");
+                    body.style.removeProperty("transform");
+                    body.style.removeProperty("transform-origin");
                 }
                 if (mount) {
                     mount.style.removeProperty("width");
@@ -3131,7 +3235,17 @@ enum DesktopIdentityScripts {
                     mount.style.removeProperty("transform");
                     mount.style.removeProperty("transform-origin");
                 }
-                if (existingStyle) {
+                if (\(vwInt) >= 1750) {
+                    let zStyle = existingStyle;
+                    if (!zStyle) {
+                        zStyle = document.createElement("style");
+                        zStyle.id = "lander-css-zoom-override";
+                        (document.head || root).appendChild(zStyle);
+                    }
+                    // Anti-Jetsam high-res VRAM guard at Full HD (1920p) with zero layout interference
+                    zStyle.textContent =
+                        "#app-mount * { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; will-change: auto !important; }";
+                } else if (existingStyle) {
                     existingStyle.remove();
                 }
             }

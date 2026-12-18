@@ -361,6 +361,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     private var lastAppliedSafeArea: UIEdgeInsets = .zero
     private var lastAppliedRespectSafeArea: Bool = true
     private var lastAppliedZoom: Double = -1
+    private var lastAppliedNativeScale: CGFloat = 1.0
     private var isPreviewingZoom: Bool = false
     private static var keyboardWindowsHidden: Bool = false
 
@@ -677,7 +678,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         isPreviewingZoom = true
         let base = max(lastAppliedZoom > 0 ? lastAppliedZoom : 1.0, 0.02)
         let ratio = CGFloat(min(max(targetZoom / base, 0.25), 4.0))
-        webView.transform = CGAffineTransform(scaleX: ratio, y: ratio)
+        let visualScale = lastAppliedNativeScale * ratio
+        webView.transform = CGAffineTransform(scaleX: visualScale, y: visualScale)
     }
 
     func clearZoomPreview() {
@@ -741,17 +743,36 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let safeZoom = max(result.zoom, 0.02)
         let virtualWidth = Double(viewWidth) / safeZoom
         let virtualHeight = Double(viewHeight) / safeZoom
-
-        // ALWAYS keep WKWebView physical bounds 1:1 with the iPhone screen (NEVER bounds/0.58 or
-        // giant transform: scale() backing stores!). Physical IOSurface VRAM stays ~12 MB even at 2K/4K!
-        webView.transform = .identity
-        webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
-        webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+        let remainingTransformScale: Double
 
         if result.zoom <= 1.001 {
+            // v10.3 ZERO-BUG + ZERO-JETSAM NATIVE VIRTUAL MONITOR:
+            // Keep 100% native WebKit layout (NO CSS `html { zoom }`, NO broken popouts, NO shrunk
+            // Settings modal, NO square SVG server icons!) by scaling WKWebView bounds+CGAffineTransform
+            // up to a device-safe VRAM budget (1920pt @2x = 27MB max; 1600pt @3x = 42MB max).
+            // Only ultra-wide 2K/4K overflow (> maxNativeWidthPt) uses a clean GPU body transform!
+            let screenScale = max(Double(window?.screen.scale ?? UIScreen.main.scale), 2.0)
+            let maxNativeWidthPt = screenScale <= 2.1 ? 1920.0 : 1600.0
+            let minNativeScale = min(1.0, max(Double(viewWidth) / maxNativeWidthPt, 0.42))
+            let nativeScale = min(1.0, max(safeZoom, minNativeScale))
+            remainingTransformScale = (safeZoom < nativeScale - 0.001)
+                ? max(0.05, min(1.0, safeZoom / nativeScale))
+                : 1.0
+
             if abs(webView.pageZoom - 1.0) > 0.001 {
                 webView.pageZoom = 1.0
             }
+            let cgNative = CGFloat(nativeScale)
+            lastAppliedNativeScale = cgNative
+            webView.transform = .identity
+            webView.bounds = CGRect(
+                x: 0,
+                y: 0,
+                width: viewWidth / cgNative,
+                height: viewHeight / cgNative
+            )
+            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+            webView.transform = CGAffineTransform(scaleX: cgNative, y: cgNative)
             webView.scrollView.isScrollEnabled = false
             if webView.scrollView.contentOffset != .zero {
                 webView.scrollView.contentOffset = .zero
@@ -759,7 +780,12 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             effectiveSafeDivisor = CGFloat(safeZoom)
         } else {
             // Zoomed IN (>100% up to 500%): 1:1 bounds + native WKWebView.pageZoom with scrolling
+            remainingTransformScale = 1.0
+            lastAppliedNativeScale = 1.0
             let targetPageZoom = CGFloat(min(result.zoom, 5.0))
+            webView.transform = .identity
+            webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
+            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
             if abs(webView.pageZoom - targetPageZoom) > 0.001 {
                 webView.pageZoom = targetPageZoom
             }
@@ -769,7 +795,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
         if force || zoomChanged || widthChanged || heightChanged {
             let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
-                cssZoom: result.cssZoom,
+                cssZoom: remainingTransformScale,
                 virtualWidth: virtualWidth,
                 virtualHeight: virtualHeight,
                 allowScroll: result.allowScroll
@@ -2080,7 +2106,7 @@ struct DesktopWebView: UIViewRepresentable {
             if isStrictDiscordOrigin(origin.host) {
                 let prefs = DiscordPreferences.shared
                 if type == .microphone || type == .cameraAndMicrophone {
-                    DiscordVoiceModule.shared.beginCallAudio(
+                    DiscordVoiceModule.shared.prepareAndBeginCallAudio(
                         mode: prefs.callAudioMode,
                         speakerPreferred: prefs.speakerRoutePreferred
                     )
