@@ -2,15 +2,14 @@ use serde::Serialize;
 
 pub const MIN_ZOOM: f64 = 0.01; // 1%
 pub const MAX_ZOOM: f64 = 5.00; // 500%
-// v10.8 ANTI-JETSAM <=680k pt2 VRAM + FULL 1%..500% INDEPENDENT WIDTH/HEIGHT SCALE ARCHITECTURE:
-// 1) Never set WKWebView.pageZoom < 1.0 (which shrinks Discord into the top-left corner on iOS).
-// 2) Never apply CSS `transform: scale(...)` to #app-mount (which breaks ResizeObserver voice stage).
-// 3) Cap WKWebView native bounds area strictly at MAX_VIRTUAL_AREA_PT2 = 680_000 pt² (~22 MB max/layer
-//    at @3x instead of ~52 MB/layer -> saves ~160 MB GPU VRAM in WebContent to stop Jetsam restarts!).
-//    Any zoom-out beyond the 680k VRAM floor cleanly delegates the uniform factor `css_zoom` to
-//    WebKit native `html { zoom }` (single unified coordinate space, zero gray gaps!).
-pub const WK_MIN_NATIVE_SCALE: f64 = 0.45;
-pub const MAX_VIRTUAL_AREA_PT2: f64 = 680_000.0;
+// v10.9 ZERO-POPUP-BUG PURE UIKIT BOUNDS + <=920k pt² VRAM CAP:
+// 1) Never set WKWebView.pageZoom < 1.0 (shrinks Discord into top-left corner on iOS).
+// 2) Never apply CSS `transform: scale(...)` to #app-mount (breaks ResizeObserver voice stage).
+// 3) Never apply CSS `html { zoom }` (breaks position:fixed profile popouts, dropdowns & Settings modal!).
+// 4) Pure UIKit `webView.bounds = (bw, bh)` + `CGAffineTransform(scaleX, scaleY)` with area capped
+//    cleanly at MAX_VIRTUAL_AREA_PT2 = 920_000 pt² preserving exact Ancho/Largo aspect ratio!
+pub const WK_MIN_NATIVE_SCALE: f64 = 0.30;
+pub const MAX_VIRTUAL_AREA_PT2: f64 = 920_000.0;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,7 +22,7 @@ pub struct ZoomComputation {
     pub allow_scroll: bool,
 }
 
-/// Computes exact zoom metrics across the full 1%..500% range with strict <=680k pt² VRAM cap.
+/// Computes exact zoom metrics across the full 1%..500% range with pure UIKit scaling (css_zoom = 1.0 always).
 /// scale_mode: 0 = auto, 1 = compact, 2 = desktop1280, 3 = custom (1%..500%)
 pub fn compute_zoom(
     view_width: f64,
@@ -48,7 +47,7 @@ pub fn compute_zoom(
     };
 
     let raw_zoom = match scale_mode {
-        // Auto crisp PC monitor scale (fits 100% edge-to-edge with ultra-low VRAM)
+        // Auto crisp PC monitor scale (fits 100% edge-to-edge with zero broken popups)
         0 => {
             let target = if is_landscape { 1320.0 } else { 820.0 };
             safe_width / target
@@ -77,15 +76,11 @@ pub fn compute_zoom(
         let area_min_scale = ((safe_width * safe_height) / MAX_VIRTUAL_AREA_PT2).sqrt();
         let min_native = WK_MIN_NATIVE_SCALE.max(area_min_scale).min(1.0);
         let native_scale = zoom.clamp(min_native, 1.0);
-        let remaining_css = if zoom < native_scale {
-            (zoom / native_scale).clamp(0.01, 1.0)
-        } else {
-            1.0
-        };
-        (native_scale, remaining_css, false)
+        // Always 1.0: never inject CSS `html { zoom }` (breaks Discord fixed popups & Settings).
+        (native_scale, 1.0, false)
     };
 
-    let effective_width = (safe_width / zoom).round().clamp(64.0, 100000.0) as i32;
+    let effective_width = (safe_width / page_zoom).round().clamp(64.0, 2400.0) as i32;
     let percent = (zoom * 100.0).round().clamp(1.0, 500.0) as i32;
 
     ZoomComputation {
@@ -124,19 +119,19 @@ mod tests {
     }
 
     #[test]
-    fn zoom_below_vram_floor_splits_into_root_css_zoom_safely() {
+    fn zoom_below_vram_floor_clamps_without_css_zoom() {
         let res = compute_zoom(852.0, 393.0, true, 3, 0.10);
         let expected_native = ((852.0_f64 * 393.0_f64) / MAX_VIRTUAL_AREA_PT2).sqrt().max(WK_MIN_NATIVE_SCALE);
         assert!((res.zoom - 0.10).abs() < 1e-9);
         assert!((res.page_zoom - expected_native).abs() < 1e-9);
-        assert!((res.page_zoom * res.css_zoom - 0.10).abs() < 1e-6);
+        assert!((res.css_zoom - 1.0).abs() < 1e-9);
         assert!(!res.allow_scroll);
         assert_eq!(res.percent, 10);
 
         let min_res = compute_zoom(852.0, 393.0, true, 3, 0.01);
         assert_eq!(min_res.percent, 1);
         assert!((min_res.page_zoom - expected_native).abs() < 1e-9);
-        assert!(min_res.css_zoom >= 0.01 && min_res.css_zoom < 0.05);
+        assert!((min_res.css_zoom - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -157,8 +152,8 @@ mod tests {
     #[test]
     fn auto_and_invalid_inputs_stay_safe() {
         let auto_landscape = compute_zoom(852.0, 393.0, true, 0, 1.0);
-        assert!(auto_landscape.page_zoom >= 0.65);
-        assert!(auto_landscape.css_zoom > 0.8 && auto_landscape.css_zoom <= 1.0);
+        assert!(auto_landscape.page_zoom >= 0.60);
+        assert!((auto_landscape.css_zoom - 1.0).abs() < 1e-9);
         assert!(!auto_landscape.allow_scroll);
 
         let nan_res = compute_zoom(f64::NAN, 852.0, false, 3, f64::NAN);

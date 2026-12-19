@@ -110,6 +110,7 @@ struct StealthHookWebView: UIViewRepresentable {
         let rectBox: StealthRectBox
         weak var hookWebView: WKWebView?
         private var meterTask: Task<Void, Never>?
+        private var didCommitInitialLoad: Bool = false
 
         init(controller: DesktopWebController, rectBox: StealthRectBox) {
             self.controller = controller
@@ -127,22 +128,59 @@ struct StealthHookWebView: UIViewRepresentable {
                 return
             }
             let lower = url.absoluteString.lowercased()
-            if lower == "about:blank" || lower.hasPrefix("about:srcdoc") {
+            if lower == "about:blank" || lower.hasPrefix("about:srcdoc") || lower.hasPrefix("blob:") || lower.hasPrefix("data:") {
                 decisionHandler(.allow)
                 return
             }
-            // ONLY allow initial loadHTMLString(_, baseURL: "https://discord.com/") while webView.url == nil.
-            // Cancel any reload or external/discord.com navigation so Reset (R) NEVER stacks a 2nd Discord app!
-            if navigationAction.navigationType == .other,
-               url.absoluteString == "https://discord.com/",
-               webView.url == nil {
+            // Allow the initial loadHTMLString(_, baseURL: "https://discord.com/") unconditionally
+            // (webView.url can already be non-nil on iOS 17/18/26 when decidePolicyFor fires).
+            // Block any subsequent reload/navigation so Reset (R) NEVER stacks a 2nd Discord page!
+            if !didCommitInitialLoad && (lower == "https://discord.com/" || lower == "https://discord.com") {
                 decisionHandler(.allow)
                 return
             }
             decisionHandler(.cancel)
         }
 
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            didCommitInitialLoad = true
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            didCommitInitialLoad = true
+            // Guarantee #yex-root is visible inside safe viewport bounds (never hidden behind Dynamic Island/offscreen)
+            let ensureVisibleJS = """
+            (() => {
+                try {
+                    if (document.documentElement) {
+                        document.documentElement.classList.remove('lander-hook-hidden', 'lander-hook-stealth');
+                    }
+                    const root = document.getElementById('yex-root');
+                    if (root) {
+                        root.style.display = 'flex';
+                        root.style.visibility = 'visible';
+                        root.style.opacity = '1';
+                        const vw = window.innerWidth || 390;
+                        const vh = window.innerHeight || 844;
+                        const rect = root.getBoundingClientRect();
+                        const minTop = Math.max(54, Math.min(80, Math.round(vh * 0.08)));
+                        if (rect.top < minTop || rect.top > vh - 60) {
+                            root.style.top = minTop + 'px';
+                        }
+                        if (rect.left < 6 || rect.left > vw - 120) {
+                            root.style.left = '8px';
+                        }
+                    }
+                    if (typeof window.__landerReportStealthRects === 'function') {
+                        window.__landerReportStealthRects();
+                        setTimeout(window.__landerReportStealthRects, 120);
+                        setTimeout(window.__landerReportStealthRects, 400);
+                    }
+                } catch (_) {}
+            })();
+            """
+            webView.evaluateJavaScript(ensureVisibleJS, completionHandler: nil)
+
             // Pull current live params from main Discord audio engine into Stealth UI
             controller.evaluateHookJS("window.__landerHookBridge && window.__landerHookBridge.exportParams ? window.__landerHookBridge.exportParams() : null") { [weak self] raw in
                 guard let self, let jsonStr = raw as? String, !jsonStr.isEmpty else { return }

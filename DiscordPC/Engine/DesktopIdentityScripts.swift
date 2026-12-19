@@ -952,15 +952,33 @@ enum DesktopIdentityScripts {
                     if (INPUT_VOL_MATCH_RE.test(aria)) {
                         return true;
                     }
+                    // Check immediate preceding sibling label/heading first
+                    let sib = el.previousElementSibling;
+                    for (let s = 0; s < 3 && sib; s++) {
+                        const stxt = (sib.textContent || "").trim();
+                        if (stxt.length > 0 && stxt.length <= 120) {
+                            if (INPUT_VOL_MATCH_RE.test(stxt)) return true;
+                            if (INPUT_VOL_REJECT_RE.test(stxt)) return false;
+                        }
+                        sib = sib.previousElementSibling;
+                    }
+                    // Walk up ancestors ONLY while this container owns THIS single slider!
+                    // Stops before the shared flex row containing BOTH "Volumen de entrada" and "Volumen de salida"!
                     let parent = el.parentElement;
                     for (let depth = 0; depth < 4 && parent; depth++) {
+                        const slidersInContainer = parent.querySelectorAll
+                            ? parent.querySelectorAll('[role="slider"], input[type="range"]').length
+                            : 1;
+                        if (slidersInContainer > 1) {
+                            break;
+                        }
                         const txt = (parent.textContent || "").trim();
-                        if (txt.length > 0 && txt.length <= 160) {
-                            if (INPUT_VOL_REJECT_RE.test(txt)) {
-                                return false;
-                            }
+                        if (txt.length > 0 && txt.length <= 180) {
                             if (INPUT_VOL_MATCH_RE.test(txt)) {
                                 return true;
+                            }
+                            if (INPUT_VOL_REJECT_RE.test(txt)) {
+                                return false;
                             }
                         }
                         parent = parent.parentElement;
@@ -1497,6 +1515,14 @@ enum DesktopIdentityScripts {
 
             if (typeof RTCPeerConnection !== "undefined" && RTCPeerConnection.prototype && !RTCPeerConnection.prototype.__landerX10SDPWrapped) {
                 RTCPeerConnection.prototype.__landerX10SDPWrapped = true;
+                for (const trackMethod of ["addTrack", "addTransceiver"]) {
+                    const origTrackFn = RTCPeerConnection.prototype[trackMethod];
+                    if (typeof origTrackFn !== "function") continue;
+                    RTCPeerConnection.prototype[trackMethod] = function (...args) {
+                        registerTrackedPC(this);
+                        return origTrackFn.apply(this, args);
+                    };
+                }
                 for (const methodName of ["setLocalDescription", "setRemoteDescription"]) {
                     const origFn = RTCPeerConnection.prototype[methodName];
                     if (typeof origFn !== "function") continue;
@@ -1555,133 +1581,51 @@ enum DesktopIdentityScripts {
                     return stream;
                 }
 
-                // Native AVAudioEngine -> WebAudio Ring Buffer Bridge (iPhone Built-in Mic + Bluetooth A2DP Stereo!)
-                // Because WKWebView NEVER calls WebKit's getUserMedia({ audio: true }) when using the iPhone mic
-                // AND locks navigator.audioSession.type = "playback", Apple's isolated WebKit GPUProcess NEVER
-                // activates 8kHz mono HFP SCO! Bluetooth stays 100% locked in 48kHz Stereo A2DP.
-                const nativeMicRing = new Float32Array(32768);
-                let nativeMicWrite = 0;
-                let nativeMicRead = 0;
-                let nativeMicAvail = 0;
+                // v10.9 Hardware-Native AudioBufferSourceNode Bridge (iPhone Built-in Mic + Bluetooth 48 kHz Stereo A2DP!)
+                // Replaces deprecated ScriptProcessorNode (which stalls/silences on iOS 17/18/26 WebKit) with
+                // WebKit's native C++ SIMD AudioBufferSourceNode scheduler feeding a persistent stereo GainNode bus.
                 let nativeMicPacketCount = 0;
+                let nativeMicScheduledCount = 0;
                 let nativeMicFallbackUntil = 0;
-                let nativeMicResamplePos = 0.0;
-                let nativeMicPrevSample = 0.0;
-                let nativeMicLastOut = 0.0;
-                let nativeMicFadeInRem = 0;
-                let nativeMicUnderrunFadeRem = 0;
-                let nativeMicInUnderrun = false;
-                let nativeMicPrimed = false;
-                let nativeMicProcHolder = null;
+                let nativeMicNextPlayTime = 0.0;
+                let nativeMicBusHolder = null;
                 let nativeMicDirectTap = null;
                 window.__landerNativeMicTargetSR = 48000;
 
                 function resetNativeMicRingState() {
-                    nativeMicWrite = 0;
-                    nativeMicRead = 0;
-                    nativeMicAvail = 0;
-                    nativeMicResamplePos = 0.0;
-                    nativeMicPrevSample = 0.0;
-                    nativeMicLastOut = 0.0;
-                    nativeMicFadeInRem = 0;
-                    nativeMicUnderrunFadeRem = 0;
-                    nativeMicInUnderrun = false;
-                    nativeMicPrimed = false;
+                    nativeMicNextPlayTime = 0.0;
                 }
                 resetNativeMicRingStateFn = resetNativeMicRingState;
 
-                window.__landerReadNativeMicSamples = function (outL, outR, count) {
-                    const ringLen = nativeMicRing.length;
-                    const ringMask = ringLen - 1;
-                    if (!nativeMicPrimed) {
-                        if (nativeMicAvail >= 1024) {
-                            nativeMicPrimed = true;
-                            nativeMicFadeInRem = 64;
-                            nativeMicInUnderrun = false;
-                        } else {
-                            for (let i = 0; i < count; i++) {
-                                outL[i] = 0;
-                                if (outR) outR[i] = 0;
-                            }
-                            return;
-                        }
-                    }
-                    for (let i = 0; i < count; i++) {
-                        let sample = 0;
-                        if (nativeMicAvail > 0) {
-                            sample = nativeMicRing[nativeMicRead];
-                            nativeMicRead = (nativeMicRead + 1) & ringMask;
-                            nativeMicAvail--;
-                            if (nativeMicInUnderrun) {
-                                nativeMicInUnderrun = false;
-                                nativeMicFadeInRem = 64;
-                            }
-                            if (nativeMicFadeInRem > 0) {
-                                const g = (65 - nativeMicFadeInRem) / 64.0;
-                                sample *= g;
-                                nativeMicFadeInRem--;
-                            }
-                            nativeMicLastOut = sample;
-                        } else {
-                            if (!nativeMicInUnderrun) {
-                                nativeMicInUnderrun = true;
-                                nativeMicUnderrunFadeRem = 64;
-                            }
-                            if (nativeMicUnderrunFadeRem > 0) {
-                                nativeMicUnderrunFadeRem--;
-                                sample = nativeMicLastOut * (nativeMicUnderrunFadeRem / 64.0);
-                            } else {
-                                sample = 0;
-                                nativeMicLastOut = 0;
-                            }
-                        }
-                        outL[i] = sample;
-                        if (outR) outR[i] = sample;
-                    }
-                };
-
-                // Returns a per-caller unity GainNode fanned out from ONE singleton ScriptProcessorNode
-                // inside the shared AudioContext — guarantees ZERO double-reading of the ring buffer
-                // AND survives caller disconnect() calls without tearing down the live nativeMicDest pipeline!
+                // Returns a per-caller unity stereo GainNode fanned out from ONE persistent nativeMicBus
+                // inside the shared AudioContext — zero deprecated ScriptProcessorNode, zero silent-input stalls!
                 window.__landerCreateNativeMicNode = function (ctx) {
                     if (!ctx) return null;
                     window.__landerNativeMicTargetSR = ctx.sampleRate || 48000;
 
-                    if (!nativeMicProcHolder || nativeMicProcHolder.ctx !== ctx || ctx.state === "closed") {
-                        if (nativeMicProcHolder) {
-                            try { nativeMicProcHolder.proc.onaudioprocess = null; } catch (_) {}
-                            try { nativeMicProcHolder.proc.disconnect(); } catch (_) {}
-                            try { nativeMicProcHolder.osc.stop(); } catch (_) {}
-                            try { nativeMicProcHolder.wakeGain.disconnect(); } catch (_) {}
-                            try { nativeMicProcHolder.keepAliveSink.disconnect(); } catch (_) {}
-                            nativeMicProcHolder = null;
+                    if (!nativeMicBusHolder || nativeMicBusHolder.ctx !== ctx || ctx.state === "closed") {
+                        if (nativeMicBusHolder) {
+                            try { nativeMicBusHolder.bus.disconnect(); } catch (_) {}
+                            try { nativeMicBusHolder.keepAliveSink.disconnect(); } catch (_) {}
+                            nativeMicBusHolder = null;
                         }
-                        // CRITICAL iOS WebKit fix: NEVER connect gain=0 into ScriptProcessorNode!
-                        // WebKit's silent-input optimization skips onaudioprocess when input is exact 0.
-                        // Using 1e-7 (-140 dBFS, inaudible) forces WebKit to pump every audio block reliably!
-                        const wakeGain = ctx.createGain();
-                        wakeGain.gain.value = 1e-7;
-                        const osc = ctx.createOscillator();
-                        osc.frequency.value = 1;
-                        osc.connect(wakeGain);
+                        const bus = ctx.createGain();
+                        bus.gain.value = 1.0;
+                        try {
+                            bus.channelCount = 2;
+                            bus.channelCountMode = "explicit";
+                            bus.channelInterpretation = "speakers";
+                        } catch (_) {}
 
-                        const proc = ctx.createScriptProcessor(1024, 1, 2);
-                        proc.onaudioprocess = function (ev) {
-                            const outL = ev.outputBuffer.getChannelData(0);
-                            const outR = ev.outputBuffer.numberOfChannels > 1 ? ev.outputBuffer.getChannelData(1) : null;
-                            window.__landerReadNativeMicSamples(outL, outR, outL.length);
-                        };
-                        wakeGain.connect(proc);
-
-                        // Mandatory iOS WebKit pull-graph anchor (1e-8 sink prevents WebKit destination prune)
+                        // Subtle pull-graph anchor (1e-8) keeps WebKit's audio render thread clocked continuously
                         const keepAliveSink = ctx.createGain();
                         keepAliveSink.gain.value = 1e-8;
-                        proc.connect(keepAliveSink);
+                        bus.connect(keepAliveSink);
                         keepAliveSink.connect(ctx.destination);
-                        try { osc.start(); } catch (_) {}
 
-                        nativeMicProcHolder = { ctx, osc, wakeGain, proc, keepAliveSink };
-                        ctx.__landerNativeMicKeepAlive = nativeMicProcHolder;
+                        nativeMicBusHolder = { ctx, bus, keepAliveSink };
+                        nativeMicNextPlayTime = 0.0;
+                        ctx.__landerNativeMicKeepAlive = nativeMicBusHolder;
                     }
 
                     const tap = ctx.createGain();
@@ -1691,94 +1635,70 @@ enum DesktopIdentityScripts {
                         tap.channelCountMode = "explicit";
                         tap.channelInterpretation = "speakers";
                     } catch (_) {}
-                    nativeMicProcHolder.proc.connect(tap);
+                    nativeMicBusHolder.bus.connect(tap);
                     return tap;
                 };
 
                 window.__landerPushNativeMicPCM = function (b64, srcSampleRate) {
                     if (!nativeMicRunning || !b64) return;
                     nativeMicPacketCount++;
-                    if (nativeMicCtx && nativeMicCtx.state !== "running" && nativeMicCtx.state !== "closed") {
-                        try { nativeMicCtx.resume().catch(() => {}); } catch (_) {}
+                    const activeCtx = (nativeMicBusHolder && nativeMicBusHolder.ctx && nativeMicBusHolder.ctx.state !== "closed")
+                        ? nativeMicBusHolder.ctx
+                        : nativeMicCtx;
+                    if (!activeCtx || activeCtx.state === "closed") return;
+                    if (activeCtx.state !== "running") {
+                        try { activeCtx.resume().catch(() => {}); } catch (_) {}
                     }
+                    if (!nativeMicBusHolder || nativeMicBusHolder.ctx !== activeCtx) {
+                        window.__landerCreateNativeMicNode(activeCtx);
+                    }
+                    if (!nativeMicBusHolder || !nativeMicBusHolder.bus) return;
                     try {
                         const bin = atob(b64);
                         const len = bin.length;
                         const count = len >> 1;
                         if (count <= 0) return;
-                        const targetSr = window.__landerNativeMicTargetSR || (nativeMicCtx && nativeMicCtx.sampleRate) || 48000;
-                        const inSr = (typeof srcSampleRate === "number" && srcSampleRate > 8000) ? srcSampleRate : targetSr;
-                        const ringLen = nativeMicRing.length;
-                        const ringMask = ringLen - 1;
+                        const inSr = (typeof srcSampleRate === "number" && srcSampleRate >= 8000 && srcSampleRate <= 96000)
+                            ? srcSampleRate
+                            : (activeCtx.sampleRate || 48000);
 
-                        const tmp = new Float32Array(count);
+                        const buf = activeCtx.createBuffer(1, count, inSr);
+                        const ch0 = buf.getChannelData(0);
                         for (let i = 0; i < count; i++) {
                             const lo = bin.charCodeAt(i * 2);
                             const hi = bin.charCodeAt(i * 2 + 1);
                             let s = (hi << 8) | lo;
                             if (s >= 32768) s -= 65536;
-                            tmp[i] = s / 32768.0;
+                            ch0[i] = s / 32768.0;
                         }
 
-                        if (Math.abs(inSr - targetSr) < 50) {
-                            for (let i = 0; i < count; i++) {
-                                nativeMicRing[nativeMicWrite] = tmp[i];
-                                nativeMicWrite = (nativeMicWrite + 1) & ringMask;
-                                if (nativeMicAvail < ringLen) {
-                                    nativeMicAvail++;
-                                } else {
-                                    nativeMicRead = (nativeMicRead + 1) & ringMask;
-                                }
-                            }
-                            nativeMicResamplePos = 0.0;
-                            nativeMicPrevSample = tmp[count - 1];
-                        } else {
-                            // Phase-continuous linear resampler across chunk boundaries (zero boundary clicks!)
-                            const ratio = inSr / targetSr;
-                            let pos = nativeMicResamplePos;
-                            const limit = count - 1;
-                            while (pos < limit) {
-                                let sample;
-                                if (pos < 0) {
-                                    const frac = pos + 1.0;
-                                    sample = nativeMicPrevSample + (tmp[0] - nativeMicPrevSample) * frac;
-                                } else {
-                                    const idx = Math.floor(pos);
-                                    const frac = pos - idx;
-                                    const s0 = tmp[idx];
-                                    const s1 = tmp[idx + 1];
-                                    sample = s0 + (s1 - s0) * frac;
-                                }
-                                nativeMicRing[nativeMicWrite] = sample;
-                                nativeMicWrite = (nativeMicWrite + 1) & ringMask;
-                                if (nativeMicAvail < ringLen) {
-                                    nativeMicAvail++;
-                                } else {
-                                    nativeMicRead = (nativeMicRead + 1) & ringMask;
-                                }
-                                pos += ratio;
-                            }
-                            nativeMicPrevSample = tmp[count - 1];
-                            nativeMicResamplePos = pos - count;
-                        }
+                        const src = activeCtx.createBufferSource();
+                        src.buffer = buf;
+                        src.connect(nativeMicBusHolder.bus);
 
-                        // v10.7: Calibrated for ~85 ms 24 kHz Swift batches (4096 samples @ 48 kHz per batch).
-                        // Keep ~6144..12288 samples headroom so normal batch arrival NEVER trims live speech!
-                        if (nativeMicAvail > 14336) {
-                            const excess = nativeMicAvail - 6144;
-                            const drop = nativeMicAvail > 20480 ? Math.min(excess, 4096) : Math.min(512, excess);
-                            nativeMicRead = (nativeMicRead + drop) & ringMask;
-                            nativeMicAvail -= drop;
+                        const now = activeCtx.currentTime || 0;
+                        if (!Number.isFinite(nativeMicNextPlayTime) || nativeMicNextPlayTime < now + 0.010) {
+                            nativeMicNextPlayTime = now + 0.032;
+                        } else if (nativeMicNextPlayTime > now + 0.260) {
+                            nativeMicNextPlayTime = now + 0.055;
                         }
+                        const startAt = nativeMicNextPlayTime;
+                        nativeMicNextPlayTime = startAt + buf.duration;
+                        src.onended = () => {
+                            try { src.disconnect(); } catch (_) {}
+                        };
+                        src.start(startAt);
+                        nativeMicScheduledCount++;
                     } catch (_) {}
                 };
 
                 window.__landerGetMicDiagnostics = function () {
+                    const activeCtx = (nativeMicBusHolder && nativeMicBusHolder.ctx) || nativeMicCtx;
                     return {
                         nativeMicRunning: Boolean(nativeMicRunning),
                         packets: nativeMicPacketCount,
-                        ringAvail: nativeMicAvail,
-                        ctxState: nativeMicCtx ? nativeMicCtx.state : "none",
+                        scheduled: nativeMicScheduledCount,
+                        ctxState: activeCtx ? activeCtx.state : "none",
                         activeTracks: activeAudioTracks.size,
                         route: window.__landerAudioRouteConfig || null
                     };
@@ -2194,6 +2114,35 @@ enum DesktopIdentityScripts {
                     });
                 }
 
+                let lastRemoteVideoActive = false;
+                let remoteVideoActiveNow = false;
+                function syncRemoteVideoState() {
+                    try {
+                        const vids = document.querySelectorAll("video");
+                        let active = false;
+                        for (const v of vids) {
+                            if (v && v.srcObject && !v.paused && !v.ended && v.readyState >= 2) {
+                                active = true;
+                                break;
+                            }
+                        }
+                        if (active !== remoteVideoActiveNow) {
+                            remoteVideoActiveNow = active;
+                            postNative(NATIVE_HANDLER, {
+                                type: "remoteVideoState",
+                                active: active
+                            });
+                        }
+                    } catch (_) {}
+                }
+                for (const evName of ["play", "playing", "pause", "ended", "emptied"]) {
+                    document.addEventListener(evName, (e) => {
+                        if (e && e.target && e.target.tagName === "VIDEO") {
+                            setTimeout(syncRemoteVideoState, 60);
+                        }
+                    }, true);
+                }
+
                 window.__landerPushScreenFrame = function (sessionId, dataUrl) {
                     const session = activeScreenSessions.get(String(sessionId));
                     if (!session || !session.active) return;
@@ -2210,11 +2159,10 @@ enum DesktopIdentityScripts {
                             const iw = img.naturalWidth || img.width || session.canvas.width;
                             const ih = img.naturalHeight || img.height || session.canvas.height;
 
-                            // Exact edge-to-edge 1:1 aspect match (ZERO top/bottom/side letterbox borders
-                            // and ZERO fake double titlebar — Discord's integrated titlebar is captured live!)
+                            // Dual-stream anti-Jetsam canvas ceiling: <=640px solo, <=480px while watching another stream!
                             let tw = iw;
                             let th = ih;
-                            const maxDim = 854;
+                            const maxDim = remoteVideoActiveNow ? 480 : 640;
                             if (tw > maxDim || th > maxDim) {
                                 const ratio = maxDim / Math.max(tw, th);
                                 tw = Math.round(tw * ratio);
@@ -2245,15 +2193,25 @@ enum DesktopIdentityScripts {
                     for (const existingId of Array.from(activeScreenSessions.keys())) {
                         stopScreenSession(existingId);
                     }
+                    syncRemoteVideoState();
                     const vw = Math.max(320, window.innerWidth || 896);
                     const vh = Math.max(240, window.innerHeight || 414);
                     const isLandscape = vw >= vh;
                     const aspect = vw / vh;
+
+                    // Read requested stream quality constraints (e.g. 720p/1080p, 15/30/60fps from Discord / FakeNitro picker)
+                    const vCfg = (constraints && typeof constraints.video === "object") ? constraints.video : {};
+                    const reqFpsRaw = typeof vCfg.frameRate === "number" ? vCfg.frameRate : (vCfg.frameRate && (vCfg.frameRate.ideal || vCfg.frameRate.max));
+                    const reportedFps = (typeof reqFpsRaw === "number" && reqFpsRaw >= 10 && reqFpsRaw <= 60) ? Math.round(reqFpsRaw) : 30;
+                    const reqW = typeof vCfg.width === "number" ? vCfg.width : (vCfg.width && (vCfg.width.ideal || vCfg.width.max));
+
                     // Memory-safe Go Live canvas matching exact iPhone aspect ratio (zero bottom/side borders!)
-                    let width = isLandscape ? 854 : Math.max(240, Math.round(768 * aspect));
-                    let height = isLandscape ? Math.max(240, Math.round(854 / aspect)) : 768;
-                    width = Math.max(240, Math.min(854, width - (width % 2)));
-                    height = Math.max(240, Math.min(854, height - (height % 2)));
+                    const maxCap = remoteVideoActiveNow ? 480 : 640;
+                    const targetLong = (typeof reqW === "number" && reqW >= 320) ? Math.min(maxCap, Math.round(reqW)) : maxCap;
+                    let width = isLandscape ? targetLong : Math.max(240, Math.round(targetLong * aspect));
+                    let height = isLandscape ? Math.max(240, Math.round(targetLong / aspect)) : targetLong;
+                    width = Math.max(240, Math.min(maxCap, width - (width % 2)));
+                    height = Math.max(240, Math.min(maxCap, height - (height % 2)));
 
                     const canvas = document.createElement("canvas");
                     canvas.width = width;
@@ -2266,7 +2224,7 @@ enum DesktopIdentityScripts {
                         ctx.fillRect(0, 0, width, 2);
                     }
 
-                    const fps = 12;
+                    const fps = remoteVideoActiveNow ? 5 : 8;
                     const stream = typeof canvas.captureStream === "function"
                         ? canvas.captureStream(fps)
                         : null;
@@ -2289,13 +2247,13 @@ enum DesktopIdentityScripts {
                     // Keep WebRTC encoder alive with subtle repaint if frame pauses briefly
                     session.heartbeatTimer = setInterval(() => {
                         if (!session.active || !session.ctx) return;
-                        if (Date.now() - session.lastFrameAt > 400) {
+                        if (Date.now() - session.lastFrameAt > 550) {
                             try {
                                 session.ctx.fillStyle = "#1e1f22";
                                 session.ctx.fillRect(0, 0, 1, 1);
                             } catch (_) {}
                         }
-                    }, 500);
+                    }, 600);
 
                     const videoTrack = stream.getVideoTracks()[0];
                     if (videoTrack) {
@@ -2312,7 +2270,7 @@ enum DesktopIdentityScripts {
                         videoTrack.getSettings = () => Object.assign({}, origGetSettings(), {
                             width: canvas.width,
                             height: canvas.height,
-                            frameRate: 30,
+                            frameRate: reportedFps,
                             displaySurface: "monitor",
                             cursor: "never"
                         });
@@ -2355,7 +2313,7 @@ enum DesktopIdentityScripts {
                         sessionId: sessionId,
                         width: width,
                         height: height,
-                        fps: 15
+                        fps: 5
                     });
 
                     return stream;
@@ -3564,10 +3522,6 @@ enum DesktopIdentityScripts {
         virtualHeight: Double,
         allowScroll: Bool
     ) -> String {
-        let posix = Locale(identifier: "en_US_POSIX")
-        let clampedZoom = min(max(cssZoom, 0.01), 5.0)
-        let zStr = String(format: "%.5f", locale: posix, clampedZoom)
-        let useRootZoom = abs(clampedZoom - 1.0) > 0.002 ? "true" : "false"
         let scrollMode = allowScroll ? "auto" : "hidden"
         let allowScrollJS = allowScroll ? "true" : "false"
 
@@ -3585,18 +3539,15 @@ enum DesktopIdentityScripts {
             if (existingStyle) {
                 existingStyle.remove();
             }
-            if (\(useRootZoom)) {
-                // v10.8: Native WebKit root `zoom` scales layout & ResizeObserver in ONE unified
-                // coordinate space (ZERO gray gaps, ZERO #app-mount transform split, <=680k pt² VRAM!).
-                root.style.setProperty("zoom", "\(zStr)", "important");
-            } else {
-                root.style.removeProperty("zoom");
-            }
+            // v10.9: NEVER set `html { zoom }` (breaks position:fixed popups, dropdowns & Settings modal on WebKit).
+            // All scaling runs 100% natively in UIKit `webView.bounds` + `CGAffineTransform(scaleX, scaleY)`.
+            root.style.removeProperty("zoom");
             root.style.removeProperty("width");
             root.style.removeProperty("height");
             root.style.setProperty("-webkit-text-size-adjust", "none", "important");
             root.style.setProperty("overflow", "\(scrollMode)", "important");
             if (body) {
+                body.style.removeProperty("zoom");
                 body.style.removeProperty("width");
                 body.style.removeProperty("height");
                 body.style.removeProperty("transform");
@@ -3604,6 +3555,7 @@ enum DesktopIdentityScripts {
                 body.style.setProperty("overflow", "\(scrollMode)", "important");
             }
             if (mount) {
+                mount.style.removeProperty("zoom");
                 mount.style.removeProperty("position");
                 mount.style.removeProperty("top");
                 mount.style.removeProperty("left");

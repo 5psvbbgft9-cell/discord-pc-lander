@@ -41,6 +41,7 @@ struct ControlCenterSheet: View {
     @State private var rustStats: RustEngineStats = DiscordRustBridge.shared.engineStats()
     @State private var draggingZoomW: Double? = nil
     @State private var draggingZoomH: Double? = nil
+    @State private var liveInputVolPercent: Double = 100.0
 
     private let discordDarkBG = Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255)
     private let discordSurface = Color(red: 43 / 255, green: 45 / 255, blue: 49 / 255)
@@ -127,7 +128,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.8 Pro")
+                                Text("v10.9 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -310,6 +311,34 @@ struct ControlCenterSheet: View {
                             .font(.caption)
                             .tint(discordBlurple)
 
+                        Button {
+                            DiscordUtilsModule.shared.triggerLightHaptic()
+                            draggingZoomW = nil
+                            draggingZoomH = nil
+                            controller.applyCurvedMonitorPreset()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "rectangle.wide.badge.checkmark")
+                                    .font(.system(size: 13, weight: .bold))
+                                Text("Monitor Curvo Ultrawide (21:9 Panorámico)")
+                                    .font(.system(size: 12, weight: .bold))
+                                Spacer()
+                                Text("1-TAP")
+                                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.white.opacity(0.2)))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(discordGreen.opacity(0.9))
+                            )
+                        }
+                        .buttonStyle(.plain)
+
                         HStack(spacing: 6) {
                             ForEach(monitorPresets, id: \.label) { preset in
                                 let isNear = preferences.scaleMode == .custom
@@ -396,7 +425,7 @@ struct ControlCenterSheet: View {
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                             Spacer()
-                            Text("Ancho y Largo libres 1%–500% · VRAM limitada anti-crash")
+                            Text("Ancho y Largo 1%–500% · Sin bugs en perfil ni ajustes")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
@@ -438,7 +467,15 @@ struct ControlCenterSheet: View {
                     Toggle("Ocultar teclado al grabar/transmitir", isOn: $preferences.hideKeyboardWhileRecording)
                         .tint(discordBlurple)
 
-                    Toggle(isOn: $preferences.hookVisible) {
+                    Toggle(isOn: Binding(
+                        get: { preferences.hookVisible },
+                        set: { newVal in
+                            if newVal && !preferences.hookEnabled {
+                                preferences.hookEnabled = true
+                            }
+                            preferences.hookVisible = newVal
+                        }
+                    )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Mostrar panel flotante del Hook (by lander)")
                             Text("100% invisible en capturas, grabaciones y Go Live · solo tú lo ves")
@@ -447,6 +484,29 @@ struct ControlCenterSheet: View {
                         }
                     }
                     .tint(discordBlurple)
+
+                    Button {
+                        DiscordUtilsModule.shared.triggerLightHaptic()
+                        if !preferences.hookEnabled {
+                            preferences.hookEnabled = true
+                        }
+                        preferences.hookVisible = true
+                        closeSheet()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label("Abrir / Ver panel del Hook ahora", systemImage: "slider.vertical.3")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                            Spacer()
+                        }
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(discordBlurple)
+                        )
+                    }
+                    .buttonStyle(.plain)
 
                     Toggle("Mostrar barra flotante de Zoom", isOn: $preferences.showFloatingControlPill)
                         .tint(discordBlurple)
@@ -562,6 +622,37 @@ struct ControlCenterSheet: View {
 
                 // MARK: Voice Modules x10b (Sin Límites) & Audio Hook DSP
                 Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Volumen de entrada (Mic · Progresivo)")
+                                .font(.subheadline)
+                                .fontWeight(.semibold)
+                            Spacer()
+                            Text("\(Int(round(liveInputVolPercent)))%")
+                                .font(.system(.footnote, design: .monospaced))
+                                .fontWeight(.bold)
+                                .foregroundColor(liveInputVolPercent <= 0.5 ? discordRed : discordGreen)
+                        }
+
+                        Slider(
+                            value: Binding(
+                                get: { liveInputVolPercent },
+                                set: { newVal in
+                                    liveInputVolPercent = newVal
+                                    controller.pushInputVolumePercent(newVal)
+                                }
+                            ),
+                            in: 0.0 ... 200.0,
+                            step: 1.0
+                        )
+                        .tint(liveInputVolPercent <= 0.5 ? discordRed : discordGreen)
+
+                        Text("Control progresivo real 0%–200% en tiempo real (sincronizado con Discord)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 2)
+
                     Toggle(isOn: $preferences.voiceX10Enabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
@@ -971,8 +1062,8 @@ struct ControlCenterSheet: View {
                 Section {
                     Toggle(isOn: $preferences.equicordEnabled) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Inyectar Equicord oficial (Opcional)")
-                            Text("Desactivado por defecto en v10.7 para ahorrar ~130 MB RAM y evitar reinicios · actívalo solo si usas plugins")
+                            Text("Inyectar Equicord oficial (Calidad Go Live + Plugins)")
+                            Text("Activado por defecto para elegir calidad al transmitir (FakeNitro) · desactívalo solo si quieres modo ultra-ligero")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -1064,7 +1155,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v10.6")
+                    Text("Discord PC by lander v10.9 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
@@ -1106,6 +1197,11 @@ struct ControlCenterSheet: View {
         .onAppear {
             diskCacheSummaryText = equicordManager.diskCacheSummary()
             rustStats = DiscordRustBridge.shared.engineStats()
+            controller.evaluateHookJS("typeof window.__landerDiscordInputVol === 'number' ? Math.round(window.__landerDiscordInputVol * 100) : 100") { raw in
+                if let num = raw as? NSNumber {
+                    liveInputVolPercent = min(max(num.doubleValue, 0.0), 200.0)
+                }
+            }
         }
     }
 

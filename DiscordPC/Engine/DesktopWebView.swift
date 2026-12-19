@@ -156,7 +156,7 @@ final class DesktopWebController: ObservableObject {
 
     /// Sets uniform zoom so the virtual PC monitor width equals `targetPixels` (e.g., 1280, 1680, 1920, 2560).
     func setTargetVirtualResolution(widthPixels: Double) {
-        let safeTarget = max(320.0, min(widthPixels, 12000.0))
+        let safeTarget = max(320.0, min(widthPixels, 2400.0))
         let screenW: Double
         if let container = containerView, container.bounds.width > 50 {
             screenW = Double(container.bounds.width)
@@ -166,6 +166,26 @@ final class DesktopWebController: ObservableObject {
         }
         let targetZoom = min(max(screenW / safeTarget, 0.01), 5.00)
         commitZoom(widthZoom: targetZoom, heightZoom: targetZoom)
+    }
+
+    /// 1-tap Ultrawide Curved Monitor (21:9) preset — wide panoramic PC viewport with zero CSS zoom bugs.
+    func applyCurvedMonitorPreset() {
+        let prefs = DiscordPreferences.shared
+        prefs.lockZoomAspect = false
+        let isLandscape: Bool
+        if let container = containerView, container.bounds.width > 50, container.bounds.height > 50 {
+            isLandscape = container.bounds.width > container.bounds.height
+        } else {
+            let b = UIScreen.main.bounds
+            isLandscape = b.width > b.height
+        }
+        if isLandscape {
+            // ~1890 × 462 pt ultrawide curved-monitor panoramic desktop (<= 920k pt² VRAM, crisp & full edge-to-edge)
+            commitZoom(widthZoom: 0.45, heightZoom: 0.85)
+        } else {
+            // Wide panoramic desktop even in portrait (~1155 × 788 pt)
+            commitZoom(widthZoom: 0.34, heightZoom: 1.08)
+        }
     }
 
     func sendShortcut(key: String, ctrl: Bool = false, shift: Bool = false, alt: Bool = false) {
@@ -242,6 +262,17 @@ final class DesktopWebController: ObservableObject {
             outputRoute: prefs.audioOutputRoute.rawValue,
             bluetoothConnected: DiscordVoiceModule.shared.isBluetoothConnected,
             switchLiveMic: switchLiveMic
+        )
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func pushInputVolumePercent(_ percent: Double) {
+        let clamped = min(max(percent, 0.0), 200.0)
+        let scalar = clamped / 100.0
+        let js = String(
+            format: "if(typeof window.__landerSetDiscordInputVol==='function'){window.__landerSetDiscordInputVol(%.4f);}",
+            locale: Locale(identifier: "en_US_POSIX"),
+            scalar
         )
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
     }
@@ -814,32 +845,27 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         lastAppliedZoom = targetWZoom
         lastAppliedZoomHeight = targetHZoom
 
-        // v10.8 INDEPENDENT ANCHO (1%-500%) × LARGO (1%-500%) + STRICT <=680k pt² VRAM CAP:
+        // v10.9 ZERO-POPUP-BUG PURE UIKIT BOUNDS + INDEPENDENT ANCHO/LARGO (1%-500%) + <=920k pt² VRAM CAP:
         // 1) Keep webView.pageZoom == 1.0 ALWAYS (never shrinks into top-left corner).
         // 2) NEVER apply #app-mount { transform: scale(...) } (never splits voice stage / gray gap).
-        // 3) Strictly cap WebView bounds area <= 680_000 pt² (~22 MB max/layer @3x -> ~160 MB VRAM saved!)
-        //    so even 1% x 1% NEVER triggers iOS Jetsam, delegating excess uniform scale cleanly to
-        //    WebKit native root `html { zoom }` while UIKit CGAffineTransform(scaleX, scaleY) fits
-        //    exact edge-to-edge screen dimensions for ANY Width × Height aspect ratio!
-        let virtualWidth = Double(viewWidth) / targetWZoom
-        let virtualHeight = Double(viewHeight) / targetHZoom
-        let maxAreaPt2 = 680_000.0
+        // 3) NEVER apply `html { zoom }` (which flings profile popups & voice dropdowns to the top
+        //    and shrinks Settings into a tiny center box on WebKit!).
+        // 4) Pure UIKit `webView.bounds = (bw, bh)` + `CGAffineTransform(scaleX, scaleY)` keeps exact
+        //    Ancho × Largo proportions (including Ultrawide Curved Monitor 21:9!) while capping area
+        //    cleanly at <= 920_000 pt² so WebContent VRAM stays well below iOS Jetsam limits.
         let minDimPt = 180.0
+        let maxWidthPt = 2400.0
+        let maxHeightPt = 1400.0
+        let maxAreaPt2 = 920_000.0
 
-        var bw = virtualWidth
-        var bh = virtualHeight
-        var htmlZoom = 1.0
+        var bw = min(max(Double(viewWidth) / targetWZoom, minDimPt), maxWidthPt)
+        var bh = min(max(Double(viewHeight) / targetHZoom, minDimPt), maxHeightPt)
 
         if bw * bh > maxAreaPt2 {
+            // Scale BOTH uniformly to preserve exact user Ancho/Largo aspect ratio (crucial for Monitor Curvo!)
             let k = sqrt(maxAreaPt2 / (bw * bh))
             bw = max(minDimPt, bw * k)
             bh = max(minDimPt, bh * k)
-            htmlZoom = max(0.01, min(1.0, k))
-        } else if bw < minDimPt || bh < minDimPt {
-            let kIn = max(minDimPt / max(bw, 1.0), minDimPt / max(bh, 1.0))
-            bw = bw * kIn
-            bh = bh * kIn
-            htmlZoom = min(5.0, kIn)
         }
 
         let scaleX = CGFloat(Double(viewWidth) / bw)
@@ -863,17 +889,17 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
         if force || zoomChanged || widthChanged || heightChanged {
             let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
-                cssZoom: htmlZoom,
-                virtualWidth: virtualWidth,
-                virtualHeight: virtualHeight,
+                cssZoom: 1.0,
+                virtualWidth: bw,
+                virtualHeight: bh,
                 allowScroll: allowScroll
             )
             webView.evaluateJavaScript(zoomCSS, completionHandler: nil)
         }
 
         if force || safeChanged || zoomChanged || widthChanged || heightChanged {
-            let safeDivX = CGFloat(max(targetWZoom, 0.01))
-            let safeDivY = CGFloat(max(targetHZoom, 0.01))
+            let safeDivX = max(scaleX, 0.15)
+            let safeDivY = max(scaleY, 0.15)
             let topInset = effectiveSafe.top / safeDivY
             let bottomInset = effectiveSafe.bottom / safeDivY
             let leftInset = effectiveSafe.left / safeDivX
@@ -888,8 +914,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             webView.evaluateJavaScript(safeAreaJS, completionHandler: nil)
         }
 
-        let effectiveWidth = max(64, Int(round(virtualWidth)))
-        let effectiveHeight = max(64, Int(round(virtualHeight)))
+        let effectiveWidth = max(64, Int(round(bw)))
+        let effectiveHeight = max(64, Int(round(bh)))
         onZoomUpdated?(targetWZoom, targetHZoom, effectiveWidth, effectiveHeight)
     }
 }
@@ -1250,11 +1276,13 @@ struct DesktopWebView: UIViewRepresentable {
 
         // Full-Screen Keyboard-Free Go Live Screen Share Capture State
         private var activeScreenShareSessionId: String? = nil
-        private var screenShareTargetWidth: Int = 960
-        private var screenShareFrameIntervalNs: UInt64 = 66_000_000
+        private var screenShareTargetWidth: Int = 540
+        private var screenShareFrameIntervalNs: UInt64 = 200_000_000
         private var screenShareTask: Task<Void, Never>? = nil
         private var screenShareAwaitingAck: Bool = false
         private var screenShareLastPushAt: CFAbsoluteTime = 0
+        private var isRemoteVideoActive: Bool = false
+        private var memoryPressureThrottled: Bool = false
 
         // v10.7 Zero-Backlog Native Mic IPC Coalescer (max 1 evaluateJavaScript in flight!)
         private var nativeMicIPCInFlight: Bool = false
@@ -1347,7 +1375,11 @@ struct DesktopWebView: UIViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.trimTransientMemory(includeWebMemory: true)
+                    guard let self else { return }
+                    if self.activeScreenShareSessionId != nil {
+                        self.memoryPressureThrottled = true
+                    }
+                    self.trimTransientMemory(includeWebMemory: true)
                 }
             }
         }
@@ -1419,15 +1451,18 @@ struct DesktopWebView: UIViewRepresentable {
 
         func startScreenShareCapture(sessionId: String, width: Int, fps: Int) {
             stopScreenShareCapture(sessionId: nil)
+            // Shed caches proactively before H.264 encoder + snapshot pipeline starts
+            trimTransientMemory(includeWebMemory: true)
 
             activeScreenShareSessionId = sessionId
-            // Ultra-low-RAM capture budget: <=640px wide, 6-8 FPS, JPEG 0.38, zero duplicate UIImage bitmap,
-            // and callAsyncJavaScript arguments (no JSC AST/bytecode parsing per frame -> zero Jetsam during Go Live).
-            screenShareTargetWidth = max(420, min(640, width))
-            let clampedFps = max(6, min(8, fps))
+            // v10.9 Dual-Stream Anti-Jetsam budget: <=540px wide, 5 FPS solo; auto-throttles to
+            // 384px @ 2.5 FPS when watching another person's stream simultaneously so WebContent NEVER crashes!
+            screenShareTargetWidth = max(360, min(540, width))
+            let clampedFps = max(4, min(5, fps))
             screenShareFrameIntervalNs = UInt64(1_000_000_000 / clampedFps)
             screenShareAwaitingAck = false
             screenShareLastPushAt = 0
+            memoryPressureThrottled = false
             controller.isScreenSharing = true
             controller.pushHookStreamModeUpdate()
             UIApplication.shared.isIdleTimerDisabled = true
@@ -1443,16 +1478,21 @@ struct DesktopWebView: UIViewRepresentable {
                         break
                     }
 
-                    // Adaptive backpressure: wait for JS canvas draw ack (with 550ms watchdog)
-                    if self.screenShareAwaitingAck && (CFAbsoluteTimeGetCurrent() - self.screenShareLastPushAt) < 0.55 {
-                        try? await Task.sleep(nanoseconds: 24_000_000)
+                    // Adaptive backpressure: wait for JS canvas draw ack (with 650ms watchdog)
+                    if self.screenShareAwaitingAck && (CFAbsoluteTimeGetCurrent() - self.screenShareLastPushAt) < 0.65 {
+                        try? await Task.sleep(nanoseconds: 32_000_000)
                         continue
                     }
+
+                    let dualStreamThrottle = self.isRemoteVideoActive || self.memoryPressureThrottled
+                    let frameWidth = dualStreamThrottle ? min(self.screenShareTargetWidth, 384) : self.screenShareTargetWidth
+                    let jpegQuality: CGFloat = dualStreamThrottle ? 0.26 : 0.34
+                    let targetIntervalNs: UInt64 = dualStreamThrottle ? 400_000_000 : self.screenShareFrameIntervalNs
 
                     let tickStart = CFAbsoluteTimeGetCurrent()
                     let config = WKSnapshotConfiguration()
                     config.afterScreenUpdates = false
-                    config.snapshotWidth = NSNumber(value: self.screenShareTargetWidth)
+                    config.snapshotWidth = NSNumber(value: frameWidth)
 
                     // WKWebView.takeSnapshot captures ONLY the virtual PC monitor from GPU compositor:
                     // iOS keyboard & SecureStealthOverlay (Hook / HUD / Control Center) are 100% excluded!
@@ -1470,7 +1510,7 @@ struct DesktopWebView: UIViewRepresentable {
                         let base64JPEG: String? = await withCheckedContinuation { continuation in
                             DispatchQueue.global(qos: .userInitiated).async {
                                 autoreleasepool {
-                                    if let data = image.jpegData(compressionQuality: 0.42), !data.isEmpty {
+                                    if let data = image.jpegData(compressionQuality: jpegQuality), !data.isEmpty {
                                         continuation.resume(returning: data.base64EncodedString())
                                     } else {
                                         continuation.resume(returning: nil)
@@ -1498,8 +1538,8 @@ struct DesktopWebView: UIViewRepresentable {
                     }
 
                     let elapsedNs = UInt64(max(0.0, (CFAbsoluteTimeGetCurrent() - tickStart) * 1_000_000_000))
-                    if elapsedNs < self.screenShareFrameIntervalNs {
-                        try? await Task.sleep(nanoseconds: self.screenShareFrameIntervalNs - elapsedNs)
+                    if elapsedNs < targetIntervalNs {
+                        try? await Task.sleep(nanoseconds: targetIntervalNs - elapsedNs)
                     } else {
                         await Task.yield()
                     }
@@ -1521,6 +1561,7 @@ struct DesktopWebView: UIViewRepresentable {
             screenShareTask = nil
             activeScreenShareSessionId = nil
             screenShareAwaitingAck = false
+            memoryPressureThrottled = false
             if controller.isScreenSharing {
                 controller.isScreenSharing = false
             }
@@ -1696,6 +1737,13 @@ struct DesktopWebView: UIViewRepresentable {
             case "screenShareStop":
                 let sessionId = body["sessionId"] as? String
                 stopScreenShareCapture(sessionId: sessionId)
+
+            case "remoteVideoState":
+                let active = (body["active"] as? NSNumber)?.boolValue ?? false
+                isRemoteVideoActive = active
+                if active && activeScreenShareSessionId != nil {
+                    trimTransientMemory(includeWebMemory: true)
+                }
 
             case "relaunch":
                 stopScreenShareCapture(sessionId: nil)

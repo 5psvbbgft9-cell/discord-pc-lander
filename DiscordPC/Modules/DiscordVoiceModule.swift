@@ -703,11 +703,13 @@ final class DiscordVoiceModule: ObservableObject {
             options.insert(.allowBluetooth)
             options.insert(.allowBluetoothA2DP)
         } else if wantsA2DPSplit {
-            // Keeps Bluetooth headphones in 48 kHz Stereo A2DP while capturing from iPhone's built-in mic.
-            // STRICTLY mode `.default` (NEVER `.voiceChat`) and options `[.allowBluetoothA2DP]`
-            // (STRICTLY NO `.allowBluetooth` HFP and NO `.mixWithOthers`).
+            // v10.9 CROSS-PROCESS BT A2DP + iPHONE MIC FIX:
+            // Host App runs AVAudioEngine (iPhone built-in mic) while WebKit GPUProcess plays Discord
+            // voice to Bluetooth 48 kHz Stereo A2DP (`navigator.audioSession.type = "playback"`).
+            // `.mixWithOthers` is MANDATORY here so GPUProcess playback and Host AVAudioEngine NEVER
+            // interrupt each other in CoreAudio, while omitting `.allowBluetooth` prevents HFP SCO!
             sessionMode = .default
-            options = [.allowBluetoothA2DP]
+            options = [.allowBluetoothA2DP, .mixWithOthers]
         } else {
             sessionMode = allowMeasurement ? .measurement : .default
             options.insert(.allowBluetoothA2DP)
@@ -757,7 +759,7 @@ final class DiscordVoiceModule: ObservableObject {
             // AND current route actually fell into low-quality Bluetooth HFP SCO.
             if allowForceCycle && !nativeMicActive && wantsA2DPSplit && isStuckOnHFP(session: session) {
                 try? session.setActive(false, options: [])
-                try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP])
+                try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .mixWithOthers])
                 try? session.setPreferredSampleRate(48_000.0)
                 try? session.setPreferredIOBufferDuration(0.020)
                 applyInputsAndOutputs()

@@ -300,6 +300,7 @@ final class DiscordPreferences: ObservableObject {
         static let migratedV96StealthClean = "v96.migratedStealthClean"
         static let migratedV97TrueModulesAndBT = "v97.migratedTrueModulesAndBT"
         static let migratedV107AntiCrash = "v107.migratedAntiCrash"
+        static let migratedV109RestoreQuality = "v109.migratedRestoreQuality"
     }
 
     @Published var releaseChannel: DiscordReleaseChannel {
@@ -619,6 +620,7 @@ final class DiscordPreferences: ObservableObject {
         let needsV96Migration = !defaults.bool(forKey: Keys.migratedV96StealthClean)
         let needsV97Migration = !defaults.bool(forKey: Keys.migratedV97TrueModulesAndBT)
         let needsV107Migration = !defaults.bool(forKey: Keys.migratedV107AntiCrash)
+        let needsV109Migration = !defaults.bool(forKey: Keys.migratedV109RestoreQuality)
 
         let savedScale = defaults.string(forKey: Keys.scaleMode) ?? ScaleMode.auto.rawValue
         let parsedScale = ScaleMode(rawValue: savedScale) ?? .auto
@@ -643,26 +645,27 @@ final class DiscordPreferences: ObservableObject {
         self.respectHorizontalSafeArea = defaults.object(forKey: Keys.respectHorizontalSafeArea) as? Bool ?? false
         self.fullDesktopNativeShim = defaults.object(forKey: Keys.fullDesktopNativeShim) as? Bool ?? true
         if needsV9Migration {
-            self.equicordEnabled = false
+            self.equicordEnabled = true
             self.showDesktopTitlebar = true
             self.showFloatingControlPill = false
             self.soundEffectsEnabled = false
-            defaults.set(false, forKey: Keys.equicordEnabled)
+            defaults.set(true, forKey: Keys.equicordEnabled)
             defaults.set(true, forKey: Keys.showDesktopTitlebar)
             defaults.set(false, forKey: Keys.showFloatingControlPill)
             defaults.set(false, forKey: Keys.soundEffectsEnabled)
             defaults.set(true, forKey: Keys.migratedV90Equibop)
             defaults.set(true, forKey: Keys.migratedV93CleanPill)
             defaults.set(true, forKey: Keys.migratedV107AntiCrash)
+            defaults.set(true, forKey: Keys.migratedV109RestoreQuality)
         } else {
-            if needsV107Migration {
-                // v10.7 Anti-Crash RAM Saver: disable 380+ Equicord plugins by default (~130 MB WebContent RAM saved).
-                // User can re-enable Equicord anytime with 1 tap in Control Center.
-                self.equicordEnabled = false
-                defaults.set(false, forKey: Keys.equicordEnabled)
+            if needsV109Migration {
+                // v10.9: Re-enable Equicord so Go Live stream quality selector (FakeNitro) & FluxDispatcher work cleanly.
+                self.equicordEnabled = true
+                defaults.set(true, forKey: Keys.equicordEnabled)
                 defaults.set(true, forKey: Keys.migratedV107AntiCrash)
+                defaults.set(true, forKey: Keys.migratedV109RestoreQuality)
             } else {
-                self.equicordEnabled = defaults.object(forKey: Keys.equicordEnabled) as? Bool ?? false
+                self.equicordEnabled = defaults.object(forKey: Keys.equicordEnabled) as? Bool ?? true
             }
             if needsV95Migration {
                 self.showDesktopTitlebar = true
@@ -812,7 +815,7 @@ final class DiscordPreferences: ObservableObject {
         respectHorizontalSafeArea = false
         orientationMode = .auto
         fullDesktopNativeShim = true
-        equicordEnabled = false
+        equicordEnabled = true
         showDesktopTitlebar = true
         showOverlayHUD = false
         showFloatingControlPill = false

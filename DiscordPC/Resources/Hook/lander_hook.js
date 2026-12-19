@@ -1607,24 +1607,9 @@ var rCfg=window.__landerAudioRouteConfig||{};var wantNativeBT=Boolean(rCfg.bluet
   if(live){P.micMuted=false;C._lastMuteState=false;try{C.processedStream.getAudioTracks().forEach(function(t){t.enabled=true;});}catch(_){}if(C.engineCtx.state!=='running')C.engineCtx.resume().catch(function(){});try{C.update();}catch(_){}if(window.__yexHealRegion)setTimeout(function(){window.__yexHealRegion(null);},180);return Promise.resolve(C.processedStream);}
 }
 return nativeGUM(constraints).catch(function(){return nativeGUM({audio:true});}).then(function(raw){
-  var isNativeBT=Boolean(raw&&raw.__landerIsNativeMicStream);
-  var curGain=(typeof window.__landerDiscordInputGain==='number'&&isFinite(window.__landerDiscordInputGain))?window.__landerDiscordInputGain:1.0;
-  var xCfg=window.__landerVoiceX10Config||{};
-  var wantX10Boost=Boolean(xCfg.enabled&&(Number(xCfg.gain||1.0)>1.02||xCfg.overdrive));
-  var wantVolScale=Math.abs(curGain-1.0)>0.015;
-  var needPipeline=wantDSP||isNativeBT||wantX10Boost||wantVolScale;
-  // v10.8: Raw Hardware Passthrough ONLY when idle at 100% volume & x1.0 gain without BT split.
-  // Any Input Volume != 100% or Voice x10b boost/overdrive engages the 4-node Fast-Bus instantly!
-  if(!needPipeline){
-    C._dspEngaged=false;
-    C._isFastBus=false;
-    C._rawStream=raw;
-    C.processedStream=null;
-    C._outTrack=(raw&&raw.getAudioTracks&&raw.getAudioTracks()[0])||null;
-    window.BienNodes=null;
-    if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(raw,true);}catch(_){}}
-    return raw;
-  }
+  // v10.9: Always route through ultra-lean 4-node Fast-Bus (ZERO AudioWorklets, <1 MB RAM)
+  // so 0%-200% Input Volume slider & Voice x10b gain/overdrive are 100% progressive and instant
+  // in BOTH Discord Mic Test and live Voice Channels without mid-call replaceTrack races!
   return C.build(raw,wantDSP).then(function(proc){
     C.processedStream=proc;
     if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(proc,false);}catch(_){}}
@@ -2548,13 +2533,26 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           }
         }catch(_){}
       }
+      window.__landerReportStealthRects=reportStealthRects;
+      function clampStealthHookIntoSafeArea(){
+        try{
+          var r=document.getElementById("yex-root");
+          if(!r)return;
+          var vw=window.innerWidth||390,vh=window.innerHeight||844;
+          var rect=r.getBoundingClientRect();
+          var minTop=Math.max(54,Math.min(80,Math.round(vh*0.08)));
+          if(rect.top<minTop||rect.top>vh-60){r.style.top=minTop+"px";}
+          if(rect.left<6||rect.left>vw-120){r.style.left="8px";}
+        }catch(_){}
+      }
+      setTimeout(clampStealthHookIntoSafeArea,50);
       setTimeout(reportStealthRects,80);
-      setTimeout(reportStealthRects,350);
+      setTimeout(function(){clampStealthHookIntoSafeArea();reportStealthRects();},350);
       setInterval(reportStealthRects,450);
       window.addEventListener("pointerup",function(){setTimeout(reportStealthRects,25);},{capture:true,passive:true});
       window.addEventListener("touchend",function(){setTimeout(reportStealthRects,25);},{capture:true,passive:true});
       window.addEventListener("click",function(){setTimeout(reportStealthRects,35);},{capture:true,passive:true});
-      window.addEventListener("resize",reportStealthRects,{passive:true});
+      window.addEventListener("resize",function(){clampStealthHookIntoSafeArea();reportStealthRects();},{passive:true});
     }else if(window.__landerHookEngineOnly){
       // Engine-only mode: zero Hook DOM/CSS in Discord WebView -> physically impossible to duplicate or leak in captures
       var purgeHookDom=function(){

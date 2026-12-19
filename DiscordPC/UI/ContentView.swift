@@ -525,6 +525,28 @@ struct ContentView: View {
             }
 
             HStack(spacing: 6) {
+                Button {
+                    DiscordUtilsModule.shared.triggerLightHaptic()
+                    draggingQuickZoom = nil
+                    controller.applyCurvedMonitorPreset()
+                } label: {
+                    VStack(spacing: 1) {
+                        Text("Curvo")
+                            .font(.system(size: 10, weight: .heavy))
+                        Text("21:9")
+                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                            .opacity(0.8)
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(discordGreen.opacity(0.85))
+                    )
+                }
+                .buttonStyle(.plain)
+
                 ForEach(monitorPresets, id: \.label) { preset in
                     let isNear = abs(controller.effectiveDesktopWidth - Int(preset.width)) < 90
                     Button {
@@ -713,7 +735,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v10.6")
+                    Text("Discord PC · v10.9")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }

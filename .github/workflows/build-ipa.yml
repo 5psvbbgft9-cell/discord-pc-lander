@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.8 Pro + Ancho/Largo 1-500% + Real x10b + BT Fix)
+name: Build Discord PC by lander IPA (iOS v10.9 Pro — Zero Bugs + Curvo + BT Fix + Hook + Icono)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.8 Pro + Anti-Crash + Real x10b + BT Fix)
+    name: Compilar DiscordPC-Lander.ipa (v10.9 Pro — Zero Bugs + Curvo + BT Fix + Hook + Icono)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.8
+      - name: Checkout Discord PC by lander v10.9
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -41,7 +41,7 @@ jobs:
           ls -lh ../DiscordPC/RustLib/libdiscord_core_rs.a
           test -s ../DiscordPC/RustLib/libdiscord_core_rs.a
 
-      - name: Descargar paquete oficial Equicord + Equibop (opcional 1-tap)
+      - name: Descargar paquete oficial Equicord + Equibop (calidad Go Live + plugins)
         run: |
           mkdir -p DiscordPC/Resources/Equicord
           BASE="https://github.com/Equicord/Equicord/releases/latest/download"
@@ -61,7 +61,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.8)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.9)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -77,7 +77,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.8)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.9 + Icono ESign)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -89,6 +89,12 @@ jobs:
             mkdir -p build/Payload/DiscordPC.app/Hook
             cp -a DiscordPC/Resources/Hook/. build/Payload/DiscordPC.app/Hook/
           fi
+          # Ensure loose 24-bit RGB AppIcon PNGs exist at .app root so ESign / AltStore / SideStore ALWAYS display the icon
+          ICON_SRC="DiscordPC/Assets.xcassets/AppIcon.appiconset"
+          cp -f "$ICON_SRC/AppIcon-60@2x.png" build/Payload/DiscordPC.app/AppIcon60x60@2x.png
+          cp -f "$ICON_SRC/AppIcon-60@3x.png" build/Payload/DiscordPC.app/AppIcon60x60@3x.png
+          cp -f "$ICON_SRC/AppIcon-76@2x.png" build/Payload/DiscordPC.app/AppIcon76x76@2x~ipad.png
+          test -s build/Payload/DiscordPC.app/AppIcon60x60@3x.png
           test -s build/Payload/DiscordPC.app/Equicord/browser.js
           test -s build/Payload/DiscordPC.app/Hook/lander_hook.js
           cd build
@@ -100,15 +106,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.8 Pro — Anti-Reinicios VRAM <=680k pt² (-160 MB GPU VRAM en WebContent) + Fix Definitivo 'Micrófono no encontrado' al conectar audífonos Bluetooth (liberación incondicional de audioSession playback + fallback HFP garantizado + 2 botones rápidos A2DP Split / HFP) + Slider de Entrada 0%-200% 100% progresivo real en tiempo real (inyección documentStart + Fast-Bus 4 nodos + curva perceptual) + Voice Modules x10b REAL como en Windows (510 kbps Stereo, DTX OFF, maxBitrate desbloqueado, bypass AEC/NS/AGC, ganancia 1x-10x + Overdrive real) + Zoom independiente Ancho (1%-500%) y Largo (1%-500%) sin huecos grises; tamaño: ${IPA_SIZE}), listo para AltStore, SideStore, Sideloadly o TrollStore."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.9 Pro — Fix definitivo de Zoom sin bugs en perfil/ajustes + Preset Monitor Curvo 21:9 + Ancho/Largo 1%-500% + Fix Panel Flotante del Hook invisible (ahora aparece al instante y dentro del área segura) + Selector de Calidad Go Live restaurado (Equicord/FakeNitro) + Anti-Reinicios al transmitir y ver otro stream a la vez + Fix real Audífonos Bluetooth A2DP + Micrófono iPhone simultáneo (AudioBufferSourceNode nativo + CoreAudio mixWithOthers) + Slider de Entrada 0%-200% progresivo real en Discord y Controles + Icono 24-bit RGB arreglado para ESign/AltStore/iOS; tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.8 Pro (Ancho/Largo 1-500% + Real x10b + BT Fix)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.9 Pro (Monitor Curvo + Hook Fix + BT Mic + Anti-Crash)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.8 Pro (Ancho/Largo 1-500% + Real x10b + BT Fix)" \
+              --title "Discord PC by lander v10.9 Pro (Monitor Curvo + Hook Fix + BT Mic + Anti-Crash)" \
               --notes "$RELEASE_NOTES"
           fi
 
