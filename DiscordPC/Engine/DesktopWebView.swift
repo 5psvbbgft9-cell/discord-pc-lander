@@ -154,9 +154,9 @@ final class DesktopWebController: ObservableObject {
         }
     }
 
-    /// Sets uniform zoom so the virtual PC monitor width equals `targetPixels` (e.g., 1280, 1680, 1920, 2560).
+    /// Sets uniform zoom so the virtual PC monitor width equals `targetPixels` (e.g., 1280, 1920, 2560, 3200, 3840).
     func setTargetVirtualResolution(widthPixels: Double) {
-        let safeTarget = max(320.0, min(widthPixels, 2400.0))
+        let safeTarget = max(320.0, min(widthPixels, 3840.0))
         let screenW: Double
         if let container = containerView, container.bounds.width > 50 {
             screenW = Double(container.bounds.width)
@@ -180,11 +180,11 @@ final class DesktopWebController: ObservableObject {
             isLandscape = b.width > b.height
         }
         if isLandscape {
-            // ~1890 × 462 pt ultrawide curved-monitor panoramic desktop (<= 920k pt² VRAM, crisp & full edge-to-edge)
-            commitZoom(widthZoom: 0.45, heightZoom: 0.85)
+            // ~2130 × 525 pt ultrawide curved-monitor panoramic desktop (crisp & full edge-to-edge)
+            commitZoom(widthZoom: 0.40, heightZoom: 0.75)
         } else {
-            // Wide panoramic desktop even in portrait (~1155 × 788 pt)
-            commitZoom(widthZoom: 0.34, heightZoom: 1.08)
+            // Wide panoramic desktop even in portrait (~1228 × 852 pt)
+            commitZoom(widthZoom: 0.32, heightZoom: 1.00)
         }
     }
 
@@ -273,6 +273,13 @@ final class DesktopWebController: ObservableObject {
             format: "if(typeof window.__landerSetDiscordInputVol==='function'){window.__landerSetDiscordInputVol(%.4f);}",
             locale: Locale(identifier: "en_US_POSIX"),
             scalar
+        )
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func pushRemoteVoiceBoostUpdate() {
+        let js = DesktopIdentityScripts.updateRemoteVoiceBoostJS(
+            percent: DiscordPreferences.shared.remoteVoiceBoostPercent
         )
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
     }
@@ -845,18 +852,17 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         lastAppliedZoom = targetWZoom
         lastAppliedZoomHeight = targetHZoom
 
-        // v10.9 ZERO-POPUP-BUG PURE UIKIT BOUNDS + INDEPENDENT ANCHO/LARGO (1%-500%) + <=920k pt² VRAM CAP:
+        // v10.11 ZERO-POPUP-BUG PURE UIKIT BOUNDS UP TO 4K (3840×2160) + INDEPENDENT ANCHO/LARGO (1%-500%):
         // 1) Keep webView.pageZoom == 1.0 ALWAYS (never shrinks into top-left corner).
         // 2) NEVER apply #app-mount { transform: scale(...) } (never splits voice stage / gray gap).
         // 3) NEVER apply `html { zoom }` (which flings profile popups & voice dropdowns to the top
         //    and shrinks Settings into a tiny center box on WebKit!).
-        // 4) Pure UIKit `webView.bounds = (bw, bh)` + `CGAffineTransform(scaleX, scaleY)` keeps exact
-        //    Ancho × Largo proportions (including Ultrawide Curved Monitor 21:9!) while capping area
-        //    cleanly at <= 920_000 pt² so WebContent VRAM stays well below iOS Jetsam limits.
+        // 4) Pure UIKit `webView.bounds = (bw, bh)` + `CGAffineTransform(scaleX, scaleY)` unlocks TRUE
+        //    1080p (1920px), 2K (2560px), 3K (3200px), and 4K (3840px) plus Monitor Curvo 21:9!
         let minDimPt = 180.0
-        let maxWidthPt = 2400.0
-        let maxHeightPt = 1400.0
-        let maxAreaPt2 = 920_000.0
+        let maxWidthPt = 3840.0
+        let maxHeightPt = 2160.0
+        let maxAreaPt2 = DiscordPreferences.shared.equicordEnabled ? 2_600_000.0 : 7_000_000.0
 
         var bw = min(max(Double(viewWidth) / targetWZoom, minDimPt), maxWidthPt)
         var bh = min(max(Double(viewHeight) / targetHZoom, minDimPt), maxHeightPt)
@@ -1017,6 +1023,15 @@ struct DesktopWebView: UIViewRepresentable {
                     outputRoute: hookPrefs.audioOutputRoute.rawValue,
                     bluetoothConnected: DiscordVoiceModule.shared.isBluetoothConnected,
                     switchLiveMic: false
+                ),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        userContent.addUserScript(
+            WKUserScript(
+                source: DesktopIdentityScripts.updateRemoteVoiceBoostJS(
+                    percent: hookPrefs.remoteVoiceBoostPercent
                 ),
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: true
@@ -1273,6 +1288,7 @@ struct DesktopWebView: UIViewRepresentable {
         private var foregroundObserver: NSObjectProtocol? = nil
         private var screenCaptureObserver: NSObjectProtocol? = nil
         private var memoryWarningObserver: NSObjectProtocol? = nil
+        private var periodicMemoryTrimTask: Task<Void, Never>? = nil
 
         // Full-Screen Keyboard-Free Go Live Screen Share Capture State
         private var activeScreenShareSessionId: String? = nil
@@ -1382,6 +1398,21 @@ struct DesktopWebView: UIViewRepresentable {
                     self.trimTransientMemory(includeWebMemory: true)
                 }
             }
+
+            periodicMemoryTrimTask?.cancel()
+            periodicMemoryTrimTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 45_000_000_000)
+                    guard !Task.isCancelled, let self else { break }
+                    if UIApplication.shared.applicationState == .active {
+                        URLCache.shared.removeAllCachedResponses()
+                        WKWebsiteDataStore.default().removeData(
+                            ofTypes: [WKWebsiteDataTypeMemoryCache],
+                            modifiedSince: Date(timeIntervalSince1970: 0)
+                        ) {}
+                    }
+                }
+            }
         }
 
         private func trimTransientMemory(includeWebMemory: Bool) {
@@ -1403,6 +1434,8 @@ struct DesktopWebView: UIViewRepresentable {
         }
 
         func removeLifecycleObservers() {
+            periodicMemoryTrimTask?.cancel()
+            periodicMemoryTrimTask = nil
             if let obs = foregroundObserver {
                 NotificationCenter.default.removeObserver(obs)
                 foregroundObserver = nil
@@ -2075,6 +2108,7 @@ struct DesktopWebView: UIViewRepresentable {
             controller.applyZoom()
             controller.pushAudioRouteUpdate(switchLiveMic: false)
             controller.pushVoiceX10Update()
+            controller.pushRemoteVoiceBoostUpdate()
             controller.pushHookVisibilityUpdate()
             controller.pushDesktopTitlebarUpdate()
             controller.pushHookStreamModeUpdate()

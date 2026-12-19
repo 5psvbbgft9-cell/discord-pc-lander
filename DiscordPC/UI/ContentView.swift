@@ -24,7 +24,9 @@ struct ContentView: View {
     private let monitorPresets: [(label: String, width: Double)] = [
         ("HD", 1280),
         ("1080p", 1920),
-        ("2K", 2560)
+        ("2K", 2560),
+        ("3K", 3200),
+        ("4K", 3840)
     ]
 
     @MainActor
@@ -196,6 +198,9 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordAudioRouteDidChange)) { _ in
             controller.pushAudioRouteUpdate(switchLiveMic: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .discordRemoteVoiceBoostDidChange)) { _ in
+            controller.pushRemoteVoiceBoostUpdate()
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordSafeAreaPrefDidChange)) { _ in
             controller.applyZoom()
@@ -740,7 +745,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v10.10")
+                    Text("Discord PC · v10.11")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }

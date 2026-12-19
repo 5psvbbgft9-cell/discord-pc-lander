@@ -2,14 +2,14 @@ use serde::Serialize;
 
 pub const MIN_ZOOM: f64 = 0.01; // 1%
 pub const MAX_ZOOM: f64 = 5.00; // 500%
-// v10.9 ZERO-POPUP-BUG PURE UIKIT BOUNDS + <=920k pt² VRAM CAP:
+// v10.11 ZERO-POPUP-BUG PURE UIKIT BOUNDS UP TO 4K (3840x2160):
 // 1) Never set WKWebView.pageZoom < 1.0 (shrinks Discord into top-left corner on iOS).
 // 2) Never apply CSS `transform: scale(...)` to #app-mount (breaks ResizeObserver voice stage).
 // 3) Never apply CSS `html { zoom }` (breaks position:fixed profile popouts, dropdowns & Settings modal!).
-// 4) Pure UIKit `webView.bounds = (bw, bh)` + `CGAffineTransform(scaleX, scaleY)` with area capped
-//    cleanly at MAX_VIRTUAL_AREA_PT2 = 920_000 pt² preserving exact Ancho/Largo aspect ratio!
-pub const WK_MIN_NATIVE_SCALE: f64 = 0.30;
-pub const MAX_VIRTUAL_AREA_PT2: f64 = 920_000.0;
+// 4) Pure UIKit `webView.bounds = (bw, bh)` + `CGAffineTransform(scaleX, scaleY)` supports true
+//    1080p, 2K (2560px), 3K (3200px) and 4K (3840px) preserving exact Ancho/Largo aspect ratio!
+pub const WK_MIN_NATIVE_SCALE: f64 = 0.15;
+pub const MAX_VIRTUAL_AREA_PT2: f64 = 7_000_000.0;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,7 +80,7 @@ pub fn compute_zoom(
         (native_scale, 1.0, false)
     };
 
-    let effective_width = (safe_width / page_zoom).round().clamp(64.0, 2400.0) as i32;
+    let effective_width = (safe_width / page_zoom).round().clamp(64.0, 3840.0) as i32;
     let percent = (zoom * 100.0).round().clamp(1.0, 500.0) as i32;
 
     ZoomComputation {
@@ -109,13 +109,14 @@ mod tests {
     }
 
     #[test]
-    fn zoom_within_vram_cap_uses_pure_native_scale_only() {
-        let res = compute_zoom(852.0, 393.0, true, 3, 0.80);
-        assert!((res.zoom - 0.80).abs() < 1e-9);
-        assert!((res.page_zoom - 0.80).abs() < 1e-9);
+    fn zoom_within_4k_cap_uses_pure_native_scale_only() {
+        let res = compute_zoom(852.0, 393.0, true, 3, 0.25);
+        assert!((res.zoom - 0.25).abs() < 1e-9);
+        assert!((res.page_zoom - 0.25).abs() < 1e-9);
         assert!((res.css_zoom - 1.0).abs() < 1e-9);
         assert!(!res.allow_scroll);
-        assert_eq!(res.percent, 80);
+        assert_eq!(res.percent, 25);
+        assert_eq!(res.effective_width, 3408);
     }
 
     #[test]

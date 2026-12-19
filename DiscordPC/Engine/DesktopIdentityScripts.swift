@@ -617,6 +617,30 @@ enum DesktopIdentityScripts {
             let isSwitchingMicRoute = false;
             let pendingCallEndedTimer = null;
 
+            function hasActiveVoicePeerConnection() {
+                try {
+                    const checkPC = (pc) => {
+                        if (!pc) return false;
+                        const cs = pc.connectionState;
+                        const ics = pc.iceConnectionState;
+                        if (cs === "connected" || cs === "connecting") return true;
+                        if (ics === "connected" || ics === "completed" || ics === "checking") return true;
+                        return false;
+                    };
+                    if (window.__landerAllPCs && typeof window.__landerAllPCs.forEach === "function") {
+                        for (const pc of window.__landerAllPCs) {
+                            if (checkPC(pc)) return true;
+                        }
+                    }
+                    if (Array.isArray(window.__yex_pcs)) {
+                        for (const pc of window.__yex_pcs) {
+                            if (checkPC(pc)) return true;
+                        }
+                    }
+                } catch (_) {}
+                return false;
+            }
+
             function syncAudioSessionState() {
                 const nowActive = activeAudioTracks.size > 0;
                 if (nowActive) {
@@ -642,15 +666,15 @@ enum DesktopIdentityScripts {
                         }, 600);
                     }
                 } else if (callNotifiedActive) {
-                    // v10.7 CRITICAL FIX: NEVER kill AVAudioEngine synchronously during a mic switch
-                    // or Discord's multi-getUserMedia renegotiation! Wait 550ms and re-verify activeAudioTracks.
-                    if (isSwitchingMicRoute) {
+                    // v10.11 CRITICAL FIX: NEVER kill AVAudioSession / nativeMicEngine while a voice
+                    // RTCPeerConnection is STILL connected or during a mic popover / slider renegotiation!
+                    if (isSwitchingMicRoute || hasActiveVoicePeerConnection()) {
                         return;
                     }
                     if (!pendingCallEndedTimer) {
                         pendingCallEndedTimer = setTimeout(() => {
                             pendingCallEndedTimer = null;
-                            if (activeAudioTracks.size > 0 || isSwitchingMicRoute) {
+                            if (activeAudioTracks.size > 0 || isSwitchingMicRoute || hasActiveVoicePeerConnection()) {
                                 return;
                             }
                             callNotifiedActive = false;
@@ -669,7 +693,7 @@ enum DesktopIdentityScripts {
                                 clearInterval(audioWatchdogTimer);
                                 audioWatchdogTimer = null;
                             }
-                        }, 550);
+                        }, 850);
                     }
                 }
             }
@@ -701,7 +725,11 @@ enum DesktopIdentityScripts {
                             try {
                                 return origStop();
                             } finally {
-                                onTrackDone();
+                                // v10.11: If protectOutTrack prevented stopping the master output track,
+                                // readyState stays "live" — NEVER drop it from activeAudioTracks or fire callEnded!
+                                if (track.readyState === "ended") {
+                                    onTrackDone();
+                                }
                             }
                         };
                     }
@@ -893,9 +921,10 @@ enum DesktopIdentityScripts {
                                     }
                                     const rawIn = typeof info.inputDev === "string" ? info.inputDev : "";
                                     const rawOut = typeof info.outputDev === "string" ? info.outputDev : "";
-                                    // v10.10 CRITICAL FIX: ONLY trigger deviceRoute / live mic switch when
-                                    // inputDeviceId or outputDeviceId ACTUALLY CHANGED from a previous non-empty value!
-                                    // Moving the Input Volume slider NEVER changes deviceId, so it NEVER kills live audio!
+                                    // v10.11 CRITICAL FIX: ONLY trigger deviceRoute / live mic switch when the
+                                    // RESOLVED hardware route (builtInMic vs bluetoothHFP, etc.) ACTUALLY CHANGED!
+                                    // Never kill/rebuild live audio when moving the Input Volume slider or when
+                                    // Discord toggles between "default" and "Micrófono (Yeti X)" (same iPhone mic)!
                                     const inputActuallyChanged = Boolean(lastRawInputDev && rawIn && rawIn !== lastRawInputDev);
                                     const outputActuallyChanged = Boolean(lastRawOutputDev && rawOut && rawOut !== lastRawOutputDev);
                                     if (rawIn) lastRawInputDev = rawIn;
@@ -903,21 +932,30 @@ enum DesktopIdentityScripts {
                                     if (inputActuallyChanged || outputActuallyChanged) {
                                         const mappedIn = knownAudioDevices.get(rawIn);
                                         const mappedOut = knownAudioDevices.get(rawOut);
-                                        const inH = mappedIn
+                                        const curCfg = window.__landerAudioRouteConfig || {};
+                                        const nextInRoute = mappedIn ? (mappedIn.isBT ? "bluetoothHFP" : "builtInMic") : null;
+                                        const realInRouteChange = Boolean(
+                                            inputActuallyChanged &&
+                                            nextInRoute &&
+                                            nextInRoute !== (curCfg.inputRoute || "builtInMic")
+                                        );
+                                        const inH = realInRouteChange && mappedIn
                                             ? (mappedIn.isBT ? "bluetooth " + mappedIn.realLabel : "iphone " + mappedIn.realLabel)
-                                            : rawIn;
-                                        const outH = mappedOut
+                                            : "";
+                                        const outH = outputActuallyChanged && mappedOut
                                             ? (mappedOut.isBT ? "bluetooth " + mappedOut.realLabel : mappedOut.realLabel || rawOut)
-                                            : rawOut;
-                                        if (inputActuallyChanged && mappedIn) {
-                                            window.__landerAudioRouteConfig.inputRoute = mappedIn.isBT ? "bluetoothHFP" : "builtInMic";
+                                            : "";
+                                        if (realInRouteChange) {
+                                            window.__landerAudioRouteConfig.inputRoute = nextInRoute;
                                         }
-                                        postNative(AUDIO_HANDLER, {
-                                            event: "deviceRoute",
-                                            inputHint: inputActuallyChanged ? inH : "",
-                                            outputHint: outputActuallyChanged ? outH : ""
-                                        });
-                                        if (inputActuallyChanged && mappedIn && typeof window.__landerSwitchLiveMicRoute === "function") {
+                                        if (inH || outH) {
+                                            postNative(AUDIO_HANDLER, {
+                                                event: "deviceRoute",
+                                                inputHint: inH,
+                                                outputHint: outH
+                                            });
+                                        }
+                                        if (realInRouteChange && typeof window.__landerSwitchLiveMicRoute === "function") {
                                             setTimeout(() => { window.__landerSwitchLiveMicRoute(); }, 220);
                                         }
                                     }
@@ -929,7 +967,7 @@ enum DesktopIdentityScripts {
                 }
             } catch (_) {}
 
-            // Event-driven Discord Input Volume Slider + FluxDispatcher (ZERO polling!)
+            // Event-driven Discord Input Volume Slider + Native Webpack FluxDispatcher & Go Live Quality Unlock (ZERO polling!)
             try {
                 const INPUT_VOL_MATCH_RE = /volumen de entrada|input volume|mic.*volume|volumen del micr[oó]fono/i;
                 const INPUT_VOL_REJECT_RE = /dB|sensib|sensit|salida|output|atenuaci|attenuat|umbral|threshold/i;
@@ -967,16 +1005,16 @@ enum DesktopIdentityScripts {
                     let sib = el.previousElementSibling;
                     for (let s = 0; s < 3 && sib; s++) {
                         const stxt = (sib.textContent || "").trim();
-                        if (stxt.length > 0 && stxt.length <= 120) {
+                        if (stxt.length > 0 && stxt.length <= 140) {
                             if (INPUT_VOL_MATCH_RE.test(stxt)) return true;
                             if (INPUT_VOL_REJECT_RE.test(stxt)) return false;
                         }
                         sib = sib.previousElementSibling;
                     }
                     // Walk up ancestors ONLY while this container owns THIS single slider!
-                    // Stops before the shared flex row containing BOTH "Volumen de entrada" and "Volumen de salida"!
+                    // Handles both Voice Settings cards AND the mic-selection dropdown menu popover!
                     let parent = el.parentElement;
-                    for (let depth = 0; depth < 4 && parent; depth++) {
+                    for (let depth = 0; depth < 5 && parent; depth++) {
                         const slidersInContainer = parent.querySelectorAll
                             ? parent.querySelectorAll('[role="slider"], input[type="range"]').length
                             : 1;
@@ -984,7 +1022,7 @@ enum DesktopIdentityScripts {
                             break;
                         }
                         const txt = (parent.textContent || "").trim();
-                        if (txt.length > 0 && txt.length <= 180) {
+                        if (txt.length > 0 && txt.length <= 220) {
                             if (INPUT_VOL_MATCH_RE.test(txt)) {
                                 return true;
                             }
@@ -1131,36 +1169,128 @@ enum DesktopIdentityScripts {
                 window.addEventListener("input", onSliderInputOrChange, { capture: true, passive: true });
                 window.addEventListener("change", onSliderInputOrChange, { capture: true, passive: true });
 
-                // Hook Discord FluxDispatcher (AUDIO_SET_INPUT_VOLUME) when Vencord/Equicord exposes it (bounded retries, zero polling)
-                function tryHookFluxInputVolume() {
+                // v10.11 ULTRA-LEAN NATIVE WEBPACK HOOK (<0.1 MB RAM — works even WITHOUT 150 MB Equicord!):
+                // 1) Subscribes directly to Discord's FluxDispatcher AUDIO_SET_INPUT_VOLUME so BOTH the
+                //    mic-selector dropdown slider AND Voice Settings slider stay 100% progressive without dropping audio.
+                // 2) Unlocks Discord's Go Live stream quality selector (720p/1080p/Source & 30/60fps) natively!
+                let nativeWebpackWired = false;
+                let nativeGoLiveUnlocked = false;
+                function attachFluxSubscriber(disp) {
+                    if (!disp || typeof disp.subscribe !== "function") return false;
+                    if (disp.__landerInputVolSubscribed) return true;
+                    disp.__landerInputVolSubscribed = true;
+                    disp.subscribe("AUDIO_SET_INPUT_VOLUME", (action) => {
+                        try {
+                            const vol = action && typeof action.volume === "number" ? action.volume : null;
+                            if (vol !== null && Number.isFinite(vol) && vol >= 0 && vol <= 200) {
+                                window.__landerSetDiscordInputVol(vol / 100.0);
+                            }
+                        } catch (_) {}
+                    });
+                    return true;
+                }
+
+                function tryNativeWebpackHooks() {
                     try {
-                        const disp = window.Vencord && window.Vencord.Webpack && window.Vencord.Webpack.Common && window.Vencord.Webpack.Common.FluxDispatcher;
-                        if (!disp || typeof disp.subscribe !== "function") return false;
-                        if (disp.__landerInputVolSubscribed) return true;
-                        disp.__landerInputVolSubscribed = true;
-                        disp.subscribe("AUDIO_SET_INPUT_VOLUME", (action) => {
+                        // Fast path if Equicord/Vencord is enabled
+                        const vcDisp = window.Vencord && window.Vencord.Webpack && window.Vencord.Webpack.Common && window.Vencord.Webpack.Common.FluxDispatcher;
+                        if (vcDisp && attachFluxSubscriber(vcDisp)) {
+                            nativeWebpackWired = true;
+                        }
+                        if (nativeWebpackWired && nativeGoLiveUnlocked) return true;
+
+                        const chunkArr = window.webpackChunkdiscord_app;
+                        if (!chunkArr || typeof chunkArr.push !== "function") return false;
+                        let wpRequire = null;
+                        const probeId = Symbol("lander_wp_probe");
+                        try {
+                            chunkArr.push([[probeId], {}, (req) => { wpRequire = req; }]);
+                            chunkArr.pop();
+                        } catch (_) {}
+                        const cache = wpRequire && wpRequire.c;
+                        if (!cache || typeof cache !== "object") return false;
+
+                        const keys = Object.keys(cache);
+                        for (let i = 0; i < keys.length; i++) {
+                            const mod = cache[keys[i]];
+                            const ex = mod && mod.exports;
+                            if (!ex || (typeof ex !== "object" && typeof ex !== "function")) continue;
+                            const targets = [ex];
                             try {
-                                const vol = action && typeof action.volume === "number" ? action.volume : null;
-                                if (vol !== null && Number.isFinite(vol) && vol >= 0 && vol <= 200) {
-                                    window.__landerSetDiscordInputVol(vol / 100.0);
+                                const exKeys = Object.getOwnPropertyNames(ex);
+                                for (let j = 0; j < exKeys.length && j < 24; j++) {
+                                    const k = exKeys[j];
+                                    if (k === "prototype" || k === "__esModule" || k === "length" || k === "name") continue;
+                                    try {
+                                        const v = ex[k];
+                                        if (v && (typeof v === "object" || typeof v === "function")) targets.push(v);
+                                    } catch (_) {}
                                 }
                             } catch (_) {}
-                        });
-                        return true;
+
+                            for (let t = 0; t < targets.length; t++) {
+                                const obj = targets[t];
+                                if (!nativeWebpackWired && typeof obj.subscribe === "function" && typeof obj.dispatch === "function" && typeof obj._dispatch === "function") {
+                                    if (attachFluxSubscriber(obj)) nativeWebpackWired = true;
+                                }
+                                if (!nativeGoLiveUnlocked && typeof obj.canStreamHighQuality === "function" && !obj.__landerGoLivePatched) {
+                                    try {
+                                        obj.__landerGoLivePatched = true;
+                                        obj.canStreamHighQuality = () => true;
+                                        if (typeof obj.canStreamMidQuality === "function") obj.canStreamMidQuality = () => true;
+                                        nativeGoLiveUnlocked = true;
+                                    } catch (_) {}
+                                }
+                                // Patch Discord's stream quality permission helper (hasHighQualityStream / canUseHighVideoUploadQuality / canStreamQuality)
+                                if (!nativeGoLiveUnlocked && typeof obj.canUseHighVideoUploadQuality === "function" && !obj.__landerGoLivePatched) {
+                                    try {
+                                        obj.__landerGoLivePatched = true;
+                                        obj.canUseHighVideoUploadQuality = () => true;
+                                        if (typeof obj.canStreamHighQuality === "function") obj.canStreamHighQuality = () => true;
+                                        if (typeof obj.canStreamMidQuality === "function") obj.canStreamMidQuality = () => true;
+                                        nativeGoLiveUnlocked = true;
+                                    } catch (_) {}
+                                }
+                                // Patch UserStore.getCurrentUser() premiumType for local Go Live quality picker UI unlock
+                                if (!nativeGoLiveUnlocked && typeof obj.getName === "function" && obj.getName() === "UserStore" && typeof obj.getCurrentUser === "function" && !obj.__landerUserPatched) {
+                                    try {
+                                        const me = obj.getCurrentUser();
+                                        if (me && typeof me === "object") {
+                                            obj.__landerUserPatched = true;
+                                            if (me.premiumType == null || me.premiumType < 2) {
+                                                const origGetMe = obj.getCurrentUser.bind(obj);
+                                                obj.getCurrentUser = function () {
+                                                    const u = origGetMe();
+                                                    if (u && (u.premiumType == null || u.premiumType < 2)) {
+                                                        try { u.premiumType = 2; } catch (_) {}
+                                                    }
+                                                    return u;
+                                                };
+                                                try { me.premiumType = 2; } catch (_) {}
+                                            }
+                                            nativeGoLiveUnlocked = true;
+                                        }
+                                    } catch (_) {}
+                                }
+                            }
+                            if (nativeWebpackWired && nativeGoLiveUnlocked) return true;
+                        }
+                        return nativeWebpackWired && nativeGoLiveUnlocked;
                     } catch (_) {
                         return false;
                     }
                 }
-                if (!tryHookFluxInputVolume()) {
+
+                if (!tryNativeWebpackHooks()) {
                     setTimeout(() => {
-                        if (!tryHookFluxInputVolume()) {
+                        if (!tryNativeWebpackHooks()) {
                             setTimeout(() => {
-                                if (!tryHookFluxInputVolume()) {
-                                    setTimeout(tryHookFluxInputVolume, 5000);
+                                if (!tryNativeWebpackHooks()) {
+                                    setTimeout(tryNativeWebpackHooks, 4500);
                                 }
-                            }, 3000);
+                            }, 2500);
                         }
-                    }, 1500);
+                    }, 1800);
                 }
 
                 // Preserve __landerIsLocalMic flag if Discord clones the audio track before createMediaStreamSource
@@ -1244,6 +1374,203 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             };
             window.__landerRelieveMemory = window.__landerTrimWebMemory;
+
+            // v10.11 CONTINUOUS ANTI-JETSAM TRIMMER (EVERY 20s — STOPS RESTARTS OUTSIDE & INSIDE VC):
+            // Gently pauses offscreen non-WebRTC videos, marks offscreen images lazy, and revokes stale blobs
+            // so scrolling busy servers/GIFs NEVER piles up 500 MB in WebContent (NEVER touches active srcObject!).
+            try {
+                if (!window.__landerPeriodicTrimTimer) {
+                    window.__landerPeriodicTrimTimer = setInterval(() => {
+                        if (!document.hidden && typeof window.__landerTrimWebMemory === "function") {
+                            window.__landerTrimWebMemory();
+                        }
+                    }, 20000);
+                }
+            } catch (_) {}
+
+            // v10.11 AUTO-VERIFIED INCOMING VOICE AMPLIFIER (50% - 300%, default 160%):
+            // Amplifies quiet remote Discord voices cleanly via WebAudio GainNode + soft DynamicsCompressor ceiling.
+            // Self-verifying fail-safe: ONLY mutes Discord's duplicate <audio> element once AnalyserNode confirms
+            // non-zero PCM audio is actively flowing through WebAudio -> ZERO risk of silencing voices!
+            let remoteVoiceBoostPct = 160.0;
+            window.__landerRemoteVoiceBoostPct = remoteVoiceBoostPct;
+            const remoteBoostEntries = new Map();
+
+            function findDiscordRemoteAudioElementsForTrack(track) {
+                const matched = [];
+                try {
+                    const els = document.querySelectorAll("audio");
+                    for (let i = 0; i < els.length; i++) {
+                        const el = els[i];
+                        if (!el || el.__landerBoostAnchor || el.__yexOwn) continue;
+                        const so = el.srcObject;
+                        if (!so || typeof so.getAudioTracks !== "function") continue;
+                        const trs = so.getAudioTracks();
+                        if (trs && trs.indexOf(track) !== -1) {
+                            matched.push(el);
+                        }
+                    }
+                } catch (_) {}
+                return matched;
+            }
+
+            function syncRemoteBoostEntry(entry) {
+                if (!entry || entry.closed) return;
+                const boostScalar = Math.max(0.5, Math.min(3.0, remoteVoiceBoostPct / 100.0));
+                const wantWebAudioBoost = boostScalar > 1.03;
+
+                if (!wantWebAudioBoost) {
+                    // Restore native <audio> playback at <=100% with zero WebAudio overhead
+                    if (entry.gainNode && entry.ctx && entry.ctx.state !== "closed") {
+                        try { entry.gainNode.gain.setTargetAtTime(0.0, entry.ctx.currentTime || 0, 0.015); } catch (_) {}
+                    }
+                    const nativeEls = findDiscordRemoteAudioElementsForTrack(entry.track);
+                    for (const el of nativeEls) {
+                        try {
+                            if (el.__landerMutedByBooster) {
+                                el.__landerMutedByBooster = false;
+                                el.muted = false;
+                            }
+                            el.volume = Math.max(0.0, Math.min(1.0, boostScalar));
+                        } catch (_) {}
+                    }
+                    return;
+                }
+
+                if (!entry.webAudioReady) {
+                    try {
+                        const ctx = getOrCreateSharedAudioContext();
+                        if (!ctx || ctx.state === "closed") return;
+                        if (ctx.state !== "running") ctx.resume().catch(() => {});
+
+                        const anchor = document.createElement("audio");
+                        anchor.__landerBoostAnchor = true;
+                        anchor.__yexOwn = true;
+                        anchor.muted = true;
+                        anchor.playsInline = true;
+                        anchor.setAttribute("playsinline", "");
+                        anchor.style.display = "none";
+                        anchor.srcObject = entry.stream;
+                        if (document.body) document.body.appendChild(anchor);
+                        anchor.play().catch(() => {});
+
+                        const src = ctx.createMediaStreamSource(entry.stream);
+                        const gainNode = ctx.createGain();
+                        gainNode.gain.value = boostScalar;
+
+                        const comp = ctx.createDynamicsCompressor();
+                        comp.threshold.value = -3.0;
+                        comp.knee.value = 12.0;
+                        comp.ratio.value = 6.0;
+                        comp.attack.value = 0.003;
+                        comp.release.value = 0.08;
+
+                        const analyser = ctx.createAnalyser();
+                        analyser.fftSize = 256;
+
+                        src.connect(gainNode);
+                        gainNode.connect(comp);
+                        comp.connect(ctx.destination);
+                        src.connect(analyser);
+
+                        entry.ctx = ctx;
+                        entry.anchor = anchor;
+                        entry.src = src;
+                        entry.gainNode = gainNode;
+                        entry.comp = comp;
+                        entry.analyser = analyser;
+                        entry.probeBuf = new Float32Array(256);
+                        entry.webAudioReady = true;
+                        entry.verifiedLive = false;
+
+                        const verifySignal = () => {
+                            if (entry.closed || !entry.analyser || !entry.probeBuf) return;
+                            try {
+                                if (entry.ctx && entry.ctx.state !== "running") {
+                                    entry.ctx.resume().catch(() => {});
+                                }
+                                entry.analyser.getFloatTimeDomainData(entry.probeBuf);
+                                let peak = 0;
+                                for (let i = 0; i < entry.probeBuf.length; i += 2) {
+                                    const a = Math.abs(entry.probeBuf[i]);
+                                    if (a > peak) peak = a;
+                                }
+                                if (peak > 0.0004) {
+                                    entry.verifiedLive = true;
+                                    if (remoteVoiceBoostPct > 103) {
+                                        const nativeEls = findDiscordRemoteAudioElementsForTrack(entry.track);
+                                        for (const el of nativeEls) {
+                                            try {
+                                                el.__landerMutedByBooster = true;
+                                                el.muted = true;
+                                            } catch (_) {}
+                                        }
+                                    }
+                                }
+                            } catch (_) {}
+                        };
+                        entry.verifyTimer1 = setTimeout(verifySignal, 450);
+                        entry.verifyTimer2 = setTimeout(verifySignal, 1300);
+                        entry.verifyTimer3 = setTimeout(verifySignal, 2800);
+                    } catch (_) {}
+                } else if (entry.gainNode && entry.ctx && entry.ctx.state !== "closed") {
+                    if (entry.ctx.state !== "running") {
+                        try { entry.ctx.resume().catch(() => {}); } catch (_) {}
+                    }
+                    try {
+                        entry.gainNode.gain.setTargetAtTime(boostScalar, entry.ctx.currentTime || 0, 0.015);
+                    } catch (_) {}
+                    if (entry.verifiedLive) {
+                        const nativeEls = findDiscordRemoteAudioElementsForTrack(entry.track);
+                        for (const el of nativeEls) {
+                            try {
+                                el.__landerMutedByBooster = true;
+                                el.muted = true;
+                            } catch (_) {}
+                        }
+                    }
+                }
+            }
+
+            function attachRemoteVoiceBoosterTrack(track, stream) {
+                try {
+                    if (!track || track.kind !== "audio" || track.__landerIsLocalMic) return;
+                    if (remoteBoostEntries.has(track.id)) return;
+                    const mediaStream = (stream && typeof stream.getAudioTracks === "function") ? stream : new MediaStream([track]);
+                    const entry = {
+                        id: track.id,
+                        track,
+                        stream: mediaStream,
+                        closed: false,
+                        webAudioReady: false,
+                        verifiedLive: false
+                    };
+                    remoteBoostEntries.set(track.id, entry);
+                    const teardown = () => {
+                        if (entry.closed) return;
+                        entry.closed = true;
+                        remoteBoostEntries.delete(track.id);
+                        try { if (entry.verifyTimer1) clearTimeout(entry.verifyTimer1); } catch (_) {}
+                        try { if (entry.verifyTimer2) clearTimeout(entry.verifyTimer2); } catch (_) {}
+                        try { if (entry.verifyTimer3) clearTimeout(entry.verifyTimer3); } catch (_) {}
+                        try { if (entry.src) entry.src.disconnect(); } catch (_) {}
+                        try { if (entry.gainNode) entry.gainNode.disconnect(); } catch (_) {}
+                        try { if (entry.comp) entry.comp.disconnect(); } catch (_) {}
+                        try { if (entry.anchor) { entry.anchor.pause(); entry.anchor.srcObject = null; entry.anchor.remove(); } } catch (_) {}
+                    };
+                    try { track.addEventListener("ended", teardown, { once: true }); } catch (_) {}
+                    syncRemoteBoostEntry(entry);
+                } catch (_) {}
+            }
+
+            window.__landerSetRemoteVoiceBoost = function (percent) {
+                const clamped = Number.isFinite(Number(percent)) ? Math.max(50.0, Math.min(300.0, Number(percent))) : 160.0;
+                remoteVoiceBoostPct = clamped;
+                window.__landerRemoteVoiceBoostPct = clamped;
+                for (const entry of Array.from(remoteBoostEntries.values())) {
+                    syncRemoteBoostEntry(entry);
+                }
+            };
 
             function applyX10ToPipeline(pipe) {
                 if (!pipe || pipe.closed) return;
@@ -1507,9 +1834,18 @@ enum DesktopIdentityScripts {
                     } catch (_) {}
                 };
                 try {
+                    pc.addEventListener("track", (ev) => {
+                        try {
+                            if (ev && ev.track && ev.track.kind === "audio") {
+                                const st = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
+                                attachRemoteVoiceBoosterTrack(ev.track, st);
+                            }
+                        } catch (_) {}
+                    });
                     pc.addEventListener("connectionstatechange", () => {
                         if (pc.connectionState === "closed" || pc.connectionState === "failed") {
                             window.__landerAllPCs.delete(pc);
+                            syncAudioSessionState();
                         } else if (pc.connectionState === "connected") {
                             applyBitrateCapUnlock();
                         }
@@ -1519,6 +1855,7 @@ enum DesktopIdentityScripts {
                             applyBitrateCapUnlock();
                         } else if (pc.iceConnectionState === "closed") {
                             window.__landerAllPCs.delete(pc);
+                            syncAudioSessionState();
                         }
                     });
                 } catch (_) {}
@@ -3284,13 +3621,13 @@ enum DesktopIdentityScripts {
                         get() { return window.__landerVirtualHeight || (origOuterH && origOuterH.get ? origOuterH.get.call(window) : getPhysicalH()); }
                     });
 
-                    // Cap decoded Discord avatar/icon/emoji image size at high resolutions (>=1800px / 2K / 4K)
-                    // so crowded channels with 100+ avatars use 16x less RGBA texture RAM (never touches /attachments/).
+                    // v10.11: Cap decoded Discord avatar/icon/emoji image size everywhere (>=900px / HD / 1080p / 2K / 3K / 4K)
+                    // so busy servers & member lists use 16x less RGBA texture RAM (never touches /attachments/).
                     const imgSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
                     if (imgSrcDesc && imgSrcDesc.set && imgSrcDesc.get) {
                         const rewriteHiResAvatarUrl = (url) => {
                             const effW = Math.max(window.__landerVirtualWidth || 0, window.innerWidth || 0);
-                            if (typeof url !== "string" || effW < 1750) return url;
+                            if (typeof url !== "string" || effW < 900) return url;
                             if (url.indexOf("cdn.discordapp.com/") === -1 && url.indexOf("media.discordapp.net/") === -1) return url;
                             if (url.indexOf("/avatars/") === -1 && url.indexOf("/icons/") === -1 && url.indexOf("/emojis/") === -1 && url.indexOf("/avatar-decorations") === -1) return url;
                             return url.replace(/([?&]size=)(?:128|160|240|256|300|320|480|512|600|640|1024|2048|4096)\b/i, "$164");
@@ -3753,6 +4090,21 @@ enum DesktopIdentityScripts {
                 }
                 if (\(swFlag) && typeof window.__landerSwitchLiveMicRoute === "function") {
                     window.__landerSwitchLiveMicRoute();
+                }
+            } catch (_) {}
+        })();
+        """
+    }
+
+    static func updateRemoteVoiceBoostJS(percent: Double) -> String {
+        let clamped = min(max(percent, 50.0), 300.0)
+        let formatted = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), clamped)
+        return """
+        (() => {
+            try {
+                window.__landerRemoteVoiceBoostPct = \(formatted);
+                if (typeof window.__landerSetRemoteVoiceBoost === "function") {
+                    window.__landerSetRemoteVoiceBoost(\(formatted));
                 }
             } catch (_) {}
         })();

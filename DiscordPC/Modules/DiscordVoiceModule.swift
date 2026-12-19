@@ -222,8 +222,9 @@ final class DiscordVoiceModule: ObservableObject {
             lastRouteReassertAt = CFAbsoluteTimeGetCurrent()
             defer { isApplyingSession = false }
             let options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
+            let hfpMode: AVAudioSession.Mode = (mode == .rawMeasurement) ? .default : .voiceChat
             do {
-                try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+                try session.setCategory(.playAndRecord, mode: hfpMode, options: options)
                 if prefs.audioInputRoute == .bluetoothHFP,
                    let hfpMic = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
                     try? session.setPreferredInput(hfpMic)
@@ -263,13 +264,33 @@ final class DiscordVoiceModule: ObservableObject {
         let prefs = DiscordPreferences.shared
         let btPresent = hasBluetoothAvailable(session: session)
             || prefs.audioOutputRoute == .bluetoothA2DP
-        // v10.6 HANDS-OFF SAFARI-IDENTICAL NON-BT AUDIO:
-        // Never touch AVAudioSession during non-BT default Auto calls so WKWebView GPUProcess
-        // keeps live hardware mic capture intact (zero silence, zero Error 3002!).
+        // v10.11 LOUD SPEAKER FIX FOR NON-BT CALLS:
+        // On non-BT default Auto calls, NEVER hijack AVAudioSession category/mixWithOthers from WebKit
+        // (keeps hardware mic 100% alive), BUT gently route playback from iOS's tiny earpiece
+        // (`.builtInReceiver`, ~20% volume) to the full-power loudspeaker (`.speaker`) when preferred!
         if !shouldManageCustomAVAudioSession(session: session, prefs: prefs) {
             isCallActive = true
             activeMode = mode
             activeSpeakerPreferred = speakerPreferred
+            if speakerPreferred && !btPresent && !hasExternalAudioRoute(session: session) {
+                isApplyingSession = true
+                try? session.overrideOutputAudioPort(.speaker)
+                isApplyingSession = false
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard let self, self.isCallActive, self.activeSpeakerPreferred else { return }
+                    let s = AVAudioSession.sharedInstance()
+                    if !self.hasBluetoothAvailable(session: s) && !self.hasExternalAudioRoute(session: s) {
+                        if s.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
+                            self.isApplyingSession = true
+                            try? s.overrideOutputAudioPort(.speaker)
+                            self.isApplyingSession = false
+                            self.refreshActiveRouteName()
+                            self.syncRegistryStatus()
+                        }
+                    }
+                }
+            }
             refreshActiveRouteName()
             syncRegistryStatus()
             return
@@ -307,6 +328,10 @@ final class DiscordVoiceModule: ObservableObject {
         if shouldManageCustomAVAudioSession(session: session, prefs: prefs) || hasActivatedSession {
             isApplyingSession = true
             try? session.setPreferredInput(nil)
+            try? session.overrideOutputAudioPort(.none)
+            isApplyingSession = false
+        } else if activeSpeakerPreferred {
+            isApplyingSession = true
             try? session.overrideOutputAudioPort(.none)
             isApplyingSession = false
         }

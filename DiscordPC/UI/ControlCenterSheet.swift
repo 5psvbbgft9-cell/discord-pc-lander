@@ -50,9 +50,11 @@ struct ControlCenterSheet: View {
     private let discordRed = Color(red: 242 / 255, green: 63 / 255, blue: 66 / 255)
     private let zoomPresets: [Int] = [10, 25, 45, 65, 100, 150, 250, 500]
     private let monitorPresets: [(label: String, width: Double)] = [
-        ("HD 1280", 1280),
+        ("HD", 1280),
         ("1080p", 1920),
-        ("2K", 2560)
+        ("2K", 2560),
+        ("3K", 3200),
+        ("4K", 3840)
     ]
 
     private var liveZoomWidthBinding: Binding<Double> {
@@ -111,7 +113,7 @@ struct ControlCenterSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                // MARK: Header v10.8 Pro + Anti-Crash + Rust Core
+                // MARK: Header v10.11 Pro + Anti-Crash + Rust Core
                 Section {
                     HStack(spacing: 12) {
                         ZStack {
@@ -128,7 +130,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.10 Pro")
+                                Text("v10.11 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -653,6 +655,48 @@ struct ControlCenterSheet: View {
                     }
                     .padding(.vertical, 2)
 
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Volumen de voces entrantes (50% – 300%)")
+                                .font(.subheadline)
+                                .fontWeight(.semibold)
+                            Spacer()
+                            Text("\(Int(round(preferences.remoteVoiceBoostPercent)))%")
+                                .font(.system(.footnote, design: .monospaced))
+                                .fontWeight(.bold)
+                                .foregroundColor(preferences.remoteVoiceBoostPercent > 110 ? discordGreen : discordBlurple)
+                        }
+
+                        HStack(spacing: 6) {
+                            ForEach([100.0, 150.0, 200.0, 300.0], id: \.self) { pct in
+                                let selected = abs(preferences.remoteVoiceBoostPercent - pct) < 5.0
+                                Button {
+                                    DiscordUtilsModule.shared.triggerLightHaptic()
+                                    preferences.remoteVoiceBoostPercent = pct
+                                } label: {
+                                    Text("\(Int(pct))%")
+                                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                                        .foregroundColor(.white)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(selected ? discordGreen : discordDarkBG)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        Slider(value: $preferences.remoteVoiceBoostPercent, in: 50.0 ... 300.0, step: 5.0)
+                            .tint(discordGreen)
+
+                        Text("Amplifica las voces de los demás en VC con altavoz activo y limitador anti-distorsión")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 2)
+
                     Toggle(isOn: $preferences.voiceX10Enabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
@@ -1062,8 +1106,8 @@ struct ControlCenterSheet: View {
                 Section {
                     Toggle(isOn: $preferences.equicordEnabled) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Inyectar Equicord oficial (Calidad Go Live + Plugins)")
-                            Text("Activado por defecto para elegir calidad al transmitir (FakeNitro) · desactívalo solo si quieres modo ultra-ligero")
+                            Text("Inyectar Equicord oficial (Plugins extra)")
+                            Text("La calidad de transmisión Go Live ya funciona nativamente sin Equicord · activa esto solo si quieres plugins extra (+160 MB RAM)")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -1155,7 +1199,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v10.10 Pro")
+                    Text("Discord PC by lander v10.11 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

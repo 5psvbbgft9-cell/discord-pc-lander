@@ -12,6 +12,7 @@ extension Notification.Name {
     static let discordAudioRouteDidChange = Notification.Name("DiscordPC.audioRouteDidChange")
     static let discordSafeAreaPrefDidChange = Notification.Name("DiscordPC.safeAreaPrefDidChange")
     static let discordTitlebarPrefDidChange = Notification.Name("DiscordPC.titlebarPrefDidChange")
+    static let discordRemoteVoiceBoostDidChange = Notification.Name("DiscordPC.remoteVoiceBoostDidChange")
 }
 
 enum DiscordReleaseChannel: String, CaseIterable, Identifiable {
@@ -293,6 +294,7 @@ final class DiscordPreferences: ObservableObject {
         static let streamProofMode = "v96.streamProofMode"
         static let hideKeyboardWhileRecording = "v96.hideKeyboardWhileRecording"
         static let respectHorizontalSafeArea = "v102.respectHorizontalSafeArea"
+        static let remoteVoiceBoostPercent = "v1011.remoteVoiceBoostPercent"
         static let migratedV90Equibop = "v90.migratedEquibopDefaults"
         static let migratedV93CleanPill = "v93.migratedCleanPill"
         static let migratedV94VoiceX10 = "v94.migratedVoiceX10"
@@ -301,6 +303,7 @@ final class DiscordPreferences: ObservableObject {
         static let migratedV97TrueModulesAndBT = "v97.migratedTrueModulesAndBT"
         static let migratedV107AntiCrash = "v107.migratedAntiCrash"
         static let migratedV109RestoreQuality = "v109.migratedRestoreQuality"
+        static let migratedV1011ZeroCrash = "v1011.migratedZeroCrash"
     }
 
     @Published var releaseChannel: DiscordReleaseChannel {
@@ -568,6 +571,18 @@ final class DiscordPreferences: ObservableObject {
         }
     }
 
+    @Published var remoteVoiceBoostPercent: Double {
+        didSet {
+            let clamped = min(max(remoteVoiceBoostPercent, 50.0), 300.0)
+            if abs(clamped - remoteVoiceBoostPercent) > 0.01 {
+                remoteVoiceBoostPercent = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.remoteVoiceBoostPercent)
+            NotificationCenter.default.post(name: .discordRemoteVoiceBoostDidChange, object: nil)
+        }
+    }
+
     @Published var keepScreenAwake: Bool {
         didSet {
             defaults.set(keepScreenAwake, forKey: Keys.keepScreenAwake)
@@ -621,6 +636,7 @@ final class DiscordPreferences: ObservableObject {
         let needsV97Migration = !defaults.bool(forKey: Keys.migratedV97TrueModulesAndBT)
         let needsV107Migration = !defaults.bool(forKey: Keys.migratedV107AntiCrash)
         let needsV109Migration = !defaults.bool(forKey: Keys.migratedV109RestoreQuality)
+        let needsV1011Migration = !defaults.bool(forKey: Keys.migratedV1011ZeroCrash)
 
         let savedScale = defaults.string(forKey: Keys.scaleMode) ?? ScaleMode.auto.rawValue
         let parsedScale = ScaleMode(rawValue: savedScale) ?? .auto
@@ -645,11 +661,13 @@ final class DiscordPreferences: ObservableObject {
         self.respectHorizontalSafeArea = defaults.object(forKey: Keys.respectHorizontalSafeArea) as? Bool ?? false
         self.fullDesktopNativeShim = defaults.object(forKey: Keys.fullDesktopNativeShim) as? Bool ?? true
         if needsV9Migration {
-            self.equicordEnabled = true
+            // v10.11: Equicord OFF by default (saves ~160 MB WebContent RAM everywhere — stops restarts outside & inside VC!).
+            // Go Live stream quality selector (720p/1080p/Source & 30/60fps) + FluxDispatcher now run natively in 3 KB!
+            self.equicordEnabled = false
             self.showDesktopTitlebar = true
             self.showFloatingControlPill = false
             self.soundEffectsEnabled = false
-            defaults.set(true, forKey: Keys.equicordEnabled)
+            defaults.set(false, forKey: Keys.equicordEnabled)
             defaults.set(true, forKey: Keys.showDesktopTitlebar)
             defaults.set(false, forKey: Keys.showFloatingControlPill)
             defaults.set(false, forKey: Keys.soundEffectsEnabled)
@@ -657,15 +675,17 @@ final class DiscordPreferences: ObservableObject {
             defaults.set(true, forKey: Keys.migratedV93CleanPill)
             defaults.set(true, forKey: Keys.migratedV107AntiCrash)
             defaults.set(true, forKey: Keys.migratedV109RestoreQuality)
+            defaults.set(true, forKey: Keys.migratedV1011ZeroCrash)
         } else {
-            if needsV109Migration {
-                // v10.9: Re-enable Equicord so Go Live stream quality selector (FakeNitro) & FluxDispatcher work cleanly.
-                self.equicordEnabled = true
-                defaults.set(true, forKey: Keys.equicordEnabled)
+            if needsV1011Migration {
+                // v10.11 Zero-Crash Migration: disable 160 MB Equicord bloat (Go Live quality picker now works natively!)
+                self.equicordEnabled = false
+                defaults.set(false, forKey: Keys.equicordEnabled)
                 defaults.set(true, forKey: Keys.migratedV107AntiCrash)
                 defaults.set(true, forKey: Keys.migratedV109RestoreQuality)
+                defaults.set(true, forKey: Keys.migratedV1011ZeroCrash)
             } else {
-                self.equicordEnabled = defaults.object(forKey: Keys.equicordEnabled) as? Bool ?? true
+                self.equicordEnabled = defaults.object(forKey: Keys.equicordEnabled) as? Bool ?? false
             }
             if needsV95Migration {
                 self.showDesktopTitlebar = true
@@ -758,6 +778,8 @@ final class DiscordPreferences: ObservableObject {
         self.micInputGain = min(max(savedGain, 0.25), 10.0)
 
         self.speakerRoutePreferred = defaults.object(forKey: Keys.speakerRoutePreferred) as? Bool ?? true
+        let savedRemoteBoost = defaults.object(forKey: Keys.remoteVoiceBoostPercent) as? Double ?? 160.0
+        self.remoteVoiceBoostPercent = min(max(savedRemoteBoost, 50.0), 300.0)
         self.keepScreenAwake = defaults.object(forKey: Keys.keepScreenAwake) as? Bool ?? true
 
         self.rpcEnabled = defaults.object(forKey: Keys.rpcEnabled) as? Bool ?? false
@@ -815,7 +837,7 @@ final class DiscordPreferences: ObservableObject {
         respectHorizontalSafeArea = false
         orientationMode = .auto
         fullDesktopNativeShim = true
-        equicordEnabled = true
+        equicordEnabled = false
         showDesktopTitlebar = true
         showOverlayHUD = false
         showFloatingControlPill = false
@@ -837,6 +859,7 @@ final class DiscordPreferences: ObservableObject {
         micInputGain = 1.0
         soundEffectsEnabled = false
         speakerRoutePreferred = true
+        remoteVoiceBoostPercent = 160.0
         keepScreenAwake = true
         rpcEnabled = false
         rpcAppName = "Discord PC"

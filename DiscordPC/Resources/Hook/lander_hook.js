@@ -1687,9 +1687,24 @@ window.__yex_nativeGUM=nativeGUM;
 navigator.mediaDevices.getUserMedia=function(constraints){
 if(constraints&&constraints.audio){
 var wantDSP=C._needsFullDSP();
-var rCfg=window.__landerAudioRouteConfig||{};var wantNativeBT=Boolean(rCfg.bluetoothConnected===true&&rCfg.inputRoute!=='bluetoothHFP'&&rCfg.outputRoute!=='speaker'&&rCfg.outputRoute!=='receiver');var curIsNativeBT=Boolean(C._rawStream&&C._rawStream.__landerIsNativeMicStream);if(wantDSP&&C._dspEngaged&&wantNativeBT===curIsNativeBT){
-  var live=C.processedStream&&C.processedStream.active&&C.processedStream.getAudioTracks().some(function(t){return t.readyState==='live';})&&C.engineCtx&&C.engineCtx.state!=='closed';
-  if(live){P.micMuted=false;C._lastMuteState=false;try{C.processedStream.getAudioTracks().forEach(function(t){t.enabled=true;});}catch(_){}if(C.engineCtx.state!=='running')C.engineCtx.resume().catch(function(){});try{C.update();}catch(_){}if(window.__yexHealRegion)setTimeout(function(){window.__yexHealRegion(null);},180);return Promise.resolve(C.processedStream);}
+var rCfg=window.__landerAudioRouteConfig||{};var wantNativeBT=Boolean(rCfg.bluetoothConnected===true&&rCfg.inputRoute!=='bluetoothHFP'&&rCfg.outputRoute!=='speaker'&&rCfg.outputRoute!=='receiver');var curIsNativeBT=Boolean(C._rawStream&&C._rawStream.__landerIsNativeMicStream);
+// v10.11 CRITICAL FIX: Reuse live processedStream in BOTH Zero-Worklet Pro Bus AND Full DSP modes!
+// Previously gating on `wantDSP` skipped reuse in Pro Bus, so every Discord mic-dropdown / input-slider /
+// VAD re-probe called C.build -> cleanupOldNodes() -> stopped the live WebRTC track & killed audio mid-VC!
+if(C._dspEngaged&&wantNativeBT===curIsNativeBT){
+  var rawLive=Boolean(C._rawStream&&(C._rawStream.__landerIsNativeMicStream||(C._rawStream.active&&C._rawStream.getAudioTracks&&C._rawStream.getAudioTracks().some(function(t){return t.readyState==='live';}))));
+  var live=rawLive&&C.processedStream&&C.processedStream.active&&C.processedStream.getAudioTracks().some(function(t){return t.readyState==='live';})&&C.engineCtx&&C.engineCtx.state!=='closed';
+  if(live){
+    P.micMuted=false;C._lastMuteState=false;
+    try{C.processedStream.getAudioTracks().forEach(function(t){t.enabled=true;});}catch(_){}
+    if(C.engineCtx.state!=='running')C.engineCtx.resume().catch(function(){});
+    try{C.update();}catch(_){}
+    if(wantDSP&&C._isFastBus&&typeof C._upgradeFromFastBus==='function'){
+      C._upgradeFromFastBus();
+    }
+    if(window.__yexHealRegion)setTimeout(function(){window.__yexHealRegion(null);},180);
+    return Promise.resolve(C.processedStream);
+  }
 }
 return nativeGUM(constraints).catch(function(){return nativeGUM({audio:true});}).then(function(raw){
   // v10.9: Always route through ultra-lean 4-node Fast-Bus (ZERO AudioWorklets, <1 MB RAM)
