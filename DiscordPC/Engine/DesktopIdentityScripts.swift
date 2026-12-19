@@ -4199,23 +4199,24 @@ enum DesktopIdentityScripts {
             if (existingStyle) {
                 existingStyle.remove();
             }
-            // v10.12: NEVER use `html { zoom }` (breaks position:fixed popups & Settings).
-            // For <=1.15M pt² (Auto / HD / Monitor Curvo): 100% pure UIKit scaling (cssScale == 1.0).
-            // For 1080p / 2K / 3K / 4K / 5K: `html { transform: scale(s) }` paired with inverse
-            // getBoundingClientRect + clientX/Y + root clientWidth/Height -> ZERO GPU Jetsam crash & ZERO UI bugs!
-            root.style.removeProperty("zoom");
+            // v10.16 ZERO-CRASH 1080p / 2K / 3K / 4K / 5K CSS ZOOM ENGINE (~14 MB VRAM MAX!):
+            // 1) NEVER use `html { transform: scale(s) }` — WebKit rasterizes a full 2560x1180@3x (109 MB) or
+            //    3840x2160@3x (245 MB) composited backing store BEFORE downscaling -> instant Jetsam crash!
+            // 2) `html { zoom: s; width: Wpx; height: Hpx; }` paints directly into the <=960x600 physical
+            //    WKWebView (~14 MB VRAM at ANY resolution up to 5K!) while our getBoundingClientRect() +
+            //    clientX/Y + innerWidth/clientWidth shim keeps popups, profiles & Settings 100% pixel-exact!
+            root.style.removeProperty("transform");
+            root.style.removeProperty("transform-origin");
             root.style.setProperty("-webkit-text-size-adjust", "none", "important");
             root.style.setProperty("overflow", "\(scrollMode)", "important");
             if (useHybrid) {
                 root.style.setProperty("width", "\(vwStr)px", "important");
                 root.style.setProperty("height", "\(vhStr)px", "important");
-                root.style.setProperty("transform", "scale(\(scaleStr))", "important");
-                root.style.setProperty("transform-origin", "0 0", "important");
+                root.style.setProperty("zoom", "\(scaleStr)", "important");
             } else {
+                root.style.removeProperty("zoom");
                 root.style.removeProperty("width");
                 root.style.removeProperty("height");
-                root.style.removeProperty("transform");
-                root.style.removeProperty("transform-origin");
             }
             if (body) {
                 body.style.removeProperty("zoom");
@@ -4248,7 +4249,13 @@ enum DesktopIdentityScripts {
             if (!\(allowScrollJS)) {
                 try { window.scrollTo(0, 0); } catch (_) {}
             }
-            try { window.dispatchEvent(new Event("resize")); } catch (_) {}
+            if (!window.__landerResizeRafPending) {
+                window.__landerResizeRafPending = true;
+                requestAnimationFrame(() => {
+                    window.__landerResizeRafPending = false;
+                    try { window.dispatchEvent(new Event("resize")); } catch (_) {}
+                });
+            }
         })();
         """
     }

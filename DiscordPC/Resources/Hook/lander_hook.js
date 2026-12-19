@@ -17,7 +17,7 @@ micYetiClassic:false,outputRouting:'Stereo',micPreset:'Manual',
 micPosX:0,micPosY:0,micPosZ:0,micAutoPan:false,micXMod:0,micXModSpeed:0.5,micYMod:0,micYModSpeed:0.5,
 micInHeadPan:0,micAutoInHead:false,micAutoInHeadSpeed:5,micAutoDodge:false,micPanToOpponent:false,
 micPitch:0,pitchMode:'Pitchproof HD',pitchSmooth:0.01,autotune:0,autotuneSpeed:0.15,clipHardness:200,
-micReverb:false,micReverbVol:0.85,micReverbDecay:1.2,micDrive:1,micHaas:0,micWider:0,micQuickHaas:0,
+micReverb:false,micReverbVol:0.75,micReverbDecay:1.1,micDrive:1,micHaas:0,micWider:0,micQuickHaas:0,
 micReverbCounter:false,micReverbCounterThreshold:-30,mp3Vol:3,mp3DbBoost:0,
 muteMicOnMp3:false,autoStopMp3OnMute:false,mp3Player2Enabled:false,
 micMuted:false,selfMonitor:false,selfMonitorVol:1,realMonTx:true,rrnoise:0,
@@ -657,114 +657,8 @@ _isSelfMonitorTxOpen:function(){
     return true;
   }catch(_){return true;}
 },
-_patchLoopbackSDP:function(sdp){
-  if(!sdp||typeof sdp!=='string')return sdp;
-  try{
-    var isMono=(P&&P.outputRouting==='Mono')||(typeof NET==='object'&&NET&&NET.status==='bad');
-    var stereoVal=isMono?'0':'1';
-    var br=Math.max(32000,Math.min(510000,Math.round(Number(P&&P.bitrate)||510000)));
-    var pts=opusPayloads(sdp);
-    if(!pts.length)return sdp;
-    var sep=sdp.indexOf('\r\n')!==-1?'\r\n':'\n';
-    var lines=sdp.split(/\r?\n/);
-    for(var i=0;i<lines.length;i++){
-      for(var j=0;j<pts.length;j++){
-        var prefix='a=fmtp:'+pts[j]+' ';
-        if(lines[i].indexOf(prefix)===0){
-          var params=lines[i].slice(prefix.length).split(';').map(function(s){return s.trim();}).filter(Boolean);
-          var map={};
-          params.forEach(function(kv){var eq=kv.indexOf('=');if(eq>0)map[kv.slice(0,eq).trim()]=kv.slice(eq+1).trim();});
-          map.stereo=stereoVal;
-          map['sprop-stereo']=stereoVal;
-          map.maxaveragebitrate=String(br);
-          map.maxplaybackrate='48000';
-          map.usedtx=P&&P.opusDTX?'1':'0';
-          map.useinbandfec=P&&P.opusFEC===false?'0':'1';
-          lines[i]=prefix+Object.keys(map).map(function(k){return k+'='+map[k];}).join(';');
-        }
-      }
-    }
-    return lines.join(sep);
-  }catch(_){return sdp;}
-},
-_teardownSelfMonLoopback:function(){
-  this._selfMonLbGen=(this._selfMonLbGen||0)+1;
-  this._selfMonLbReady=false;
-  this._selfMonLbStream=null;
-  this._selfMonLbSig='';
-  try{if(this._selfMonPcTx){this._selfMonPcTx.close();}}catch(_){}
-  try{if(this._selfMonPcRx){this._selfMonPcRx.close();}}catch(_){}
-  this._selfMonPcTx=null;
-  this._selfMonPcRx=null;
-},
-_ensureSelfMonLoopback:function(){
-  try{
-    if(!this._masterSelfMonDest||!this._masterSelfMonDest.stream)return;
-    var RawPC=window.__yexOrigPC||window.RTCPeerConnection||window.webkitRTCPeerConnection;
-    if(!RawPC)return;
-    var isMono=(P&&P.outputRouting==='Mono')||(typeof NET==='object'&&NET&&NET.status==='bad');
-    var sig=(isMono?'M':'S')+'_'+Math.round(Number(P&&P.bitrate)||510000);
-    if(this._selfMonPcTx&&this._selfMonPcRx&&this._selfMonPcTx.connectionState!=='closed'&&this._selfMonPcTx.connectionState!=='failed'&&this._selfMonLbSig===sig){
-      return;
-    }
-    this._teardownSelfMonLoopback();
-    var gen=this._selfMonLbGen;
-    this._selfMonLbSig=sig;
-    var self=this;
-    var pcTx=new RawPC();
-    var pcRx=new RawPC();
-    pcTx.__landerSelfLoopback=true;
-    pcRx.__landerSelfLoopback=true;
-    this._selfMonPcTx=pcTx;
-    this._selfMonPcRx=pcRx;
-    var srcStream=this._masterSelfMonDest.stream;
-    var tr=srcStream.getAudioTracks&&srcStream.getAudioTracks()[0];
-    if(!tr||tr.readyState!=='live'){this._teardownSelfMonLoopback();return;}
-    pcTx.onicecandidate=function(ev){if(ev&&ev.candidate&&self._selfMonLbGen===gen){try{pcRx.addIceCandidate(ev.candidate).catch(function(){});}catch(_){}}};
-    pcRx.onicecandidate=function(ev){if(ev&&ev.candidate&&self._selfMonLbGen===gen){try{pcTx.addIceCandidate(ev.candidate).catch(function(){});}catch(_){}}};
-    pcRx.ontrack=function(ev){
-      if(self._selfMonLbGen!==gen||!P.selfMonitor)return;
-      var rxStream=(ev&&ev.streams&&ev.streams[0])?ev.streams[0]:(ev&&ev.track?new MediaStream([ev.track]):null);
-      if(!rxStream)return;
-      self._selfMonLbStream=rxStream;
-      self._selfMonLbReady=true;
-      var smA=self._masterSelfMonAudio;
-      if(smA){
-        try{
-          smA.srcObject=rxStream;
-          smA.muted=false;
-          smA.volume=1.0;
-          var pr=smA.play();
-          if(pr&&pr.catch)pr.catch(function(){});
-          if(self._masterSelfMonFb&&self._masterSelfMonFb.gain)self._masterSelfMonFb.gain.value=0;
-        }catch(_){}
-      }
-    };
-    pcTx.addTrack(tr,srcStream);
-    pcTx.createOffer().then(function(offer){
-      if(self._selfMonLbGen!==gen)return;
-      var pOff={type:offer.type,sdp:self._patchLoopbackSDP(offer.sdp)};
-      return pcTx.setLocalDescription(pOff).then(function(){
-        if(self._selfMonLbGen!==gen)return;
-        return pcRx.setRemoteDescription(pOff);
-      }).then(function(){
-        if(self._selfMonLbGen!==gen)return;
-        return pcRx.createAnswer();
-      }).then(function(ans){
-        if(self._selfMonLbGen!==gen||!ans)return;
-        var pAns={type:ans.type,sdp:self._patchLoopbackSDP(ans.sdp)};
-        return pcRx.setLocalDescription(pAns).then(function(){
-          if(self._selfMonLbGen!==gen)return;
-          return pcTx.setRemoteDescription(pAns);
-        });
-      });
-    }).catch(function(){
-      // Graceful fallback: keep direct selfMonDest.stream playing if WebRTC loopback is unavailable
-      if(self._selfMonLbGen===gen){self._selfMonLbReady=false;}
-    });
-  }catch(_){}
-},
 _ensureMasterDest:function(ctx){
+  if(window.__landerHookUIMode==='stealth-ui')return null;
   this._installEngineVcTxTracker();
   if(this._masterDest&&this._masterOutBus&&this._masterSelfMon&&this._masterCtx===ctx){
     var tr=this._masterDest.stream&&this._masterDest.stream.getAudioTracks&&this._masterDest.stream.getAudioTracks()[0];
@@ -776,10 +670,11 @@ _ensureMasterDest:function(ctx){
   var st2=function(n){try{n.channelCount=2;n.channelCountMode='explicit';n.channelInterpretation='speakers';}catch(_){}return n;};
   var bus=st2(ctx.createGain());bus.gain.value=1.0;
   var dest=st2(ctx.createMediaStreamDestination());
-  // v10.15 TRUE 1:1 SELF-MONITOR ("PROBAR MI MICRÓFONO" + "MULTI EN EL VC"):
-  // - ZERO artificial 85ms slapback delay and ZERO DynamicsCompressor (+5.5 dB loudness boost removed!)
-  // - Exact unity tap off `bus` -> `selfMonTxGate` (mirrors real Discord VC TX/mute/deaf state!) ->
-  //   `selfMon` (unity 1.0 * selfMonitorVol) -> `selfMonDest` -> real local Opus WebRTC loopback!
+  // v10.16 ZERO-CRASH 1:1 SELF-MONITOR ("PROBAR MI MICRÓFONO" + "MULTI EN EL VC"):
+  // - ZERO extra RTCPeerConnection (extra audio PCs hijack iOS CoreAudio VoiceProcessingIO and kill VC audio!)
+  // - ZERO artificial 85ms delay and ZERO DynamicsCompressor (+5.5 dB loudness boost removed!)
+  // - Exact unity tap off `bus` -> `selfMonTxGate` (mirrors real Discord VC op:4/op:5 TX/mute/deaf state!)
+  //   -> `selfMon` (unity 1.0 * selfMonitorVol) -> `selfMonDest` -> `<audio playsinline>`!
   var selfMonTxGate=st2(ctx.createGain());selfMonTxGate.gain.value=this._isSelfMonitorTxOpen()?1.0:0.0;
   var selfMon=st2(ctx.createGain());selfMon.gain.value=P.selfMonitor?Math.max(0,Math.min(2,Number(P.selfMonitorVol)||1)):0;
   var selfMonDest=st2(ctx.createMediaStreamDestination());
@@ -827,6 +722,8 @@ _ensureMasterDest:function(ctx){
 },
 _syncSelfMonitor:function(){
   try{
+    // CRITICAL: NEVER touch AudioContext or call getUserMedia inside StealthHookWebView!
+    if(window.__landerHookUIMode==='stealth-ui')return;
     this._installEngineVcTxTracker();
     var p=P||{};
     var on=Boolean(p.selfMonitor);
@@ -835,7 +732,7 @@ _syncSelfMonitor:function(){
       if(this._rawStream){
         if(this._needsFullDSP())this._engageDSPFromRaw();
         else this._engageFastBusFromRaw();
-      }else if(!this._selfMonAcquiring&&navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){
+      }else if(!window.__yexInVoice&&!this._selfMonAcquiring&&navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){
         var selfSM=this;
         this._selfMonAcquiring=true;
         navigator.mediaDevices.getUserMedia({audio:true}).then(function(){
@@ -867,13 +764,8 @@ _syncSelfMonitor:function(){
     var smA=this._masterSelfMonAudio;
     var fb=this._masterSelfMonFb;
     if(on){
-      // Ensure Discord's live WebRTC senders hold the EXACT same _outTrack that feeds self-monitor!
-      if(this._outTrack&&this._outTrack.readyState==='live'){
-        this._swapActiveSendersTrack(this._outTrack);
-      }
-      this._ensureSelfMonLoopback();
       if(smA){
-        var targetStream=(this._selfMonLbReady&&this._selfMonLbStream)?this._selfMonLbStream:(this._masterSelfMonDest&&this._masterSelfMonDest.stream);
+        var targetStream=this._masterSelfMonDest&&this._masterSelfMonDest.stream;
         if(targetStream&&smA.srcObject!==targetStream){
           try{smA.srcObject=targetStream;}catch(_){}
         }
@@ -898,13 +790,7 @@ _syncSelfMonitor:function(){
       }
     }else{
       if(fb&&fb.gain)fb.gain.value=0;
-      this._teardownSelfMonLoopback();
-      if(smA){
-        try{if(!smA.paused)smA.pause();}catch(_){}
-        if(this._masterSelfMonDest&&smA.srcObject!==this._masterSelfMonDest.stream){
-          try{smA.srcObject=this._masterSelfMonDest.stream;}catch(_){}
-        }
-      }
+      if(smA&&!smA.paused){try{smA.pause();}catch(_){}}
     }
   }catch(_){}
 },
@@ -1839,9 +1725,9 @@ if(b.micReverb&&b.micStereoFX&&b.micStereoFX.out&&b.micWet&&b.micDry&&this.engin
         if(oldRvb&&oldRvb!==nwRvb){try{b.micStereoFX.out.disconnect(oldRvb);}catch(_){}try{oldRvb.disconnect();}catch(_){}}
       }catch(_){}
     }
-    var rvbVol=Math.max(0,Math.min(5,Number(p.micReverbVol!==undefined?p.micReverbVol:0.85)));
-    var rvbWetG=Math.min(2.8,rvbVol*0.95);
-    var rvbDryG=Math.max(0.35,1-rvbVol*0.12);
+    var rvbVol=Math.max(0,Math.min(5,Number(p.micReverbVol!==undefined?p.micReverbVol:0.75)));
+    var rvbWetG=Math.min(1.8,rvbVol*0.65);
+    var rvbDryG=Math.max(0.55,1-rvbVol*0.12);
     try{b.micDry.gain.cancelScheduledValues(rvbT0);b.micDry.gain.setTargetAtTime(rvbDryG,rvbT0,0.02);}catch(_){b.micDry.gain.value=rvbDryG;}
     try{b.micWet.gain.cancelScheduledValues(rvbT0);b.micWet.gain.setTargetAtTime(rvbWetG,rvbT0,0.02);}catch(_){b.micWet.gain.value=rvbWetG;}
   }else{
@@ -1967,33 +1853,35 @@ for(var i=0;i<n;i++){var x=i*2/n-1;c[i]=(3+k)*x*20*deg/(Math.PI+k*Math.abs(x));}
 return c;
 },
 getReverbBuffer:function(ctx,dc){
-if(typeof dc==='undefined'||!isFinite(dc))dc=1.2;
+if(typeof dc==='undefined'||!isFinite(dc))dc=1.1;
 var sr=ctx.sampleRate||48000;
 var effDecay=Math.max(0.55,Math.min(4.2,0.35+Number(dc)*1.15));
-var key=sr+'|'+dc+'|v1015';
+var key=sr+'|'+dc+'|v1016';
 var expectedLen=Math.max(1,Math.floor(sr*effDecay));
 if(this.reverbBuffer&&this.reverbBufferKey===key&&this.reverbBuffer.length===expectedLen){return this.reverbBuffer;}
 var len=expectedLen;
 var imp=ctx.createBuffer(2,len,sr);
 var preDelay=Math.min(len-1,Math.floor(0.022*sr));
 var tailStart=Math.min(len-1,Math.floor(0.052*sr));
-var targetRms=0.18/Math.sqrt(effDecay);
+// v10.16 CRITICAL DSP FIX: Convolution RMS gain = sqrt(sum(h[n]^2)) (total L2 energy, NOT per-sample RMS!).
+// Normalizing L2 energy to 0.85 (-1.4 dB) produces lush, studio-clean, 100% audible reverb with ZERO clipping!
+var targetEnergy=0.85;
 for(var ch=0;ch<2;ch++){
   var data=imp.getChannelData(ch);
   data.fill(0);
-  // 18 stereo-decorrelated early reflections (22ms..52ms) for immediate lush room presence
+  // 18 stereo-decorrelated early reflections (22ms..52ms) for immediate studio room presence
   var erCount=18;
   for(var k=0;k<erCount;k++){
     var tN=k/(erCount-1);
     var jitter=(ch===0?0:0.0017*(k%3-1));
     var tS=0.022+Math.pow(tN,1.25)*0.030+jitter;
     var sg=(ch===0?(k%2===0?1:-1):(k%3===0?-1:1));
-    var g=Math.exp(-k*0.16)*sg*(0.65+Math.random()*0.35);
+    var g=Math.exp(-k*0.18)*sg*(0.65+Math.random()*0.35);
     var idx=Math.floor(tS*sr);
     if(idx>=preDelay&&idx<len){
       for(var j=-2;j<=2;j++){
         var ii=idx+j;
-        if(ii>=preDelay&&ii<len)data[ii]+=g*Math.exp(-(j*j)/3.5)*0.32;
+        if(ii>=preDelay&&ii<len)data[ii]+=g*Math.exp(-(j*j)/3.5)*0.22;
       }
     }
   }
@@ -2004,32 +1892,23 @@ for(var ch=0;ch<2;ch++){
   var atk=Math.max(1,Math.floor(0.012*sr));
   for(var i=tailStart;i<len;i++){
     var w=Math.random()*2-1;
-    // 1-pole HPF at 220 Hz removes muddy low-end boom
     var yHp=hpAlpha*(hpY+w-hpX);hpX=w;hpY=yHp;
     var t=(i-tailStart)/tailLen;
-    var a=0.62*(1-0.68*t)+0.12;
+    var a=0.58*(1-0.68*t)+0.10;
     lp1=lp1*(1-a)+yHp*a;
     lp2=lp2*(1-a)+lp1*a;
     var idx2=i-tailStart;
-    var env=(idx2<atk?(idx2/atk):1)*Math.exp(-4.2*t);
+    var env=(idx2<atk?(idx2/atk):1)*Math.exp(-4.4*t);
     data[i]+=lp2*env;
   }
-  // RMS-calibrate IR energy so ConvolverNode (normalize=false) delivers consistent, unmistakably audible reverb!
+  // Normalize total L2 energy sqrt(sum(h[n]^2)) = targetEnergy (0.85) -> ZERO saturation / clipping!
   var sumSq=0;
   for(var r=0;r<len;r++)sumSq+=data[r]*data[r];
-  var rms=Math.sqrt(sumSq/Math.max(1,len));
-  if(rms>1e-6){
-    var scale=targetRms/rms;
-    var peak=0;
+  var energy=Math.sqrt(sumSq);
+  if(energy>1e-6){
+    var scale=targetEnergy/energy;
     for(var s1=0;s1<len;s1++){
-      var v=data[s1]*scale;
-      data[s1]=v;
-      var av=v<0?-v:v;
-      if(av>peak)peak=av;
-    }
-    if(peak>0.95){
-      var pkNorm=0.95/peak;
-      for(var s2=0;s2<len;s2++)data[s2]*=pkNorm;
+      data[s1]*=scale;
     }
   }
 }

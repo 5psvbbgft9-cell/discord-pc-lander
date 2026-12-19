@@ -50,6 +50,7 @@ struct StealthHookWebView: UIViewRepresentable {
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.allowsLinkPreview = false
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
 
         context.coordinator.hookWebView = webView
 
@@ -94,6 +95,7 @@ struct StealthHookWebView: UIViewRepresentable {
         ucc.removeScriptMessageHandler(forName: Coordinator.rectsHandlerName)
         ucc.removeAllUserScripts()
         uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
         uiView.stopLoading()
         uiView.loadHTMLString("", baseURL: nil)
     }
@@ -109,7 +111,7 @@ struct StealthHookWebView: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
         static let bridgeHandlerName = "stealthHookBridge"
         static let rectsHandlerName = "stealthHookRects"
 
@@ -123,6 +125,17 @@ struct StealthHookWebView: UIViewRepresentable {
             self.controller = controller
             self.rectBox = rectBox
             super.init()
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+            initiatedByFrame frame: WKFrameInfo,
+            type: WKMediaCaptureType,
+            decisionHandler: @escaping (WKPermissionDecision) -> Void
+        ) {
+            // StealthHookWebView is strictly UI-only; NEVER request or steal iOS mic/camera from Discord!
+            decisionHandler(.deny)
         }
 
         func webView(

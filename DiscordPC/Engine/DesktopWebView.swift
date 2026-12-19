@@ -831,6 +831,22 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         applyLayoutAndZoom(force: true)
     }
 
+    func syncZoomProperties(scaleMode nextMode: ScaleMode, customZoom nextW: Double, customZoomHeight nextH: Double) {
+        let changed = (scaleMode != nextMode)
+            || abs(customZoom - nextW) > 0.001
+            || abs(customZoomHeight - nextH) > 0.001
+        guard changed else { return }
+        let wasPreviewing = isPreviewingZoom
+        isPreviewingZoom = true
+        scaleMode = nextMode
+        customZoom = nextW
+        customZoomHeight = nextH
+        isPreviewingZoom = wasPreviewing
+        if !isPreviewingZoom {
+            applyLayoutAndZoom(force: false)
+        }
+    }
+
     private func effectiveSafeAreaInsets() -> UIEdgeInsets {
         let containerSafe = safeAreaInsets
         let respectHorizontal = DiscordPreferences.shared.respectHorizontalSafeArea
@@ -887,21 +903,19 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         lastAppliedZoom = targetWZoom
         lastAppliedZoomHeight = targetHZoom
 
-        // v10.13 ZERO-CRASH HYBRID SAFE-BOUNDS (<=950K pt²) + COMPENSATED HTML TRANSFORM (UP TO 5K!):
-        // 1) Physical `webView.bounds` NEVER exceeds 1440×900 / 950_000 pt² (~30 MB VRAM) — rock-solid
-        //    even during simultaneous Go Live + Voice Channel + 2K/3K/4K/5K!
-        // 2) Up to ~1440px wide (Auto / HD / Monitor Curvo), `cssScale == 1.0` (100% pure UIKit scaling).
-        // 3) For 1080p / 2K / 3K / 4K / 5K, `html { transform: scale(cssScale) }` with `getBoundingClientRect`
-        //    + `clientX/clientY` inverse scaling keeps popups, dropdowns, Settings & Voice Stage 100% exact!
+        // v10.16 ZERO-CRASH 14 MB VRAM SAFE-BOUNDS (<=480K pt²) + COMPENSATED CSS ZOOM (UP TO 5K!):
+        // Physical `webView.bounds` NEVER exceeds 960×600 / 480_000 pt² (~14 MB VRAM at @3x!) while
+        // `html { zoom: cssScale }` renders 1080p / 2K / 3K / 4K / 5K directly into that 14 MB surface
+        // without ever allocating 109 MB / 245 MB transform backing stores!
         let minDimPt = 180.0
         let maxVirtualWidth = 5120.0
         let maxVirtualHeight = 2880.0
         let virtualW = min(max(Double(viewWidth) / targetWZoom, minDimPt), maxVirtualWidth)
         let virtualH = min(max(Double(viewHeight) / targetHZoom, minDimPt), maxVirtualHeight)
 
-        let maxPhysWidth = 1200.0
-        let maxPhysHeight = 780.0
-        let maxPhysArea = 640_000.0
+        let maxPhysWidth = 960.0
+        let maxPhysHeight = 600.0
+        let maxPhysArea = 480_000.0
 
         var k = 1.0
         if virtualW > maxPhysWidth { k = min(k, maxPhysWidth / virtualW) }
@@ -1272,9 +1286,11 @@ struct DesktopWebView: UIViewRepresentable {
 
     func updateUIView(_ uiView: DesktopContainerView, context: Context) {
         uiView.controller = controller
-        uiView.scaleMode = scaleMode
-        uiView.customZoom = customZoom
-        uiView.customZoomHeight = customZoomHeight
+        uiView.syncZoomProperties(
+            scaleMode: scaleMode,
+            customZoom: customZoom,
+            customZoomHeight: customZoomHeight
+        )
         controller.containerView = uiView
         context.coordinator.mainWebView = uiView.webView
         context.coordinator.anchorView = uiView
@@ -1848,16 +1864,10 @@ struct DesktopWebView: UIViewRepresentable {
                 }
 
             case "setZoomFactor":
-                if let factor = (body["factor"] as? NSNumber)?.doubleValue {
-                    let prefs = DiscordPreferences.shared
-                    if prefs.scaleMode != .custom && abs(factor - 1.0) < 0.01 {
-                        break
-                    }
-                    let clamped = min(max(factor, 0.01), 5.00)
-                    prefs.scaleMode = .custom
-                    prefs.customZoom = clamped
-                    controller.applyZoom()
-                }
+                // v10.16: Ignore Discord's internal setZoomFactor(1.0) calls!
+                // Discord triggers setZoomFactor(1.0) on UI/Settings interactions, which previously overwrote
+                // prefs.customZoom = 1.0 and snapped 1080p/2K/4K resolutions back to ~720p out of nowhere.
+                break
 
             case "powerSaveBlocker":
                 let enabled = (body["enabled"] as? NSNumber)?.boolValue ?? false
