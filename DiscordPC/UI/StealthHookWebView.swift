@@ -265,10 +265,12 @@ struct StealthHookWebView: UIViewRepresentable {
             meterTask = Task { @MainActor [weak self] in
                 var lastPayload = ""
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    try? await Task.sleep(nanoseconds: 750_000_000)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
-                    // Save CPU/IPC/RAM while Go Live screen sharing is active
-                    if self.controller.isScreenSharing { continue }
+                    // Save CPU/IPC/RAM while Hook UI is hidden or Go Live screen sharing is active
+                    if hookWV.isHidden || !DiscordPreferences.shared.hookVisible || self.controller.isScreenSharing {
+                        continue
+                    }
                     self.controller.evaluateHookJS("window.__landerHookBridge && window.__landerHookBridge.getMeter ? window.__landerHookBridge.getMeter() : null") { raw in
                         guard let jsonStr = raw as? String, !jsonStr.isEmpty, jsonStr != lastPayload else { return }
                         lastPayload = jsonStr
@@ -333,15 +335,8 @@ struct StealthHookWebView: UIViewRepresentable {
                     DiscordNativeAudioStreamer.shared.presentPicker(slot: slot)
                     return
                 }
-                if action == "playMp3" && DiscordNativeAudioStreamer.shared.hasLoadedTrack(slot: 1) {
-                    DiscordNativeAudioStreamer.shared.startStreaming(slot: 1, loop: true)
-                    if DiscordNativeAudioStreamer.shared.hasLoadedTrack(slot: 2) {
-                        DiscordNativeAudioStreamer.shared.startStreaming(slot: 2, loop: true)
-                    }
-                } else if action == "stopMp3" {
+                if action == "stopMp3" {
                     DiscordNativeAudioStreamer.shared.stopAll()
-                } else if action == "playMp32" && DiscordNativeAudioStreamer.shared.hasLoadedTrack(slot: 2) {
-                    DiscordNativeAudioStreamer.shared.startStreaming(slot: 2, loop: true)
                 } else if action == "stopMp32" {
                     DiscordNativeAudioStreamer.shared.stopStreaming(slot: 2)
                 }

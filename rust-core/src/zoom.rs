@@ -8,8 +8,8 @@ pub const MAX_ZOOM: f64 = 5.00; // 500%
 //    exceeds ~30 MB — rock-solid even during simultaneous Go Live + Voice Channel + 4K/5K!
 // 3) Below the safe bounds floor, apply uniform css_zoom via compensated html transform: scale(s)
 //    with getBoundingClientRect() + clientX/clientY inverse scaling -> ZERO popup/Settings bugs!
-pub const WK_MIN_NATIVE_SCALE: f64 = 0.42;
-pub const MAX_VIRTUAL_AREA_PT2: f64 = 950_000.0;
+pub const WK_MIN_NATIVE_SCALE: f64 = 0.48;
+pub const MAX_VIRTUAL_AREA_PT2: f64 = 640_000.0;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,12 +124,12 @@ mod tests {
 
     #[test]
     fn zoom_within_safe_bounds_uses_pure_native_scale() {
-        let res = compute_zoom(852.0, 393.0, true, 3, 0.70);
-        assert!((res.zoom - 0.70).abs() < 1e-9);
-        assert!((res.page_zoom - 0.70).abs() < 1e-9);
+        let res = compute_zoom(852.0, 393.0, true, 3, 0.75);
+        assert!((res.zoom - 0.75).abs() < 1e-9);
+        assert!((res.page_zoom - 0.75).abs() < 1e-9);
         assert!((res.css_zoom - 1.0).abs() < 1e-9);
         assert!(!res.allow_scroll);
-        assert_eq!(res.percent, 70);
+        assert_eq!(res.percent, 75);
     }
 
     #[test]
@@ -150,8 +150,9 @@ mod tests {
     #[test]
     fn auto_and_invalid_inputs_stay_safe() {
         let auto_landscape = compute_zoom(852.0, 393.0, true, 0, 1.0);
-        assert!(auto_landscape.page_zoom >= 0.60);
-        assert!((auto_landscape.css_zoom - 1.0).abs() < 1e-9);
+        assert!(auto_landscape.page_zoom >= 0.70);
+        assert!(auto_landscape.css_zoom <= 1.0 && auto_landscape.css_zoom > 0.85);
+        assert!((auto_landscape.effective_width - 1320).abs() <= 2);
         assert!(!auto_landscape.allow_scroll);
 
         let nan_res = compute_zoom(f64::NAN, 852.0, false, 3, f64::NAN);

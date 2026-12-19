@@ -16,6 +16,7 @@ enum DesktopIdentityScripts {
     static let nativeBridgeHandlerName: String = "discordNative"
     static let audioStateHandlerName: String = "audioState"
     static let nativeFetchHandlerName: String = "nativeFetch"
+    static let nativeAudioPullHandlerName: String = "landerAudioPull"
 
     static func identityBootstrapScript(
         releaseChannel: String,
@@ -476,9 +477,13 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             }
 
-            // Auto-resume suspended/interrupted AudioContexts when user taps UI or drags volume slider
-            for (const evName of ["pointerdown", "touchstart", "pointerup", "touchend", "click", "input", "change"]) {
+            // Auto-resume suspended/interrupted AudioContexts on discrete gestures (throttled to 1.5s, zero keystroke/input overhead)
+            let lastGestureAudioResumeAt = 0;
+            for (const evName of ["pointerdown", "touchstart", "click", "keydown"]) {
                 window.addEventListener(evName, () => {
+                    const now = Date.now();
+                    if (now - lastGestureAudioResumeAt < 1500) return;
+                    lastGestureAudioResumeAt = now;
                     ensurePreUnlockedAudioContext();
                     if (activeAudioTracks.size > 0 || window.__landerHookActive) {
                         resumeAllAudioContexts();
@@ -1206,6 +1211,14 @@ enum DesktopIdentityScripts {
                 let nativeGoLiveUnlocked = false;
                 let cachedMediaEngineStore = null;
 
+                function notifyHookTxGate() {
+                    try {
+                        if (window.__landerHookBridge && typeof window.__landerHookBridge.syncTxGate === "function") {
+                            window.__landerHookBridge.syncTxGate();
+                        }
+                    } catch (_) {}
+                }
+
                 function handleFluxAudioAction(action) {
                     if (!action || typeof action !== "object") return;
                     const t = action.type;
@@ -1217,12 +1230,26 @@ enum DesktopIdentityScripts {
                     } else if (t === "AUDIO_SET_SELF_MUTE") {
                         if (typeof action.mute === "boolean") {
                             window.__yexSelfMuted = action.mute;
+                            notifyHookTxGate();
                         }
-                    } else if (t === "AUDIO_TOGGLE_SELF_MUTE") {
-                        if (cachedMediaEngineStore && typeof cachedMediaEngineStore.isSelfMute === "function") {
+                    } else if (t === "AUDIO_SET_SELF_DEAF") {
+                        if (typeof action.deaf === "boolean") {
+                            window.__yexSelfDeaf = action.deaf;
+                            notifyHookTxGate();
+                        }
+                    } else if (t === "AUDIO_TOGGLE_SELF_MUTE" || t === "AUDIO_TOGGLE_SELF_DEAF") {
+                        if (cachedMediaEngineStore) {
                             setTimeout(() => {
-                                try { window.__yexSelfMuted = Boolean(cachedMediaEngineStore.isSelfMute()); } catch (_) {}
-                            }, 20);
+                                try {
+                                    if (typeof cachedMediaEngineStore.isSelfMute === "function") {
+                                        window.__yexSelfMuted = Boolean(cachedMediaEngineStore.isSelfMute());
+                                    }
+                                    if (typeof cachedMediaEngineStore.isSelfDeaf === "function") {
+                                        window.__yexSelfDeaf = Boolean(cachedMediaEngineStore.isSelfDeaf());
+                                    }
+                                    notifyHookTxGate();
+                                } catch (_) {}
+                            }, 15);
                         }
                     }
                 }
@@ -1235,6 +1262,8 @@ enum DesktopIdentityScripts {
                         disp.subscribe("AUDIO_SET_INPUT_VOLUME", handleFluxAudioAction);
                         disp.subscribe("AUDIO_SET_SELF_MUTE", handleFluxAudioAction);
                         disp.subscribe("AUDIO_TOGGLE_SELF_MUTE", handleFluxAudioAction);
+                        disp.subscribe("AUDIO_SET_SELF_DEAF", handleFluxAudioAction);
+                        disp.subscribe("AUDIO_TOGGLE_SELF_DEAF", handleFluxAudioAction);
                     } catch (_) {}
                     try {
                         if (!disp.__landerDispatchWrapped) {
@@ -1264,9 +1293,22 @@ enum DesktopIdentityScripts {
                                     window.__landerSetDiscordInputVol(rawV / 100.0);
                                 }
                             }
+                            let changedGate = false;
                             if (typeof store.isSelfMute === "function") {
-                                window.__yexSelfMuted = Boolean(store.isSelfMute());
+                                const nextMute = Boolean(store.isSelfMute());
+                                if (window.__yexSelfMuted !== nextMute) {
+                                    window.__yexSelfMuted = nextMute;
+                                    changedGate = true;
+                                }
                             }
+                            if (typeof store.isSelfDeaf === "function") {
+                                const nextDeaf = Boolean(store.isSelfDeaf());
+                                if (window.__yexSelfDeaf !== nextDeaf) {
+                                    window.__yexSelfDeaf = nextDeaf;
+                                    changedGate = true;
+                                }
+                            }
+                            if (changedGate) notifyHookTxGate();
                         } catch (_) {}
                     };
                     syncFromStore();
@@ -1441,48 +1483,35 @@ enum DesktopIdentityScripts {
                             }
                         }
                     }
-                    const vh = window.innerHeight || 1080;
-                    // Pause offscreen non-WebRTC <video> elements (NEVER touch video.srcObject!)
+                    // Pause detached or ended non-WebRTC <video> elements WITHOUT calling getBoundingClientRect()
+                    // (zero forced synchronous layout reflows!)
                     const videos = document.querySelectorAll("video");
                     for (let i = 0; i < videos.length; i++) {
                         const v = videos[i];
                         if (!v || v.srcObject) continue;
-                        const r = v.getBoundingClientRect();
-                        const offscreen = (r.width === 0 && r.height === 0) || r.bottom < -vh || r.top > vh * 2;
-                        if (offscreen) {
+                        if (!v.isConnected || v.ended) {
                             if (!v.paused) {
                                 try { v.pause(); } catch (_) {}
                             }
                             if (v.readyState > 0) {
                                 try { v.preload = "none"; } catch (_) {}
                             }
-                        } else if (v.paused && v.readyState > 0) {
+                        } else if (v.paused && v.readyState > 0 && v.preload !== "none") {
                             try { v.preload = "none"; } catch (_) {}
-                        }
-                    }
-                    // Soft-trim offscreen decoded images to free WebContent IOSurface RAM
-                    const imgs = document.querySelectorAll("img[src]");
-                    for (let i = 0; i < imgs.length; i++) {
-                        const im = imgs[i];
-                        if (!im.complete || !im.naturalWidth) continue;
-                        const r = im.getBoundingClientRect();
-                        if (r.bottom < -vh * 2 || r.top > vh * 3) {
-                            try { im.decoding = "async"; } catch (_) {}
-                            try { if (!im.loading) im.loading = "lazy"; } catch (_) {}
                         }
                     }
                 } catch (_) {}
             };
             window.__landerRelieveMemory = window.__landerTrimWebMemory;
 
-            // v10.11 CONTINUOUS ANTI-JETSAM TRIMMER (EVERY 20s — STOPS RESTARTS OUTSIDE & INSIDE VC):
+            // v10.15 ZERO-REFLOW ANTI-JETSAM TRIMMER (EVERY 45s — ZERO DOM REFLOW, ZERO CACHE THRASH):
             try {
                 if (!window.__landerPeriodicTrimTimer) {
                     window.__landerPeriodicTrimTimer = setInterval(() => {
                         if (!document.hidden && typeof window.__landerTrimWebMemory === "function") {
                             window.__landerTrimWebMemory();
                         }
-                    }, 20000);
+                    }, 45000);
                 }
             } catch (_) {}
 
@@ -1850,7 +1879,7 @@ enum DesktopIdentityScripts {
             }
 
             function registerTrackedPC(pc) {
-                if (!pc || pc.__landerTrackedPC) return;
+                if (!pc || pc.__landerSelfLoopback || pc.__landerTrackedPC) return;
                 pc.__landerTrackedPC = true;
                 window.__landerAllPCs.add(pc);
                 const applyBitrateCapUnlock = () => {
@@ -1907,7 +1936,9 @@ enum DesktopIdentityScripts {
                     const origTrackFn = RTCPeerConnection.prototype[trackMethod];
                     if (typeof origTrackFn !== "function") continue;
                     RTCPeerConnection.prototype[trackMethod] = function (...args) {
-                        registerTrackedPC(this);
+                        if (!this || !this.__landerSelfLoopback) {
+                            registerTrackedPC(this);
+                        }
                         return origTrackFn.apply(this, args);
                     };
                 }
@@ -1915,6 +1946,9 @@ enum DesktopIdentityScripts {
                     const origFn = RTCPeerConnection.prototype[methodName];
                     if (typeof origFn !== "function") continue;
                     RTCPeerConnection.prototype[methodName] = function (desc, ...rest) {
+                        if (this && this.__landerSelfLoopback) {
+                            return origFn.call(this, desc, ...rest);
+                        }
                         registerTrackedPC(this);
                         try {
                             if (desc && typeof desc.sdp === "string") {
@@ -1969,19 +2003,20 @@ enum DesktopIdentityScripts {
                     return stream;
                 }
 
-                // v10.9 Hardware-Native AudioBufferSourceNode Bridge (iPhone Built-in Mic + Bluetooth 48 kHz Stereo A2DP!)
-                // Replaces deprecated ScriptProcessorNode (which stalls/silences on iOS 17/18/26 WebKit) with
-                // WebKit's native C++ SIMD AudioBufferSourceNode scheduler feeding a persistent stereo GainNode bus.
+                // v10.15 Zero-Alloc Hardware-Native AudioBufferSourceNode Bridge (iPhone Built-in Mic + Bluetooth 48 kHz Stereo A2DP!)
+                // Uses a 6-slot reusable AudioBuffer ring pool -> zero steady-state AudioBuffer allocations during multi-hour VC!
                 let nativeMicPacketCount = 0;
                 let nativeMicScheduledCount = 0;
                 let nativeMicFallbackUntil = 0;
                 let nativeMicNextPlayTime = 0.0;
                 let nativeMicBusHolder = null;
                 let nativeMicDirectTap = null;
+                const nativeMicBufferPool = [];
                 window.__landerNativeMicTargetSR = 48000;
 
                 function resetNativeMicRingState() {
                     nativeMicNextPlayTime = 0.0;
+                    nativeMicBufferPool.length = 0;
                 }
                 resetNativeMicRingStateFn = resetNativeMicRingState;
 
@@ -2013,6 +2048,7 @@ enum DesktopIdentityScripts {
 
                         nativeMicBusHolder = { ctx, bus, keepAliveSink };
                         nativeMicNextPlayTime = 0.0;
+                        nativeMicBufferPool.length = 0;
                         ctx.__landerNativeMicKeepAlive = nativeMicBusHolder;
                     }
 
@@ -2026,6 +2062,29 @@ enum DesktopIdentityScripts {
                     nativeMicBusHolder.bus.connect(tap);
                     return tap;
                 };
+
+                function acquireNativeMicBuffer(ctx, count, sr, now) {
+                    for (let i = 0; i < nativeMicBufferPool.length; i++) {
+                        const slot = nativeMicBufferPool[i];
+                        if (slot.ctx === ctx && slot.count === count && slot.sr === sr && slot.busyUntil <= now) {
+                            return slot;
+                        }
+                    }
+                    const buf = ctx.createBuffer(1, count, sr);
+                    const fresh = { ctx, count, sr, buf, busyUntil: 0 };
+                    if (nativeMicBufferPool.length < 6) {
+                        nativeMicBufferPool.push(fresh);
+                    } else {
+                        let oldestIdx = 0;
+                        for (let i = 1; i < nativeMicBufferPool.length; i++) {
+                            if (nativeMicBufferPool[i].busyUntil < nativeMicBufferPool[oldestIdx].busyUntil) {
+                                oldestIdx = i;
+                            }
+                        }
+                        nativeMicBufferPool[oldestIdx] = fresh;
+                    }
+                    return fresh;
+                }
 
                 window.__landerPushNativeMicPCM = function (b64, srcSampleRate) {
                     if (!nativeMicRunning || !b64) return;
@@ -2050,7 +2109,9 @@ enum DesktopIdentityScripts {
                             ? srcSampleRate
                             : (activeCtx.sampleRate || 48000);
 
-                        const buf = activeCtx.createBuffer(1, count, inSr);
+                        const now = activeCtx.currentTime || 0;
+                        const poolSlot = acquireNativeMicBuffer(activeCtx, count, inSr, now);
+                        const buf = poolSlot.buf;
                         const ch0 = buf.getChannelData(0);
                         for (let i = 0; i < count; i++) {
                             const lo = bin.charCodeAt(i * 2);
@@ -2064,7 +2125,6 @@ enum DesktopIdentityScripts {
                         src.buffer = buf;
                         src.connect(nativeMicBusHolder.bus);
 
-                        const now = activeCtx.currentTime || 0;
                         if (!Number.isFinite(nativeMicNextPlayTime) || nativeMicNextPlayTime < now + 0.010) {
                             nativeMicNextPlayTime = now + 0.032;
                         } else if (nativeMicNextPlayTime > now + 0.260) {
@@ -2072,8 +2132,13 @@ enum DesktopIdentityScripts {
                         }
                         const startAt = nativeMicNextPlayTime;
                         nativeMicNextPlayTime = startAt + buf.duration;
+                        poolSlot.busyUntil = startAt + buf.duration + 0.04;
                         src.onended = () => {
-                            try { src.disconnect(); } catch (_) {}
+                            src.onended = null;
+                            try {
+                                src.disconnect();
+                                src.buffer = null;
+                            } catch (_) {}
                         };
                         src.start(startAt);
                         nativeMicScheduledCount++;
@@ -3363,9 +3428,9 @@ enum DesktopIdentityScripts {
                     "/* iOS Anti-Jetsam 2K/4K GPU VRAM & WebContent RAM Saver (zero feature loss) */",
                     "*, *::before, *::after { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }",
                     "[class*='backdrop_'], [class*='blur_'], [class*='glass_'] { -webkit-filter: none !important; filter: none !important; }",
-                    "[id^='chat-messages-'] { content-visibility: auto !important; contain-intrinsic-size: auto 64px !important; contain: layout style !important; will-change: auto !important; }",
+                    "[id^='chat-messages-'] { will-change: auto !important; }",
                     "[class*='scroller_'], [class*='guilds_'], [class*='sidebar_'], [class*='membersWrap_'] { will-change: auto !important; }",
-                    "[class*='membersWrap_'] [role='listitem'], [class*='member_'] { content-visibility: auto !important; contain-intrinsic-size: auto 44px !important; contain: layout style !important; }",
+                    "[class*='membersWrap_'] [role='listitem'], [class*='member_'] { will-change: auto !important; }",
                     "[class*='tile_'], [class*='participant_'] { contain: layout style !important; }",
                     "[class*='profileEffects_'], [class*='profileEffect_'], [class*='profileEffects_'] *, [class*='avatarDecoration_'] img[src*='.png'] { animation: none !important; transition: none !important; will-change: auto !important; }",
                     "body.lander-in-vc [class*='avatarDecoration_'], body.lander-in-vc [class*='profileEffects_'] { display: none !important; }",
@@ -3866,7 +3931,14 @@ enum DesktopIdentityScripts {
                         Object.defineProperty(HTMLImageElement.prototype, "src", {
                             configurable: true,
                             get() { return imgSrcDesc.get.call(this); },
-                            set(val) { imgSrcDesc.set.call(this, rewriteHiResAvatarUrl(val)); }
+                            set(val) {
+                                try {
+                                    if (this.decoding !== "sync") {
+                                        this.decoding = "async";
+                                    }
+                                } catch (_) {}
+                                imgSrcDesc.set.call(this, rewriteHiResAvatarUrl(val));
+                            }
                         });
                     }
                 }

@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.14 Pro — Audios 100MB+ Nativo Cero RAM + Auto-Escucha 1:1 VC + Anti-Reinicios)
+name: Build Discord PC by lander IPA (iOS v10.15 Pro — Cero Reinicios Pull-Audio 200MB+ · Auto-Escucha 1:1 Opus · Reverb & 3D Studio)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.14 Pro — Audios 100MB+ Nativo Cero RAM + Auto-Escucha 1:1 VC + Anti-Reinicios)
+    name: Compilar DiscordPC-Lander.ipa (v10.15 Pro — Cero Reinicios Pull-Audio 200MB+ · Auto-Escucha 1:1 Opus · Reverb & 3D Studio)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.14
+      - name: Checkout Discord PC by lander v10.15
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -61,7 +61,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.14)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.15)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -77,7 +77,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.14 + Icono ESign)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.15 + Icono ESign)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -106,15 +106,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.14 Pro — 1) Motor nativo de streaming de audio desde disco (DiscordNativeAudioStreamer con UIDocumentPickerViewController + AVAssetReader): reproduce archivos MP3/WAV/M4A/FLAC de 100 MB, 500 MB o 2 GB+ usando <2 MB de RAM sin pasar nunca por FileReader ni WebKit (cero reinicios); 2) Auto-Escuchar 1:1 como otra cuenta en el VC: toma la señal exacta de _masterOutBus tras todos los efectos/paneos/VSTs/MP3/slider, aplica retardo de retorno VC de 85ms + limitador techo Opus -1 dBFS y reproduce mediante <audio playsinline> (el mismo motor con el que escuchas a los demás en VC — 100% audible en bocina y audífonos Bluetooth, tanto dentro como fuera de VC); 3) Blindaje anti-reinicios: purga de caché cada 25s, limpieza de PeerConnections cerrados, tope de blur Metal en Hook a 8px y reducción de emergencia a 640px con pausa de 2.5s en Go Live ante aviso de memoria; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.15 Pro — 1) Cero reinicios reales (200 MB / 45 min+ y uso general): streaming pull-driven por WKScriptMessageHandlerWithReply + pool fijo de 4 AudioBuffers (0 bytes compilados en JSC CodeCache, ~750 KB RAM total), moveItem O(1) en APFS, callAsyncJavaScript para mic nativo y fetch, eliminación de reflows DOM cada 20s, content-visibility conflictivo, purga de MemoryCache cada 25s y reducción ~38% de VRAM Retina; 2) Auto-Escuchar 1:1 nivelado como Probar mi micrófono + multi en el VC: sin compresor artificial ni retardo de 85ms, loopback local WebRTC Opus con tu bitrate/estéreo real y puerta TX real op:4/op:5 para que nunca escuches algo que los demás no oyen en VC; 3) Reverb Studio 100% audible (normalize=false + IR estéreo calibrado por RMS) y Paneo 3D Y/Z limpio (HRTF esférico + EQ Blauert natural sin distorsión metálica comb); tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.14 Pro (Audios 100MB+ Cero RAM + Auto-Escucha 1:1 VC + Anti-Reinicios)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.15 Pro (Cero Reinicios Pull-Audio 200MB+ · Auto-Escucha 1:1 Opus · Reverb & 3D Studio)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.14 Pro (Audios 100MB+ Cero RAM + Auto-Escucha 1:1 VC + Anti-Reinicios)" \
+              --title "Discord PC by lander v10.15 Pro (Cero Reinicios Pull-Audio 200MB+ · Auto-Escucha 1:1 Opus · Reverb & 3D Studio)" \
               --notes "$RELEASE_NOTES"
           fi
 

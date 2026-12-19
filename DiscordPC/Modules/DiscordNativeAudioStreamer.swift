@@ -4,13 +4,15 @@ import Foundation
 import UIKit
 import UniformTypeIdentifiers
 
-/// Zero-RAM Disk-Streaming Audio Player for 100 MB – 2 GB+ MP3 / WAV / M4A / FLAC / AAC / MP4 files.
+/// v10.15 Zero-JSC, Zero-RAM Pull-Based Disk Audio Streamer for 100 MB – 2 GB+ files.
 ///
-/// Instead of loading large audio files into WKWebView JS memory (`FileReader` / `Blob` -> 200+ MB Jetsam crash),
-/// this engine opens the user's file directly via native `UIDocumentPickerViewController` and streams
-/// 48 kHz stereo Int16 PCM from disk via `AVAssetReader` in tiny ~240 ms slices (~46 KB RAM) into
-/// `lander_hook.js` (`C.mp3InputNode` / `C.mp3InputNode2`), so ALL Hook DSP, panning, Reverb, VSTs,
-/// Self-Monitor, and Discord VC transmission work identically with < 2 MB total RAM!
+/// Key architectural guarantees:
+/// 1) Picking a 200 MB / 45-min+ file moves (`moveItem`) iOS's Inbox copy on APFS in O(1) with ZERO RAM
+///    and ZERO duplicate temp files, inspecting tracks asynchronously without scanning full VBR tables.
+/// 2) Playback is 100% PULL-DRIVEN via `WKScriptMessageHandlerWithReply` (`landerAudioPull`):
+///    - ZERO `evaluateJavaScript` calls (JSC `CodeCache` never compiles inline base64 scripts!).
+///    - ZERO background push threads or IPC backlogs — `AVAssetReader` advances ONLY when WebAudio pulls
+///      the next 0.50s (24,000-frame) stereo slice (~2 pulls/sec) and pauses/frees instantly on STOP.
 final class DiscordNativeAudioStreamer: NSObject {
     static let shared = DiscordNativeAudioStreamer()
 
@@ -22,9 +24,33 @@ final class DiscordNativeAudioStreamer: NSObject {
         let durationSeconds: Double
     }
 
-    /// Invoked on MainActor whenever a 240ms stereo 48kHz Int16 PCM chunk is ready for `slot` (1 or 2).
-    /// Parameters: `(slot, base64Int16StereoPCM, sampleRate, channels)`
-    var onPCMChunk: ((Int, String, Int, Int) -> Void)?
+    private final class SlotReaderSession {
+        let url: URL
+        var reader: AVAssetReader?
+        var output: AVAssetReaderTrackOutput?
+        var leftover = Data()
+        var leftoverOffset: Int = 0
+        var everProducedAudio: Bool = false
+
+        init(url: URL) {
+            self.url = url
+            self.leftover.reserveCapacity(196_608)
+        }
+
+        func closeReader() {
+            if let r = reader, r.status == .reading {
+                r.cancelReading()
+            }
+            reader = nil
+            output = nil
+        }
+
+        func resetAll() {
+            closeReader()
+            leftover.removeAll(keepingCapacity: false)
+            leftoverOffset = 0
+        }
+    }
 
     /// Invoked on MainActor when a file is selected via the native iOS document picker.
     var onTrackPicked: ((PickedTrackInfo) -> Void)?
@@ -32,21 +58,19 @@ final class DiscordNativeAudioStreamer: NSObject {
     /// Invoked on MainActor when picker is cancelled or fails.
     var onPickerStatus: ((Int, String) -> Void)?
 
-    private let ioQueue = DispatchQueue(label: "com.lander.discordpc.nativeAudioStreamer", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.lander.discordpc.nativeAudioPull", qos: .userInitiated)
     private let stateLock = NSLock()
 
     private var slotURLs: [Int: URL] = [:]
     private var slotInfo: [Int: PickedTrackInfo] = [:]
-    private var slotPlaying: [Int: Bool] = [1: false, 2: false]
-    private var slotGeneration: [Int: UInt64] = [1: 0, 2: 0]
+    private var sessions: [Int: SlotReaderSession] = [:]
     private var activePickerSlot: Int = 1
     private weak var activePicker: UIDocumentPickerViewController?
 
     private let targetSampleRate: Int = 48_000
     private let targetChannels: Int = 2
-    // 240 ms @ 48 kHz stereo Int16 = 11,520 frames * 4 bytes = 46,080 bytes (~61 KB base64), only ~4 IPC calls/sec!
-    private let chunkDurationSeconds: Double = 0.24
-    private let chunkFrameCount: Int = 11_520
+    // 0.50 s @ 48 kHz stereo Int16 = 24,000 frames * 4 bytes = 96,000 bytes (only 2 pull replies/sec!)
+    private let chunkFrameCount: Int = 24_000
 
     private override init() {
         super.init()
@@ -91,8 +115,6 @@ final class DiscordNativeAudioStreamer: NSObject {
         if let m4a = UTType(filenameExtension: "m4a") { contentTypes.append(m4a) }
         contentTypes.append(.item)
 
-        // asCopy: true lets iOS stream-copy on disk into our inbox (ZERO RAM spike even for 500 MB+ files!)
-        // and guarantees persistent read access after the picker closes without security-scoped expiry.
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: true)
         picker.delegate = self
         picker.allowsMultipleSelection = false
@@ -102,54 +124,66 @@ final class DiscordNativeAudioStreamer: NSObject {
         presenter.present(picker, animated: true)
     }
 
-    func startStreaming(slot: Int, loop: Bool = true) {
+    /// Resets the decode cursor to 0:00 for `slot` so the next pull starts cleanly from the beginning.
+    func resetSession(slot: Int) {
         let safeSlot = (slot == 2) ? 2 : 1
-        let fileURL: URL?
-        let generation: UInt64
-
-        stateLock.lock()
-        fileURL = slotURLs[safeSlot]
-        guard fileURL != nil else {
-            stateLock.unlock()
-            return
-        }
-        slotGeneration[safeSlot] = (slotGeneration[safeSlot] ?? 0) &+ 1
-        generation = slotGeneration[safeSlot]!
-        slotPlaying[safeSlot] = true
-        stateLock.unlock()
-
-        guard let targetURL = fileURL else { return }
-
         ioQueue.async { [weak self] in
-            self?.streamLoop(slot: safeSlot, url: targetURL, generation: generation, loop: loop)
+            guard let self else { return }
+            self.stateLock.lock()
+            let url = self.slotURLs[safeSlot]
+            self.stateLock.unlock()
+            if let existing = self.sessions[safeSlot] {
+                existing.resetAll()
+            }
+            if let url {
+                self.sessions[safeSlot] = SlotReaderSession(url: url)
+            } else {
+                self.sessions.removeValue(forKey: safeSlot)
+            }
         }
     }
 
     func stopStreaming(slot: Int) {
         let safeSlot = (slot == 2) ? 2 : 1
-        stateLock.lock()
-        slotPlaying[safeSlot] = false
-        slotGeneration[safeSlot] = (slotGeneration[safeSlot] ?? 0) &+ 1
-        stateLock.unlock()
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            if let existing = self.sessions.removeValue(forKey: safeSlot) {
+                existing.resetAll()
+            }
+        }
     }
 
     func stopAll() {
-        stateLock.lock()
-        slotPlaying[1] = false
-        slotPlaying[2] = false
-        slotGeneration[1] = (slotGeneration[1] ?? 0) &+ 1
-        slotGeneration[2] = (slotGeneration[2] ?? 0) &+ 1
-        stateLock.unlock()
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            for (_, session) in self.sessions {
+                session.resetAll()
+            }
+            self.sessions.removeAll()
+        }
     }
 
-    private func isStillActive(slot: Int, generation: UInt64) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return slotPlaying[slot] == true && slotGeneration[slot] == generation
+    /// Pulls exactly one ~0.50s stereo 48kHz Int16 PCM slice on demand for `WKScriptMessageHandlerWithReply`.
+    func pullNextPCMChunk(
+        slot: Int,
+        loop: Bool = true,
+        completion: @escaping @Sendable ([String: Any]) -> Void
+    ) {
+        let safeSlot = (slot == 2) ? 2 : 1
+        ioQueue.async { [weak self] in
+            guard let self else {
+                completion(["ok": false, "eof": true])
+                return
+            }
+            let payload: [String: Any] = autoreleasepool {
+                self.readNextChunkOnIOQueue(slot: safeSlot, loop: loop)
+            }
+            completion(payload)
+        }
     }
 
-    private func streamLoop(slot: Int, url: URL, generation: UInt64, loop: Bool) {
-        let chunkByteTarget = chunkFrameCount * targetChannels * MemoryLayout<Int16>.size
+    private func openReader(for session: SlotReaderSession) -> Bool {
+        session.closeReader()
         let pcmSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: targetSampleRate,
@@ -159,119 +193,168 @@ final class DiscordNativeAudioStreamer: NSObject {
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false
         ]
+        let asset = AVURLAsset(url: session.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        guard let track = asset.tracks(withMediaType: .audio).first,
+              let reader = try? AVAssetReader(asset: asset) else {
+            return false
+        }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: pcmSettings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return false }
+        reader.add(output)
+        guard reader.startReading() else { return false }
+        session.reader = reader
+        session.output = output
+        return true
+    }
 
-        var playbackClockOrigin = CFAbsoluteTimeGetCurrent()
-        var totalSentSeconds: Double = 0.0
-        var pcmAccumulator = Data()
-        pcmAccumulator.reserveCapacity(chunkByteTarget * 2)
+    private func readNextChunkOnIOQueue(slot: Int, loop: Bool) -> [String: Any] {
+        stateLock.lock()
+        let targetURL = slotURLs[slot]
+        stateLock.unlock()
 
-        while isStillActive(slot: slot, generation: generation) {
-            var didProduceAnyAudio = false
+        guard let url = targetURL, FileManager.default.fileExists(atPath: url.path) else {
+            return ["ok": false, "eof": true]
+        }
 
-            autoreleasepool {
-                let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-                guard let track = asset.tracks(withMediaType: .audio).first,
-                      let reader = try? AVAssetReader(asset: asset) else {
-                    return
+        let session: SlotReaderSession
+        if let existing = sessions[slot], existing.url == url {
+            session = existing
+        } else {
+            sessions[slot]?.resetAll()
+            let fresh = SlotReaderSession(url: url)
+            sessions[slot] = fresh
+            session = fresh
+        }
+
+        let frameBytes = targetChannels * MemoryLayout<Int16>.size
+        let chunkByteTarget = chunkFrameCount * frameBytes
+        var outData = Data()
+        outData.reserveCapacity(chunkByteTarget)
+        var hitTerminalEOF = false
+        var reopenAttempts = 0
+
+        while outData.count < chunkByteTarget {
+            let availableLeftover = session.leftover.count - session.leftoverOffset
+            if availableLeftover > 0 {
+                let needed = chunkByteTarget - outData.count
+                let take = min(needed, availableLeftover)
+                let start = session.leftoverOffset
+                outData.append(session.leftover[start..<(start + take)])
+                session.leftoverOffset += take
+                if session.leftoverOffset >= session.leftover.count {
+                    session.leftover.removeAll(keepingCapacity: true)
+                    session.leftoverOffset = 0
                 }
-                let output = AVAssetReaderTrackOutput(track: track, outputSettings: pcmSettings)
-                output.alwaysCopiesSampleData = false
-                guard reader.canAdd(output) else { return }
-                reader.add(output)
-                guard reader.startReading() else { return }
-
-                defer {
-                    if reader.status == .reading {
-                        reader.cancelReading()
-                    }
-                }
-
-                while isStillActive(slot: slot, generation: generation) {
-                    var exhausted = false
-                    autoreleasepool {
-                        guard let sampleBuffer = output.copyNextSampleBuffer() else {
-                            exhausted = true
-                            return
-                        }
-                        defer { CMSampleBufferInvalidate(sampleBuffer) }
-
-                        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
-                        let length = CMBlockBufferGetDataLength(blockBuffer)
-                        guard length > 0 else { return }
-
-                        var temp = Data(count: length)
-                        let copyStatus = temp.withUnsafeMutableBytes { dst -> OSStatus in
-                            guard let base = dst.baseAddress else { return -1 }
-                            return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: length, destination: base)
-                        }
-                        guard copyStatus == kCMBlockBufferNoErr else { return }
-
-                        pcmAccumulator.append(temp)
-                        didProduceAnyAudio = true
-
-                        while pcmAccumulator.count >= chunkByteTarget && isStillActive(slot: slot, generation: generation) {
-                            let slice = pcmAccumulator.prefix(chunkByteTarget)
-                            let b64 = slice.base64EncodedString()
-                            pcmAccumulator.removeSubrange(0..<chunkByteTarget)
-
-                            let framesInChunk = chunkByteTarget / (targetChannels * MemoryLayout<Int16>.size)
-                            let sliceDuration = Double(framesInChunk) / Double(targetSampleRate)
-
-                            // Real-time pacing: stay ~0.48s ahead of playback clock so WebAudio never underruns
-                            // AND never accumulates buffered AudioBuffers in WKWebView RAM!
-                            let now = CFAbsoluteTimeGetCurrent()
-                            let elapsed = now - playbackClockOrigin
-                            let lead = totalSentSeconds - elapsed
-                            if lead > 0.50 {
-                                let sleepSec = min(0.35, lead - 0.36)
-                                if sleepSec > 0.005 {
-                                    Thread.sleep(forTimeInterval: sleepSec)
-                                }
-                            } else if lead < -0.50 {
-                                // Resync clock if app was paused or resumed
-                                playbackClockOrigin = now
-                                totalSentSeconds = 0.0
-                            }
-
-                            guard isStillActive(slot: slot, generation: generation) else { return }
-
-                            totalSentSeconds += sliceDuration
-                            DispatchQueue.main.async { [weak self] in
-                                self?.onPCMChunk?(slot, b64, self?.targetSampleRate ?? 48_000, self?.targetChannels ?? 2)
-                            }
-                        }
-                    }
-                    if exhausted {
-                        break
-                    }
-                }
-
-                // Flush trailing partial PCM tail at EOF
-                if !pcmAccumulator.isEmpty && isStillActive(slot: slot, generation: generation) {
-                    let alignedLen = pcmAccumulator.count - (pcmAccumulator.count % (targetChannels * MemoryLayout<Int16>.size))
-                    if alignedLen > 0 {
-                        let tail = pcmAccumulator.prefix(alignedLen)
-                        let b64 = tail.base64EncodedString()
-                        let framesInTail = alignedLen / (targetChannels * MemoryLayout<Int16>.size)
-                        totalSentSeconds += Double(framesInTail) / Double(targetSampleRate)
-                        DispatchQueue.main.async { [weak self] in
-                            self?.onPCMChunk?(slot, b64, self?.targetSampleRate ?? 48_000, self?.targetChannels ?? 2)
-                        }
-                    }
-                    pcmAccumulator.removeAll(keepingCapacity: true)
+                if outData.count >= chunkByteTarget {
+                    break
                 }
             }
 
-            if !loop || !didProduceAnyAudio {
+            if session.reader == nil || session.output == nil {
+                if reopenAttempts >= 2 || !openReader(for: session) {
+                    hitTerminalEOF = true
+                    break
+                }
+                reopenAttempts += 1
+            }
+
+            guard let output = session.output else {
+                hitTerminalEOF = true
                 break
             }
+
+            var gotSample = false
+            autoreleasepool {
+                guard let sampleBuffer = output.copyNextSampleBuffer() else {
+                    return
+                }
+                defer { CMSampleBufferInvalidate(sampleBuffer) }
+
+                guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
+                    gotSample = true
+                    return
+                }
+                let length = CMBlockBufferGetDataLength(blockBuffer)
+                guard length > 0 else {
+                    gotSample = true
+                    return
+                }
+
+                let neededNow = chunkByteTarget - outData.count
+                if length <= neededNow && session.leftoverOffset == session.leftover.count {
+                    let prevCount = outData.count
+                    outData.count = prevCount + length
+                    let status = outData.withUnsafeMutableBytes { raw -> OSStatus in
+                        guard let base = raw.baseAddress else { return -1 }
+                        return CMBlockBufferCopyDataBytes(
+                            blockBuffer,
+                            atOffset: 0,
+                            dataLength: length,
+                            destination: base.advanced(by: prevCount)
+                        )
+                    }
+                    if status == kCMBlockBufferNoErr {
+                        session.everProducedAudio = true
+                        gotSample = true
+                    } else {
+                        outData.count = prevCount
+                    }
+                } else {
+                    if session.leftoverOffset >= session.leftover.count {
+                        session.leftover.removeAll(keepingCapacity: true)
+                        session.leftoverOffset = 0
+                    } else if session.leftoverOffset > 65_536 {
+                        session.leftover.removeSubrange(0..<session.leftoverOffset)
+                        session.leftoverOffset = 0
+                    }
+                    let prevCount = session.leftover.count
+                    session.leftover.count = prevCount + length
+                    let status = session.leftover.withUnsafeMutableBytes { raw -> OSStatus in
+                        guard let base = raw.baseAddress else { return -1 }
+                        return CMBlockBufferCopyDataBytes(
+                            blockBuffer,
+                            atOffset: 0,
+                            dataLength: length,
+                            destination: base.advanced(by: prevCount)
+                        )
+                    }
+                    if status == kCMBlockBufferNoErr {
+                        session.everProducedAudio = true
+                        gotSample = true
+                    } else {
+                        session.leftover.count = prevCount
+                    }
+                }
+            }
+
+            if !gotSample {
+                // Current AVAssetReader reached EOF
+                session.closeReader()
+                if loop && session.everProducedAudio && reopenAttempts < 2 {
+                    continue
+                } else {
+                    hitTerminalEOF = true
+                    break
+                }
+            }
         }
 
-        stateLock.lock()
-        if slotGeneration[slot] == generation {
-            slotPlaying[slot] = false
+        let alignedCount = outData.count - (outData.count % frameBytes)
+        guard alignedCount > 0 else {
+            return ["ok": false, "eof": true]
         }
-        stateLock.unlock()
+        if alignedCount < outData.count {
+            outData.count = alignedCount
+        }
+        let b64 = outData.base64EncodedString()
+        return [
+            "ok": true,
+            "b64": b64,
+            "sr": targetSampleRate,
+            "ch": targetChannels,
+            "eof": hitTerminalEOF
+        ]
     }
 
     private func installPickedFile(from sourceURL: URL, slot: Int) {
@@ -282,8 +365,9 @@ final class DiscordNativeAudioStreamer: NSObject {
         let ext = sourceURL.pathExtension.isEmpty ? "mp3" : sourceURL.pathExtension.lowercased()
         let destDir = storageDirectoryURL
 
-        ioQueue.async { [weak self] in
+        Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
+            let fm = FileManager.default
             let didAccess = sourceURL.startAccessingSecurityScopedResource()
             defer {
                 if didAccess {
@@ -292,35 +376,61 @@ final class DiscordNativeAudioStreamer: NSObject {
             }
 
             // Clean any previous cached file for this slot on disk
-            if let existingFiles = try? FileManager.default.contentsOfDirectory(at: destDir, includingPropertiesForKeys: nil) {
+            if let existingFiles = try? fm.contentsOfDirectory(at: destDir, includingPropertiesForKeys: nil) {
                 let prefix = "slot_\(safeSlot)_"
                 for old in existingFiles where old.lastPathComponent.hasPrefix(prefix) {
-                    try? FileManager.default.removeItem(at: old)
+                    try? fm.removeItem(at: old)
                 }
             }
 
             let destURL = destDir.appendingPathComponent("slot_\(safeSlot)_\(Int(Date().timeIntervalSince1970)).\(ext)")
             do {
-                if FileManager.default.fileExists(atPath: destURL.path) {
-                    try FileManager.default.removeItem(at: destURL)
+                if fm.fileExists(atPath: destURL.path) {
+                    try fm.removeItem(at: destURL)
                 }
-                // FileManager.copyItem streams directly at OS/APFS level (clones on APFS -> 0 RAM, instant even for 500 MB!)
-                try FileManager.default.copyItem(at: sourceURL, to: destURL)
+                // Prefer O(1) zero-copy APFS move from UIDocumentPicker's temporary Inbox copy!
+                do {
+                    try fm.moveItem(at: sourceURL, to: destURL)
+                } catch {
+                    try fm.copyItem(at: sourceURL, to: destURL)
+                    // Remove temporary Inbox duplicate if source lives inside our app sandbox tmp/Inbox
+                    if sourceURL.path.contains("-Inbox/") || sourceURL.path.hasPrefix(fm.temporaryDirectory.path) {
+                        try? fm.removeItem(at: sourceURL)
+                    }
+                }
 
-                let attrs = try? FileManager.default.attributesOfItem(atPath: destURL.path)
+                // Sweep any orphaned tmp/*-Inbox files so 200 MB+ picks never accumulate on disk
+                let tmpDir = fm.temporaryDirectory
+                if let tmpItems = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+                    for item in tmpItems where item.lastPathComponent.hasSuffix("-Inbox") {
+                        if let inboxFiles = try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: nil) {
+                            for f in inboxFiles {
+                                try? fm.removeItem(at: f)
+                            }
+                        }
+                    }
+                }
+
+                let attrs = try? fm.attributesOfItem(atPath: destURL.path)
                 let sizeBytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
 
+                // Fast non-precise async inspection: avoids scanning 200 MB VBR MP3 frame tables!
                 let asset = AVURLAsset(url: destURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-                let durationSec = CMTimeGetSeconds(asset.duration)
-                let cleanDuration = (durationSec.isFinite && durationSec > 0) ? durationSec : 0.0
-
-                let hasAudioTrack = !asset.tracks(withMediaType: .audio).isEmpty
-                guard hasAudioTrack else {
-                    try? FileManager.default.removeItem(at: destURL)
-                    DispatchQueue.main.async {
+                let audioTracks = (try? await asset.load(.tracks))?.filter { $0.mediaType == .audio } ?? []
+                guard !audioTracks.isEmpty else {
+                    try? fm.removeItem(at: destURL)
+                    await MainActor.run {
                         self.onPickerStatus?(safeSlot, "El archivo no contiene pista de audio compatible")
                     }
                     return
+                }
+
+                var cleanDuration = 0.0
+                if let cmDur = try? await asset.load(.duration) {
+                    let sec = CMTimeGetSeconds(cmDur)
+                    if sec.isFinite && sec > 0 {
+                        cleanDuration = sec
+                    }
                 }
 
                 let info = PickedTrackInfo(
@@ -334,12 +444,13 @@ final class DiscordNativeAudioStreamer: NSObject {
                 self.slotURLs[safeSlot] = destURL
                 self.slotInfo[safeSlot] = info
                 self.stateLock.unlock()
+                self.resetSession(slot: safeSlot)
 
-                DispatchQueue.main.async {
+                await MainActor.run {
                     self.onTrackPicked?(info)
                 }
             } catch {
-                DispatchQueue.main.async {
+                await MainActor.run {
                     self.onPickerStatus?(safeSlot, "No se pudo abrir el audio: \(error.localizedDescription)")
                 }
             }

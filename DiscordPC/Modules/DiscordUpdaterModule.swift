@@ -408,6 +408,51 @@ final class DiscordUpdaterModule: ObservableObject {
         }
     }
 
+    private func inspectAssetMetadataWithoutLoading() -> (sourceLabel: String, jsKB: Int, cssKB: Int, sha: String)? {
+        let fm = FileManager.default
+        let candidates: [(jsURL: URL?, cssURL: URL?, label: String)] = [
+            (
+                fm.fileExists(atPath: cachedJsURL.path) ? cachedJsURL : nil,
+                fm.fileExists(atPath: cachedCssURL.path) ? cachedCssURL : nil,
+                "Actualizado (GitHub)"
+            ),
+            (
+                Bundle.main.url(forResource: "browser", withExtension: "js", subdirectory: "Equicord"),
+                Bundle.main.url(forResource: "browser", withExtension: "css", subdirectory: "Equicord"),
+                "Integrado"
+            )
+        ]
+
+        for item in candidates {
+            guard let jsURL = item.jsURL,
+                  let jsAttrs = try? fm.attributesOfItem(atPath: jsURL.path),
+                  let jsBytes = (jsAttrs[.size] as? NSNumber)?.intValue,
+                  jsBytes > 100_000 else {
+                continue
+            }
+            var cssBytes = 0
+            if let cssURL = item.cssURL,
+               let cssAttrs = try? fm.attributesOfItem(atPath: cssURL.path),
+               let cSize = (cssAttrs[.size] as? NSNumber)?.intValue {
+                cssBytes = cSize
+            }
+            var headerPrefix = ""
+            if let fh = try? FileHandle(forReadingFrom: jsURL) {
+                defer { try? fh.close() }
+                if let headData = try? fh.read(upToCount: 256) {
+                    headerPrefix = String(decoding: headData, as: UTF8.self)
+                }
+            }
+            return (
+                sourceLabel: item.label,
+                jsKB: max(1, jsBytes / 1024),
+                cssKB: cssBytes / 1024,
+                sha: extractCommitSha(from: headerPrefix)
+            )
+        }
+        return nil
+    }
+
     @discardableResult
     private func refreshMetadata(incrementRevision: Bool) -> (sha: String, jsKB: Int, cssKB: Int) {
         let nextSource: String
@@ -416,11 +461,11 @@ final class DiscordUpdaterModule: ObservableObject {
         let nextSha: String
         let nextSummary: String
 
-        if let assets = loadAssets() {
-            nextSource = assets.sourceLabel
-            nextJsKB = assets.jsSizeKB
-            nextCssKB = assets.cssSizeKB
-            nextSha = extractCommitSha(from: assets.js)
+        if let meta = inspectAssetMetadataWithoutLoading() {
+            nextSource = meta.sourceLabel
+            nextJsKB = meta.jsKB
+            nextCssKB = meta.cssKB
+            nextSha = meta.sha
             nextSummary = "\(nextSource) (\(nextSha)) · \(nextJsKB) KB JS · \(nextCssKB) KB CSS"
         } else {
             nextSource = "No disponible"

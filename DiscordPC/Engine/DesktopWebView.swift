@@ -428,6 +428,27 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+@MainActor
+private final class WeakScriptMessageReplyHandler: NSObject, WKScriptMessageHandlerWithReply {
+    weak var delegate: WKScriptMessageHandlerWithReply?
+
+    init(delegate: WKScriptMessageHandlerWithReply) {
+        self.delegate = delegate
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        guard let delegate else {
+            replyHandler(["ok": false, "eof": true], nil)
+            return
+        }
+        delegate.userContentController(userContentController, didReceive: message, replyHandler: replyHandler)
+    }
+}
+
 // MARK: - DesktopContainerView
 
 final class DesktopContainerView: UIView, UIScrollViewDelegate {
@@ -878,9 +899,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let virtualW = min(max(Double(viewWidth) / targetWZoom, minDimPt), maxVirtualWidth)
         let virtualH = min(max(Double(viewHeight) / targetHZoom, minDimPt), maxVirtualHeight)
 
-        let maxPhysWidth = 1440.0
-        let maxPhysHeight = 900.0
-        let maxPhysArea = 950_000.0
+        let maxPhysWidth = 1200.0
+        let maxPhysHeight = 780.0
+        let maxPhysArea = 640_000.0
 
         var k = 1.0
         if virtualW > maxPhysWidth { k = min(k, maxPhysWidth / virtualW) }
@@ -989,9 +1010,15 @@ struct DesktopWebView: UIViewRepresentable {
 
         let userContent = WKUserContentController()
         let weakHandler = WeakScriptMessageHandler(delegate: context.coordinator)
+        let weakReplyHandler = WeakScriptMessageReplyHandler(delegate: context.coordinator)
         userContent.add(weakHandler, name: DesktopIdentityScripts.nativeBridgeHandlerName)
         userContent.add(weakHandler, name: DesktopIdentityScripts.audioStateHandlerName)
         userContent.add(weakHandler, name: DesktopIdentityScripts.nativeFetchHandlerName)
+        userContent.addScriptMessageHandler(
+            weakReplyHandler,
+            contentWorld: .page,
+            name: DesktopIdentityScripts.nativeAudioPullHandlerName
+        )
 
         // 1. Desktop Identity & Modular Voice x10b Bootstrap (at documentStart)
         let moduleVersionsJSON = DiscordModuleRegistry.shared.versionsJSON()
@@ -1214,11 +1241,6 @@ struct DesktopWebView: UIViewRepresentable {
         DiscordVoiceModule.shared.onBluetoothStateChanged = { [weak capturedController] _ in
             capturedController?.pushAudioRouteUpdate(switchLiveMic: false)
         }
-        DiscordNativeAudioStreamer.shared.onPCMChunk = { [weak coord] slot, b64, sr, ch in
-            Task { @MainActor [weak coord] in
-                coord?.enqueueNativeAudioPCM(slot: slot, base64: b64, sampleRate: sr, channels: ch)
-            }
-        }
         context.coordinator.anchorView = container
         DiscordClipsModule.shared.attachWebView(webView)
         container.applyKeyboardStealthState()
@@ -1271,10 +1293,10 @@ struct DesktopWebView: UIViewRepresentable {
         contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.nativeBridgeHandlerName)
         contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.audioStateHandlerName)
         contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.nativeFetchHandlerName)
+        contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.nativeAudioPullHandlerName, contentWorld: .page)
         uiView.webView.stopLoading()
         uiView.webView.navigationDelegate = nil
         uiView.webView.uiDelegate = nil
-        DiscordNativeAudioStreamer.shared.onPCMChunk = nil
         DiscordNativeAudioStreamer.shared.stopAll()
         DiscordVoiceModule.shared.onNativeMicPCMChunk = nil
         DiscordVoiceModule.shared.onNativeMicFailed = nil
@@ -1292,6 +1314,7 @@ struct DesktopWebView: UIViewRepresentable {
         WKUIDelegate,
         WKNavigationDelegate,
         WKScriptMessageHandler,
+        WKScriptMessageHandlerWithReply,
         WKDownloadDelegate,
         UIGestureRecognizerDelegate
     {
@@ -1326,65 +1349,22 @@ struct DesktopWebView: UIViewRepresentable {
         private var memoryPressureThrottled: Bool = false
         private var screenSharePauseUntil: CFAbsoluteTime = 0
 
-        // v10.7 Zero-Backlog Native Mic IPC Coalescer (max 1 evaluateJavaScript in flight!)
+        // v10.15 Zero-JSC-Compile Native Mic IPC Coalescer (max 1 callAsyncJavaScript in flight!)
         private var nativeMicIPCInFlight: Bool = false
         private var pendingNativeMicChunk: (b64: String, sr: Double)? = nil
-        // v10.14 Zero-RAM Native 100MB+ Disk-Streaming Audio IPC Queue (max 1 in-flight, bounded 2 chunks!)
-        private var nativeAudioIPCInFlight: Bool = false
-        private var pendingNativeAudioChunks: [(slot: Int, b64: String, sr: Int, ch: Int)] = []
         private var crashRecoveryTask: Task<Void, Never>? = nil
 
         func resetNativeMicIPC() {
             nativeMicIPCInFlight = false
             pendingNativeMicChunk = nil
-            nativeAudioIPCInFlight = false
-            pendingNativeAudioChunks.removeAll(keepingCapacity: false)
             crashRecoveryTask?.cancel()
             crashRecoveryTask = nil
-        }
-
-        func enqueueNativeAudioPCM(slot: Int, base64: String, sampleRate: Int, channels: Int) {
-            guard mainWebView != nil, !base64.isEmpty else { return }
-            if nativeAudioIPCInFlight {
-                if pendingNativeAudioChunks.count >= 2 {
-                    pendingNativeAudioChunks.removeFirst()
-                }
-                pendingNativeAudioChunks.append((slot, base64, sampleRate, channels))
-                return
-            }
-            dispatchNativeAudioPCM(slot: slot, base64: base64, sampleRate: sampleRate, channels: channels)
-        }
-
-        private func dispatchNativeAudioPCM(slot: Int, base64: String, sampleRate: Int, channels: Int) {
-            guard let wv = mainWebView else {
-                nativeAudioIPCInFlight = false
-                pendingNativeAudioChunks.removeAll(keepingCapacity: false)
-                return
-            }
-            nativeAudioIPCInFlight = true
-            let safeSlot = (slot == 2) ? 2 : 1
-            let safeSr = max(8000, min(96000, sampleRate))
-            let safeCh = max(1, min(2, channels))
-            autoreleasepool {
-                let js = "if(window.__landerPushNativeAudioPCM)window.__landerPushNativeAudioPCM(\(safeSlot),'\(base64)',\(safeSr),\(safeCh));"
-                wv.evaluateJavaScript(js) { [weak self] _, _ in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if !self.pendingNativeAudioChunks.isEmpty {
-                            let next = self.pendingNativeAudioChunks.removeFirst()
-                            self.dispatchNativeAudioPCM(slot: next.slot, base64: next.b64, sampleRate: next.sr, channels: next.ch)
-                        } else {
-                            self.nativeAudioIPCInFlight = false
-                        }
-                    }
-                }
-            }
         }
 
         func enqueueNativeMicPCM(base64: String, sampleRate: Double) {
             guard mainWebView != nil, !base64.isEmpty else { return }
             if nativeMicIPCInFlight {
-                // Keep ONLY the newest frame while WebContent finishes the active eval (zero XPC pileup!)
+                // Keep ONLY the newest frame while WebContent finishes the active call (zero XPC pileup!)
                 pendingNativeMicChunk = (base64, sampleRate)
                 return
             }
@@ -1399,9 +1379,13 @@ struct DesktopWebView: UIViewRepresentable {
             }
             nativeMicIPCInFlight = true
             let srInt = max(8000, Int(round(sampleRate)))
-            // Base64 strictly contains [A-Za-z0-9+/=] — safe inline literal without callAsyncJavaScript Promise overhead!
-            let js = "if(window.__landerPushNativeMicPCM)window.__landerPushNativeMicPCM('\(base64)',\(srInt));"
-            wv.evaluateJavaScript(js) { [weak self] _, _ in
+            // v10.15: Pass base64 via arguments (callAsyncJavaScript) so JSC NEVER compiles unique scripts into CodeCache!
+            wv.callAsyncJavaScript(
+                "if(window.__landerPushNativeMicPCM)window.__landerPushNativeMicPCM(b64,sr);",
+                arguments: ["b64": base64, "sr": srInt],
+                in: nil,
+                in: .page
+            ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if let next = self.pendingNativeMicChunk {
@@ -1472,14 +1456,13 @@ struct DesktopWebView: UIViewRepresentable {
             periodicMemoryTrimTask?.cancel()
             periodicMemoryTrimTask = Task { @MainActor [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 25_000_000_000)
+                    try? await Task.sleep(nanoseconds: 60_000_000_000)
                     guard !Task.isCancelled, let self else { break }
                     if UIApplication.shared.applicationState == .active {
+                        // Trim host URLCache only; do NOT wipe WKWebsiteDataTypeMemoryCache on a timer
+                        // (wiping it forces Discord to constantly re-download & re-decode visible avatars/icons).
                         URLCache.shared.removeAllCachedResponses()
-                        WKWebsiteDataStore.default().removeData(
-                            ofTypes: [WKWebsiteDataTypeMemoryCache],
-                            modifiedSince: Date(timeIntervalSince1970: 0)
-                        ) {}
+                        _ = self.mainWebView
                     }
                 }
             }
@@ -1743,6 +1726,43 @@ struct DesktopWebView: UIViewRepresentable {
             }
         }
 
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage,
+            replyHandler: @escaping (Any?, String?) -> Void
+        ) {
+            guard message.frameInfo.isMainFrame,
+                  Self.isStrictDiscordHost(message.frameInfo.securityOrigin.host),
+                  message.name == DesktopIdentityScripts.nativeAudioPullHandlerName,
+                  let body = message.body as? [String: Any] else {
+                replyHandler(["ok": false, "eof": true], nil)
+                return
+            }
+            let op = (body["op"] as? String) ?? "pull"
+            let slot = (body["slot"] as? NSNumber)?.intValue ?? 1
+            switch op {
+            case "reset":
+                DiscordNativeAudioStreamer.shared.resetSession(slot: slot)
+                replyHandler(["ok": true], nil)
+
+            case "stop":
+                if body["slot"] != nil {
+                    DiscordNativeAudioStreamer.shared.stopStreaming(slot: slot)
+                } else {
+                    DiscordNativeAudioStreamer.shared.stopAll()
+                }
+                replyHandler(["ok": true], nil)
+
+            default:
+                let loop = (body["loop"] as? NSNumber)?.boolValue ?? true
+                DiscordNativeAudioStreamer.shared.pullNextPCMChunk(slot: slot, loop: loop) { payload in
+                    DispatchQueue.main.async {
+                        replyHandler(payload, nil)
+                    }
+                }
+            }
+        }
+
         private func handleDiscordNativeMessage(_ rawBody: Any, webView: WKWebView?) {
             guard let body = rawBody as? [String: Any],
                   let type = body["type"] as? String else {
@@ -1868,7 +1888,7 @@ struct DesktopWebView: UIViewRepresentable {
 
             case "nativeAudioStart":
                 let slot = (body["slot"] as? NSNumber)?.intValue ?? 1
-                DiscordNativeAudioStreamer.shared.startStreaming(slot: slot, loop: true)
+                DiscordNativeAudioStreamer.shared.resetSession(slot: slot)
 
             case "nativeAudioStop":
                 if let slot = (body["slot"] as? NSNumber)?.intValue {
@@ -1960,16 +1980,14 @@ struct DesktopWebView: UIViewRepresentable {
                           let rawResponseJSON = String(data: encodedData, encoding: .utf8) else {
                         return
                     }
-                    let safeResponseJSON = Self.escapeForJavaScriptLiteral(rawResponseJSON)
-                    let encodedID = Self.jsonEncodedString(id)
-                    let callbackJS = """
-                    (function(){
-                      if (typeof window.__landerResolveNativeFetch === 'function') {
-                        window.__landerResolveNativeFetch(\(encodedID), \(safeResponseJSON));
-                      }
-                    })();
-                    """
-                    targetWebView.evaluateJavaScript(callbackJS, completionHandler: nil)
+                    // v10.15: Pass JSON via callAsyncJavaScript arguments so JSC never compiles large payloads into CodeCache!
+                    targetWebView.callAsyncJavaScript(
+                        "if(typeof window.__landerResolveNativeFetch==='function'){window.__landerResolveNativeFetch(id,rawJson);}",
+                        arguments: ["id": id, "rawJson": rawResponseJSON],
+                        in: nil,
+                        in: .page,
+                        completionHandler: nil
+                    )
                 }
             }
         }
