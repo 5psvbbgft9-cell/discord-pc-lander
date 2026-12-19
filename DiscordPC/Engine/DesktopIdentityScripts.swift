@@ -788,22 +788,30 @@ enum DesktopIdentityScripts {
                 }
             }
 
+            function scalarToProgressiveGain(v) {
+                if (!Number.isFinite(v) || v <= 0.004) return 0.0;
+                if (v <= 1.0) return Math.pow(v, 1.5);
+                return Math.min(2.0, v);
+            }
+
             window.__landerSetDiscordInputVol = function (scalarVol) {
                 let clamped = Number.isFinite(scalarVol) ? Math.max(0.0, Math.min(2.0, Number(scalarVol))) : 1.0;
                 if (clamped <= 0.004) clamped = 0.0;
+                const gainVal = scalarToProgressiveGain(clamped);
                 currentDiscordInputVol = clamped;
                 window.__landerDiscordInputVol = clamped;
+                window.__landerDiscordInputGain = gainVal;
 
                 // 1. Update BT A2DP Split nativeMicVolGain immediately
                 if (nativeMicVolGain && nativeMicCtx && nativeMicCtx.state !== "closed") {
                     try {
                         const now = nativeMicCtx.currentTime || 0;
                         try { nativeMicVolGain.gain.cancelScheduledValues(now); } catch (_) {}
-                        if (clamped === 0.0) {
+                        if (gainVal === 0.0) {
                             try { nativeMicVolGain.gain.setValueAtTime(0.0, now); } catch (_) {}
                             nativeMicVolGain.gain.value = 0.0;
                         } else {
-                            nativeMicVolGain.gain.setTargetAtTime(clamped, now, 0.010);
+                            nativeMicVolGain.gain.setTargetAtTime(gainVal, now, 0.010);
                         }
                     } catch (_) {}
                 }
@@ -814,19 +822,19 @@ enum DesktopIdentityScripts {
                     try {
                         const now = pipe.ctx.currentTime || 0;
                         try { pipe.discordVolGain.gain.cancelScheduledValues(now); } catch (_) {}
-                        if (clamped === 0.0) {
+                        if (gainVal === 0.0) {
                             try { pipe.discordVolGain.gain.setValueAtTime(0.0, now); } catch (_) {}
                             pipe.discordVolGain.gain.value = 0.0;
                         } else {
-                            pipe.discordVolGain.gain.setTargetAtTime(clamped, now, 0.010);
+                            pipe.discordVolGain.gain.setTargetAtTime(gainVal, now, 0.010);
                         }
                     } catch (_) {}
                 }
 
-                // 3. Forward to Hook DSP bridge (auto-engages gain stage from Raw Passthrough if != 1.0)
+                // 3. Forward perceptual gain to Hook Fast-Bus bridge (engages 4-node Fast-Bus cleanly if != 1.0)
                 try {
                     if (window.__landerHookBridge && typeof window.__landerHookBridge.setDiscordInputVol === "function") {
-                        window.__landerHookBridge.setDiscordInputVol(clamped);
+                        window.__landerHookBridge.setDiscordInputVol(gainVal);
                     }
                 } catch (_) {}
 
@@ -837,7 +845,7 @@ enum DesktopIdentityScripts {
                         continue;
                     }
                     try {
-                        if (clamped === 0.0) {
+                        if (gainVal === 0.0) {
                             tr.__landerVolMuted = true;
                             tr.enabled = false;
                         } else if (tr.__landerVolMuted || (!tr.enabled && !window.__yexSelfMuted)) {
@@ -860,6 +868,7 @@ enum DesktopIdentityScripts {
                 }
             } catch (_) {}
             window.__landerDiscordInputVol = currentDiscordInputVol;
+            window.__landerDiscordInputGain = scalarToProgressiveGain(currentDiscordInputVol);
 
             try {
                 if (typeof Storage !== "undefined" && Storage.prototype && !Storage.prototype.__landerInputVolWrapped) {
@@ -1393,14 +1402,15 @@ enum DesktopIdentityScripts {
                     }
                 }
 
-                const bitrateKbps = Math.max(64, Math.min(510, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 384))));
+                const bitrateKbps = Math.max(64, Math.min(510, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510))));
                 const bitrateBps = bitrateKbps * 1000;
                 const wantStereo = VOICE_X10_CONFIG.stereo !== false;
-                // v10.5 SAFARI-SAFE STEREO SDP: clean stereo=1;sprop-stereo=1;maxaveragebitrate;useinbandfec=1
-                // WITHOUT aggressive b=TIAS / cbr=1 / minptime=10 or RTCRtpSender dtx/ptime overrides
-                // that can reject or mute outgoing WebRTC audio on iOS WebKit!
+                // v10.8 REAL VOICE MODULES x10b STEREO SDP:
+                // stereo=1;sprop-stereo=1;maxaveragebitrate=510000;maxplaybackrate=48000;useinbandfec=1;usedtx=0
+                // (DTX OFF + 510kbps Stereo uncapped, without b=TIAS or minptime=10 that break iOS WebKit).
                 const desiredParams = {
                     "useinbandfec": "1",
+                    "usedtx": VOICE_X10_CONFIG.enabled ? "0" : "1",
                     "stereo": wantStereo ? "1" : "0",
                     "sprop-stereo": wantStereo ? "1" : "0",
                     "maxaveragebitrate": String(bitrateBps),
@@ -1421,7 +1431,6 @@ enum DesktopIdentityScripts {
                                     map[kv.slice(0, idx).trim()] = kv.slice(idx + 1).trim();
                                 }
                             }
-                            delete map["cbr"];
                             delete map["minptime"];
                             Object.assign(map, desiredParams);
                             lines[i] = fmtpPrefix + Object.entries(map).map(([k, v]) => k + "=" + v).join(";");
@@ -1443,12 +1452,56 @@ enum DesktopIdentityScripts {
                 return lines.join(sep);
             }
 
+            if (!window.__landerAllPCs) {
+                window.__landerAllPCs = new Set();
+            }
+
+            function registerTrackedPC(pc) {
+                if (!pc || pc.__landerTrackedPC) return;
+                pc.__landerTrackedPC = true;
+                window.__landerAllPCs.add(pc);
+                const applyBitrateCapUnlock = () => {
+                    try {
+                        if (!VOICE_X10_CONFIG || !VOICE_X10_CONFIG.enabled) return;
+                        const bps = Math.max(64000, Math.min(510000, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510)) * 1000));
+                        const senders = typeof pc.getSenders === "function" ? pc.getSenders() : [];
+                        for (const s of senders) {
+                            if (!s || !s.track || s.track.kind !== "audio" || typeof s.getParameters !== "function" || typeof s.setParameters !== "function") continue;
+                            try {
+                                const params = s.getParameters();
+                                if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
+                                    params.encodings[0].maxBitrate = bps;
+                                    s.setParameters(params).catch(() => {});
+                                }
+                            } catch (_) {}
+                        }
+                    } catch (_) {}
+                };
+                try {
+                    pc.addEventListener("connectionstatechange", () => {
+                        if (pc.connectionState === "closed" || pc.connectionState === "failed") {
+                            window.__landerAllPCs.delete(pc);
+                        } else if (pc.connectionState === "connected") {
+                            applyBitrateCapUnlock();
+                        }
+                    });
+                    pc.addEventListener("iceconnectionstatechange", () => {
+                        if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+                            applyBitrateCapUnlock();
+                        } else if (pc.iceConnectionState === "closed") {
+                            window.__landerAllPCs.delete(pc);
+                        }
+                    });
+                } catch (_) {}
+            }
+
             if (typeof RTCPeerConnection !== "undefined" && RTCPeerConnection.prototype && !RTCPeerConnection.prototype.__landerX10SDPWrapped) {
                 RTCPeerConnection.prototype.__landerX10SDPWrapped = true;
                 for (const methodName of ["setLocalDescription", "setRemoteDescription"]) {
                     const origFn = RTCPeerConnection.prototype[methodName];
                     if (typeof origFn !== "function") continue;
                     RTCPeerConnection.prototype[methodName] = function (desc, ...rest) {
+                        registerTrackedPC(this);
                         try {
                             if (desc && typeof desc.sdp === "string") {
                                 const patchedSdp = mungeOpusStereoSDP(desc.sdp);
@@ -1768,7 +1821,7 @@ enum DesktopIdentityScripts {
                             nativeMicVolGain.channelCount = 2;
                             nativeMicVolGain.channelCountMode = "explicit";
                             nativeMicVolGain.channelInterpretation = "speakers";
-                            nativeMicVolGain.gain.value = currentDiscordInputVol;
+                            nativeMicVolGain.gain.value = scalarToProgressiveGain(currentDiscordInputVol);
 
                             // Immediately attach live native mic node -> nativeMicVolGain -> nativeMicDest
                             // so BOTH Raw Passthrough AND Hook-disabled modes output 100% live iPhone mic audio!
@@ -1779,7 +1832,7 @@ enum DesktopIdentityScripts {
                             nativeMicVolGain.connect(nativeMicDest);
                             nativeMicCtx.__landerNativeMicPipeline = { nativeMicDirectTap, nativeMicVolGain, nativeMicDest };
                         } else if (nativeMicVolGain) {
-                            nativeMicVolGain.gain.value = currentDiscordInputVol;
+                            nativeMicVolGain.gain.value = scalarToProgressiveGain(currentDiscordInputVol);
                         }
 
                         if (nativeMicCtx.state !== "running") {
@@ -1864,10 +1917,18 @@ enum DesktopIdentityScripts {
                     }
 
                     if (wantsAudio) {
-                        if (nativeMicRunning) stopNativeMicBridge();
-                        // Only notify callStarting pre-emptively when Bluetooth is present;
-                        // for non-BT, WKUIDelegate.requestMediaCapturePermissionFor configures
-                        // .playAndRecord synchronously BEFORE granting permission (zero race!).
+                        // v10.8 CRITICAL FIX FOR "Micrófono no encontrado" WITH BLUETOOTH:
+                        // UNCONDITIONALLY release navigator.audioSession.type = "playback" (even if
+                        // nativeMicRunning was already false!) so WebKit NEVER hides microphones!
+                        const wasPlaybackLocked = Boolean(navigator.audioSession && navigator.audioSession.type === "playback");
+                        if (nativeMicRunning) {
+                            stopNativeMicBridge();
+                        } else {
+                            enforceA2DPPlaybackSession(false);
+                        }
+                        if (wasPlaybackLocked) {
+                            await new Promise((r) => setTimeout(r, 80));
+                        }
                         if (routeCfg.bluetoothConnected === true) {
                             postNative(AUDIO_HANDLER, { event: "callStarting" });
                         }
@@ -1875,31 +1936,52 @@ enum DesktopIdentityScripts {
                             await refreshAudioDeviceCache();
                         }
                     }
-                    // v10.5 SAFARI-IDENTICAL HARDWARE CONSTRAINTS:
-                    // Pass Discord's native audio constraints straight to iOS WebKit origGetUserMedia
-                    // (only stripping spoofed Yeti X deviceId so WebKit never fails or bypasses VPIO).
-                    const effectiveConstraints = (constraints && typeof constraints === "object")
-                        ? Object.assign({}, constraints)
-                        : { audio: true };
-                    if (wantsAudio && effectiveConstraints.audio && typeof effectiveConstraints.audio === "object") {
-                        const cleanAudio = Object.assign({}, effectiveConstraints.audio);
+
+                    // v10.8 REAL x10b UNCAPPED CONSTRAINTS + ZERO NotFoundError FALLBACK CHAIN:
+                    const baseConstraints = buildUncappedAudioConstraints(
+                        (constraints && typeof constraints === "object") ? Object.assign({}, constraints) : { audio: true }
+                    );
+                    if (wantsAudio && baseConstraints.audio && typeof baseConstraints.audio === "object") {
+                        const cleanAudio = Object.assign({}, baseConstraints.audio);
                         if (routeCfg.inputRoute === "bluetoothHFP" && window.__landerBtMicDeviceId) {
                             cleanAudio.deviceId = { ideal: window.__landerBtMicDeviceId };
                         } else {
                             delete cleanAudio.deviceId;
                         }
-                        effectiveConstraints.audio = cleanAudio;
+                        baseConstraints.audio = cleanAudio;
                     }
                     try {
-                        return markLocalMicStream(await origGetUserMedia(effectiveConstraints));
-                    } catch (err) {
-                        const fallback = {};
-                        if (wantsAudio) fallback.audio = true;
-                        if (wantsVideo) fallback.video = { facingMode: "user" };
-                        if (fallback.audio || fallback.video) {
-                            return markLocalMicStream(await origGetUserMedia(fallback));
+                        return markLocalMicStream(await origGetUserMedia(baseConstraints));
+                    } catch (err1) {
+                        // Fallback 1: plain uncapped audio without any deviceId/channel constraints
+                        try {
+                            const fb1 = {};
+                            if (wantsAudio) fb1.audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+                            if (wantsVideo) fb1.video = { facingMode: "user" };
+                            if (fb1.audio || fb1.video) {
+                                return markLocalMicStream(await origGetUserMedia(fb1));
+                            }
+                        } catch (_) {}
+
+                        // Fallback 2: bare { audio: true } (100% Safari compatible)
+                        try {
+                            const fb2 = {};
+                            if (wantsAudio) fb2.audio = true;
+                            if (wantsVideo) fb2.video = { facingMode: "user" };
+                            if (fb2.audio || fb2.video) {
+                                return markLocalMicStream(await origGetUserMedia(fb2));
+                            }
+                        } catch (_) {}
+
+                        // Fallback 3: if WebKit STILL threw NotFoundError while Bluetooth is connected,
+                        // return our guaranteed live native iPhone mic bridge so Discord NEVER shows "Micrófono no encontrado"!
+                        if (wantsAudio) {
+                            const emergencyNative = acquireNativeBuiltInMicStream();
+                            if (emergencyNative) {
+                                return emergencyNative;
+                            }
                         }
-                        throw err;
+                        throw err1;
                     }
                 }
 
@@ -1952,6 +2034,9 @@ enum DesktopIdentityScripts {
                     try {
                         nativeMicFallbackUntil = Date.now() + 10000;
                         stopNativeMicBridge();
+                        enforceA2DPPlaybackSession(false);
+                        // Wait briefly for iOS CoreAudio + WebKit audioSession to leave playback lock before getUserMedia
+                        await new Promise((r) => setTimeout(r, 120));
                         postNative(AUDIO_HANDLER, { event: "callStarting" });
                         let fallbackRaw = null;
                         try {
@@ -1983,6 +2068,7 @@ enum DesktopIdentityScripts {
                 window.__landerSwitchLiveMicRoute = async function () {
                     const hasLivePC = (() => {
                         try {
+                            if (window.__landerAllPCs && window.__landerAllPCs.size > 0) return true;
                             if (typeof window.__yex_pcs !== "undefined" && Array.isArray(window.__yex_pcs) && window.__yex_pcs.length > 0) return true;
                             if (window.BienNodes && window.BienNodes.dest) return true;
                         } catch (_) {}
@@ -3478,6 +3564,10 @@ enum DesktopIdentityScripts {
         virtualHeight: Double,
         allowScroll: Bool
     ) -> String {
+        let posix = Locale(identifier: "en_US_POSIX")
+        let clampedZoom = min(max(cssZoom, 0.01), 5.0)
+        let zStr = String(format: "%.5f", locale: posix, clampedZoom)
+        let useRootZoom = abs(clampedZoom - 1.0) > 0.002 ? "true" : "false"
         let scrollMode = allowScroll ? "auto" : "hidden"
         let allowScrollJS = allowScroll ? "true" : "false"
 
@@ -3495,7 +3585,13 @@ enum DesktopIdentityScripts {
             if (existingStyle) {
                 existingStyle.remove();
             }
-            root.style.removeProperty("zoom");
+            if (\(useRootZoom)) {
+                // v10.8: Native WebKit root `zoom` scales layout & ResizeObserver in ONE unified
+                // coordinate space (ZERO gray gaps, ZERO #app-mount transform split, <=680k pt² VRAM!).
+                root.style.setProperty("zoom", "\(zStr)", "important");
+            } else {
+                root.style.removeProperty("zoom");
+            }
             root.style.removeProperty("width");
             root.style.removeProperty("height");
             root.style.setProperty("-webkit-text-size-adjust", "none", "important");

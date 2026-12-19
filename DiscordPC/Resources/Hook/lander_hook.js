@@ -482,11 +482,18 @@ _needsFullDSP:function(){
 },
 _dspEngaged:false,
 _swapActiveSendersTrack:function(nt){
-  if(!nt||typeof NET!=='object'||!NET||!Array.isArray(NET.pcs))return;
+  if(!nt)return;
   try{nt.enabled=true;}catch(_){}
-  NET.pcs.forEach(function(pc){
+  var pcs=[];
+  if(typeof NET==='object'&&NET&&Array.isArray(NET.pcs)){
+    NET.pcs.forEach(function(p){if(p&&pcs.indexOf(p)===-1)pcs.push(p);});
+  }
+  if(window.__landerAllPCs&&typeof window.__landerAllPCs.forEach==='function'){
+    window.__landerAllPCs.forEach(function(p){if(p&&pcs.indexOf(p)===-1)pcs.push(p);});
+  }
+  pcs.forEach(function(pc){
     try{
-      if(!pc)return;
+      if(!pc||pc.connectionState==='closed'||pc.signalingState==='closed')return;
       var swapped=new Set();
       if(typeof pc.getSenders==='function'){
         pc.getSenders().forEach(function(s){
@@ -513,6 +520,58 @@ _swapActiveSendersTrack:function(nt){
       }
     }catch(_){}
   });
+},
+_makeX10Curve:function(overdrive,gain){
+  var n=1024,c=new Float32Array(n);
+  var drive=overdrive?Math.max(2.0,Math.min(18.0,gain*1.45)):Math.max(1.0,Math.min(8.0,gain*0.85));
+  for(var i=0;i<n;i++){
+    var x=(i*2)/(n-1)-1;
+    if(overdrive&&gain>=2.5){
+      var v=x*drive;
+      c[i]=Math.max(-0.992,Math.min(0.992,v));
+    }else{
+      c[i]=Math.tanh(x*drive);
+    }
+  }
+  return c;
+},
+_applyX10ToFastBus:function(){
+  try{
+    if(!this._isFastBus||!this.engineCtx)return;
+    var cfg=window.__landerVoiceX10Config||{};
+    var x10On=Boolean(cfg.enabled);
+    var g=x10On?Math.max(1.0,Math.min(10.0,Number(cfg.gain)||1.0)):1.0;
+    var od=x10On&&(Boolean(cfg.overdrive)||g>=2.5);
+    var t0=this.engineCtx.currentTime||0;
+    if(this.x10FastGain){
+      var targetG=(P&&P.micMutedManual)?0:g;
+      try{this.x10FastGain.gain.cancelScheduledValues(t0);}catch(_){}
+      this.x10FastGain.gain.setTargetAtTime(targetG,t0,0.012);
+    }
+    if(this.x10FastShaper){
+      this.x10FastShaper.curve=(od&&g>1.05)?this._makeX10Curve(Boolean(cfg.overdrive),g):null;
+    }
+  }catch(_){}
+},
+_engageFastBusFromRaw:function(){
+  var self=this;
+  if(this._upgradingDSP&&this._upgradePromise)return this._upgradePromise;
+  if(!this._rawStream)return Promise.resolve(null);
+  var raw=this._rawStream;
+  var liveRaw=raw.active&&raw.getAudioTracks&&raw.getAudioTracks().some(function(t){return t.readyState==='live';});
+  if(!liveRaw)return Promise.resolve(null);
+  this._upgradingDSP=true;
+  this._dspEngaged=true;
+  this._upgradePromise=this.build(raw,false).then(function(newStream){
+    self._upgradingDSP=false;
+    self._upgradePromise=null;
+    self.processedStream=newStream;
+    if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(newStream,false);}catch(_){}}
+    var nt=newStream&&newStream.getAudioTracks&&newStream.getAudioTracks()[0];
+    self._swapActiveSendersTrack(nt);
+    return newStream;
+  }).catch(function(){self._upgradingDSP=false;self._upgradePromise=null;return null;});
+  return this._upgradePromise;
 },
 _engageDSPFromRaw:function(){
   var self=this;
@@ -584,7 +643,9 @@ build:function(stream,forceFull){
   };
   if(ctx.state!=='running'){ctx.resume().catch(function(){});}
 
-  // v10.4 LEAN 3-NODE FAST-BUS (ZERO AudioWorklets, ZERO Convolver, ZERO HRTF, <1 MB RAM, 0.4% CPU!)
+  // v10.8 LEAN REAL x10b + PROGRESSIVE VOLUME FAST-BUS (ZERO AudioWorklets, ZERO Convolver, <1 MB RAM!)
+  // Implements genuine Windows discord_voice x10b behavior: 1x-10x uncapped gain, hard-clip/tanh overdrive,
+  // dual-channel stereo output, and true progressive 0%-200% Discord Input Volume scaling.
   if(!forceFull&&!this._needsFullDSP()){
     this._isFastBus=true;
     var fSource=(stream&&stream.__landerIsNativeMicStream&&typeof window.__landerCreateNativeMicNode==='function')
@@ -593,21 +654,41 @@ build:function(stream,forceFull){
     if(stream&&stream.__landerIsNativeMicStream&&fSource){try{fSource.mediaStream=stream;}catch(_){}}
     var fGain=ctx.createGain();
     try{fGain.channelCount=2;fGain.channelCountMode='explicit';fGain.channelInterpretation='speakers';}catch(_){}
-    var _x10g=(window.__landerVoiceX10Config&&window.__landerVoiceX10Config.enabled)?Math.max(1.0,Math.min(10.0,Number(window.__landerVoiceX10Config.gain)||1.0)):1.0;
+    var xCfg=window.__landerVoiceX10Config||{};
+    var _x10On=Boolean(xCfg.enabled);
+    var _x10g=_x10On?Math.max(1.0,Math.min(10.0,Number(xCfg.gain)||1.0)):1.0;
     fGain.gain.value=(P&&P.micMutedManual)?0:_x10g;
+    var fShaper=ctx.createWaveShaper();
+    fShaper.oversample='none';
+    fShaper.curve=(_x10On&&(Boolean(xCfg.overdrive)||_x10g>=2.5)&&_x10g>1.05)?self._makeX10Curve(Boolean(xCfg.overdrive),_x10g):null;
     var fVol=ctx.createGain();
     try{fVol.channelCount=2;fVol.channelCountMode='explicit';fVol.channelInterpretation='speakers';}catch(_){}
-    fVol.gain.value=(typeof window.__landerDiscordInputVol==='number'&&isFinite(window.__landerDiscordInputVol))?Math.max(0,Math.min(2.0,window.__landerDiscordInputVol)):1.0;
+    var initVol=(typeof window.__landerDiscordInputGain==='number'&&isFinite(window.__landerDiscordInputGain))
+      ?window.__landerDiscordInputGain
+      :((typeof window.__landerDiscordInputVol==='number'&&isFinite(window.__landerDiscordInputVol))?window.__landerDiscordInputVol:1.0);
+    fVol.gain.value=Math.max(0,Math.min(2.0,initVol));
     var fDest=ctx.createMediaStreamDestination();
     try{fDest.channelCount=2;fDest.channelCountMode='explicit';fDest.channelInterpretation='speakers';}catch(_){}
     var fAnchor=ctx.createGain();fAnchor.gain.value=1e-8;
     var fProbe=ctx.createAnalyser();fProbe.fftSize=256;
     fSource.connect(fGain);
-    fGain.connect(fVol);
-    fVol.connect(fDest);
+    fGain.connect(fShaper);
+    fShaper.connect(fVol);
+    if((!xCfg.enabled||xCfg.stereo!==false)&&typeof ctx.createChannelMerger==='function'){
+      var fMerger=ctx.createChannelMerger(2);
+      fVol.connect(fMerger,0,0);
+      fVol.connect(fMerger,0,1);
+      fMerger.connect(fDest);
+      self._fastMerger=fMerger;
+    }else{
+      fVol.connect(fDest);
+      self._fastMerger=null;
+    }
     fVol.connect(fProbe);
     fVol.connect(fAnchor);
     fAnchor.connect(ctx.destination);
+    self.x10FastGain=fGain;
+    self.x10FastShaper=fShaper;
     self.discordInputVolGain=fVol;
     self._pullAnchor=fAnchor;
     self._rawProbe=fProbe;
@@ -616,7 +697,7 @@ build:function(stream,forceFull){
     self.finalGain=fVol;
     self._directBypassActive=false;
     self._directBypassGain=null;
-    window.BienNodes={source:fSource,micSourceGain:fGain,dest:fDest,n_gain:fGain,n_out:fGain,n_mic_gain:fGain,_isFastBus:true};
+    window.BienNodes={source:fSource,micSourceGain:fGain,shaper:fShaper,dest:fDest,n_gain:fGain,n_out:fGain,n_mic_gain:fGain,_isFastBus:true};
     P.micMuted=false;self._lastMuteState=false;
     self.processedStream=fDest.stream;
     try{self.processedStream.__landerIsLocalMic=true;}catch(_){}
@@ -1527,10 +1608,13 @@ var rCfg=window.__landerAudioRouteConfig||{};var wantNativeBT=Boolean(rCfg.bluet
 }
 return nativeGUM(constraints).catch(function(){return nativeGUM({audio:true});}).then(function(raw){
   var isNativeBT=Boolean(raw&&raw.__landerIsNativeMicStream);
-  var needPipeline=wantDSP||isNativeBT;
-  // v10.5 RAW HARDWARE DIRECT PASSTHROUGH (fixes WebKit #247824 silence & Error 3002 on real iOS!):
-  // When Hook DSP is idle and NOT using Bluetooth A2DP Split, return the untouched hardware
-  // MediaStream directly to Discord with ZERO AudioContext and ZERO MediaStreamAudioDestinationNode!
+  var curGain=(typeof window.__landerDiscordInputGain==='number'&&isFinite(window.__landerDiscordInputGain))?window.__landerDiscordInputGain:1.0;
+  var xCfg=window.__landerVoiceX10Config||{};
+  var wantX10Boost=Boolean(xCfg.enabled&&(Number(xCfg.gain||1.0)>1.02||xCfg.overdrive));
+  var wantVolScale=Math.abs(curGain-1.0)>0.015;
+  var needPipeline=wantDSP||isNativeBT||wantX10Boost||wantVolScale;
+  // v10.8: Raw Hardware Passthrough ONLY when idle at 100% volume & x1.0 gain without BT split.
+  // Any Input Volume != 100% or Voice x10b boost/overdrive engages the 4-node Fast-Bus instantly!
   if(!needPipeline){
     C._dspEngaged=false;
     C._isFastBus=false;
@@ -1942,7 +2026,14 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
               P.opusDTX=false;
               P.opusComplexity=10;
             }
-            if(typeof C==="object"&&C&&typeof C.update==="function"){
+          }
+          if(typeof C==="object"&&C){
+            var xBoostOn=Boolean(cfg.enabled&&(Number(cfg.gain||1.0)>1.02||cfg.overdrive));
+            if(xBoostOn&&!C._dspEngaged&&C._rawStream){
+              C._engageFastBusFromRaw();
+            }else if(C._isFastBus){
+              C._applyX10ToFastBus();
+            }else if(typeof C.update==="function"){
               C.update();
             }
           }
@@ -1952,11 +2043,12 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
         try{
           var v=Math.max(0,Math.min(2.0,Number(vol)));
           if(!isFinite(v))v=1.0;
-          if(v<=0.004)v=0;
-          window.__landerDiscordInputVol=v;
+          if(v<=0.002)v=0;
+          window.__landerDiscordInputGain=v;
           if(typeof C==="object"&&C){
-            if(!C._dspEngaged&&Math.abs(v-1.0)>0.03&&C._rawStream){
-              C._engageDSPFromRaw();
+            if(!C._dspEngaged&&Math.abs(v-1.0)>0.015&&C._rawStream){
+              // v10.8: Engage lightweight 4-node Fast-Bus (ZERO AudioWorklets!) so 1%-200% volume is 100% progressive & instant!
+              C._engageFastBusFromRaw();
             }
             if(C.discordInputVolGain&&C.engineCtx){
               var t0=C.engineCtx.currentTime||0;

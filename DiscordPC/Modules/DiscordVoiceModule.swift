@@ -199,6 +199,56 @@ final class DiscordVoiceModule: ObservableObject {
         syncRegistryStatus()
     }
 
+    /// Called exclusively when WKUIDelegate grants WebKit's own `origGetUserMedia` permission.
+    /// Ensures Bluetooth HFP (`.allowBluetooth`) is available whenever Bluetooth is connected
+    /// so WebKit GPUProcess NEVER rejects `getUserMedia` with `NotFoundError` ("Micrófono no encontrado").
+    func prepareAndBeginCallAudioForWebKit(mode: CallAudioMode, speakerPreferred: Bool) {
+        if isMicTestActive {
+            stopMicLevelTest()
+        }
+        if nativeMicActive && isCallActive {
+            syncRegistryStatus()
+            return
+        }
+        let session = AVAudioSession.sharedInstance()
+        let prefs = DiscordPreferences.shared
+        activeMode = mode
+        activeSpeakerPreferred = speakerPreferred
+        isCallActive = true
+
+        let btPresent = hasBluetoothAvailable(session: session)
+        if btPresent {
+            isApplyingSession = true
+            lastRouteReassertAt = CFAbsoluteTimeGetCurrent()
+            defer { isApplyingSession = false }
+            let options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
+            do {
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+                if prefs.audioInputRoute == .bluetoothHFP,
+                   let hfpMic = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
+                    try? session.setPreferredInput(hfpMic)
+                } else {
+                    try? session.setPreferredInput(nil)
+                }
+                try session.setActive(true, options: [])
+                hasActivatedSession = true
+            } catch {
+                // Allow WebKit to claim CoreAudio cleanly on transient errors.
+            }
+            refreshActiveRouteName()
+            syncRegistryStatus()
+            return
+        }
+
+        if !shouldManageCustomAVAudioSession(session: session, prefs: prefs) {
+            refreshActiveRouteName()
+            syncRegistryStatus()
+            return
+        }
+        applyCallSession(mode: mode, speakerPreferred: speakerPreferred, allowForceCycle: false)
+        syncRegistryStatus()
+    }
+
     func beginCallAudio(mode: CallAudioMode, speakerPreferred: Bool) {
         if isMicTestActive {
             stopMicLevelTest()
@@ -1177,13 +1227,14 @@ final class DiscordVoiceModule: ObservableObject {
         let inputNode = engine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.channelCount > 0, hwFormat.sampleRate > 0 else {
-            if nativeMicRetryCount < 1 && isCallActive {
+            if nativeMicRetryCount < 3 && isCallActive {
                 nativeMicRetryCount += 1
-                scheduleNativeMicRestart(delayNs: 220_000_000)
+                scheduleNativeMicRestart(delayNs: 180_000_000)
                 return
             }
             nativeMicActive = false
             nativeMicRetryCount = 0
+            prepareWebKitFallbackAudioSession()
             onNativeMicFailed?()
             return
         }
@@ -1239,8 +1290,8 @@ final class DiscordVoiceModule: ObservableObject {
             refreshActiveRouteName()
             syncRegistryStatus()
 
-            // 1.8s hardware tap health watchdog: retry once on transient iOS CoreAudio hiccup
-            // without falling back to HFP SCO; only notify failure if retry also delivers 0 packets.
+            // 1.8s hardware tap health watchdog: retry up to 2 times on transient iOS CoreAudio hiccup
+            // without falling back to HFP SCO; only notify failure if retries also deliver 0 packets.
             nativeMicHealthTask?.cancel()
             nativeMicHealthTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_800_000_000)
@@ -1248,12 +1299,13 @@ final class DiscordVoiceModule: ObservableObject {
                 let running = self.nativeMicEngine?.isRunning ?? false
                 if running && counter.value() > 0 {
                     self.nativeMicRetryCount = 0
-                } else if self.nativeMicRetryCount < 1 {
+                } else if self.nativeMicRetryCount < 2 {
                     self.nativeMicRetryCount += 1
                     self.scheduleNativeMicRestart(delayNs: 180_000_000)
                 } else {
                     self.stopNativeMicCapture(keepCallActive: true)
                     self.nativeMicRetryCount = 0
+                    self.prepareWebKitFallbackAudioSession()
                     self.onNativeMicFailed?()
                 }
             }
@@ -1267,14 +1319,32 @@ final class DiscordVoiceModule: ObservableObject {
             nativeMicActive = false
             nativeMicPacketsSent = 0
             nativeMicInputLevelDB = -80.0
-            if nativeMicRetryCount < 1 && isCallActive {
+            if nativeMicRetryCount < 2 && isCallActive {
                 nativeMicRetryCount += 1
-                scheduleNativeMicRestart(delayNs: 250_000_000)
+                scheduleNativeMicRestart(delayNs: 220_000_000)
             } else {
                 nativeMicRetryCount = 0
+                prepareWebKitFallbackAudioSession()
                 onNativeMicFailed?()
             }
         }
+    }
+
+    private func prepareWebKitFallbackAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        isApplyingSession = true
+        lastRouteReassertAt = CFAbsoluteTimeGetCurrent()
+        defer { isApplyingSession = false }
+        do {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+            try? session.setPreferredInput(nil)
+            try? session.overrideOutputAudioPort(.none)
+            try session.setActive(true, options: [])
+            hasActivatedSession = true
+        } catch {
+            // Best-effort fallback session before WebKit getUserMedia runs.
+        }
+        refreshActiveRouteName()
     }
 
     private nonisolated static func installNativeMicTap(

@@ -288,7 +288,7 @@ final class DiscordUpdaterModule: ObservableObject {
 
         return WKUserScript(
             source: guardedHook,
-            injectionTime: .atDocumentEnd,
+            injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
     }

@@ -260,6 +260,8 @@ final class DiscordPreferences: ObservableObject {
         static let releaseChannel = "v7.releaseChannel"
         static let scaleMode = "v7.scaleMode"
         static let customZoom = "v7.customZoom"
+        static let customZoomHeight = "v108.customZoomHeight"
+        static let lockZoomAspect = "v108.lockZoomAspect"
         static let orientationMode = "v7.orientationMode"
         static let fullDesktopNativeShim = "v7.fullDesktopNativeShim"
         static let equicordEnabled = "v7.equicordEnabled"
@@ -320,6 +322,23 @@ final class DiscordPreferences: ObservableObject {
                 return
             }
             defaults.set(clamped, forKey: Keys.customZoom)
+        }
+    }
+
+    @Published var customZoomHeight: Double {
+        didSet {
+            let clamped = min(max(customZoomHeight, 0.01), 5.00)
+            if abs(clamped - customZoomHeight) > 0.0001 {
+                customZoomHeight = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.customZoomHeight)
+        }
+    }
+
+    @Published var lockZoomAspect: Bool {
+        didSet {
+            defaults.set(lockZoomAspect, forKey: Keys.lockZoomAspect)
         }
     }
 
@@ -605,6 +624,8 @@ final class DiscordPreferences: ObservableObject {
         let parsedScale = ScaleMode(rawValue: savedScale) ?? .auto
         let savedZoom = defaults.object(forKey: Keys.customZoom) as? Double ?? 0.65
         let clampedZoom = min(max(savedZoom, 0.01), 5.00)
+        let savedZoomH = defaults.object(forKey: Keys.customZoomHeight) as? Double ?? clampedZoom
+        let clampedZoomH = min(max(savedZoomH, 0.01), 5.00)
 
         if needsV107Migration && !needsV9Migration && parsedScale == .custom && clampedZoom < 0.45 {
             self.scaleMode = .auto
@@ -613,6 +634,8 @@ final class DiscordPreferences: ObservableObject {
             self.scaleMode = parsedScale
         }
         self.customZoom = clampedZoom
+        self.customZoomHeight = clampedZoomH
+        self.lockZoomAspect = defaults.object(forKey: Keys.lockZoomAspect) as? Bool ?? false
 
         let savedOrientation = defaults.string(forKey: Keys.orientationMode) ?? OrientationMode.auto.rawValue
         self.orientationMode = OrientationMode(rawValue: savedOrientation) ?? .auto
@@ -770,10 +793,22 @@ final class DiscordPreferences: ObservableObject {
         NotificationCenter.default.post(name: .discordAudioRouteDidChange, object: nil)
     }
 
+    func applyBluetoothHFPPreset() {
+        let prevBatch = isBatchUpdatingAudioRoute
+        isBatchUpdatingAudioRoute = true
+        audioOutputRoute = .auto
+        audioInputRoute = .bluetoothHFP
+        isBatchUpdatingAudioRoute = prevBatch
+        DiscordVoiceModule.shared.applyCurrentRoutePreferences()
+        NotificationCenter.default.post(name: .discordAudioRouteDidChange, object: nil)
+    }
+
     func resetDefaults() {
         releaseChannel = .stable
         scaleMode = .auto
         customZoom = 0.65
+        customZoomHeight = 0.65
+        lockZoomAspect = false
         respectHorizontalSafeArea = false
         orientationMode = .auto
         fullDesktopNativeShim = true

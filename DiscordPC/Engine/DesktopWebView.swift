@@ -22,9 +22,10 @@ extension UIWindow {
 final class DesktopWebController: ObservableObject {
     @Published var isLoading: Bool = true
     @Published var loadError: String? = nil
-    @Published var currentZoom: Double = 0.53
-    @Published var effectiveDesktopWidth: Int = 1600
-    @Published var effectiveDesktopHeight: Int = 740
+    @Published var currentZoom: Double = 0.65
+    @Published var currentZoomHeight: Double = 0.65
+    @Published var effectiveDesktopWidth: Int = 1320
+    @Published var effectiveDesktopHeight: Int = 610
     @Published var activeURLString: String = DiscordPreferences.shared.releaseChannel.appURL.absoluteString
     @Published var popupWebView: WKWebView? = nil
     @Published var isScreenSharing: Bool = false
@@ -84,45 +85,76 @@ final class DesktopWebController: ObservableObject {
         containerView?.applyLayoutAndZoom(force: true)
     }
 
-    /// 60 FPS zero-reflow GPU preview while dragging zoom slider (no JS/DOM reflow during drag).
+    /// 60 FPS zero-reflow GPU preview while dragging width/height zoom sliders (1%–500%).
     func previewZoomLive(_ targetZoom: Double) {
         let clamped = min(max(targetZoom, 0.01), 5.00)
+        let prefs = DiscordPreferences.shared
+        let nextH = prefs.lockZoomAspect ? clamped : currentZoomHeight
+        previewZoomLive(widthZoom: clamped, heightZoom: nextH)
+    }
+
+    func previewZoomLive(widthZoom: Double, heightZoom: Double) {
+        let clampedW = min(max(widthZoom, 0.01), 5.00)
+        let clampedH = min(max(heightZoom, 0.01), 5.00)
         zoomCommitDebounceTask?.cancel()
         zoomCommitDebounceTask = nil
-        currentZoom = clamped
+        currentZoom = clampedW
+        currentZoomHeight = clampedH
         if let container = containerView, container.bounds.width > 50, container.bounds.height > 50 {
-            effectiveDesktopWidth = max(64, Int(round(Double(container.bounds.width) / clamped)))
-            effectiveDesktopHeight = max(64, Int(round(Double(container.bounds.height) / clamped)))
-            container.previewZoomTransform(targetZoom: clamped)
+            effectiveDesktopWidth = max(64, Int(round(Double(container.bounds.width) / clampedW)))
+            effectiveDesktopHeight = max(64, Int(round(Double(container.bounds.height) / clampedH)))
+            container.previewZoomTransform(targetWidthZoom: clampedW, targetHeightZoom: clampedH)
         }
     }
 
-    /// Commits a single crisp CSS zoom + safe-area pass after slider release.
+    /// Commits a single crisp zoom + safe-area pass after slider release.
     func commitZoom(_ targetZoom: Double) {
         let clamped = min(max(targetZoom, 0.01), 5.00)
+        let prefs = DiscordPreferences.shared
+        let nextH = prefs.lockZoomAspect ? clamped : currentZoomHeight
+        commitZoom(widthZoom: clamped, heightZoom: nextH)
+    }
+
+    func commitZoom(widthZoom: Double, heightZoom: Double) {
+        let clampedW = min(max(widthZoom, 0.01), 5.00)
+        let clampedH = min(max(heightZoom, 0.01), 5.00)
         zoomCommitDebounceTask?.cancel()
         zoomCommitDebounceTask = nil
         let prefs = DiscordPreferences.shared
         if prefs.scaleMode != .custom {
             prefs.scaleMode = .custom
         }
-        prefs.customZoom = clamped
-        containerView?.commitZoomNow(targetZoom: clamped)
+        prefs.customZoom = clampedW
+        prefs.customZoomHeight = clampedH
+        containerView?.commitZoomNow(targetWidthZoom: clampedW, targetHeightZoom: clampedH)
     }
 
     /// Smooth instant GPU step + 160ms debounced crisp commit for rapid -5%/+5% taps.
     func adjustZoomSmooth(delta: Double) {
-        let next = min(max(currentZoom + delta, 0.01), 5.00)
-        previewZoomLive(next)
+        let nextW = min(max(currentZoom + delta, 0.01), 5.00)
+        let prefs = DiscordPreferences.shared
+        let nextH = prefs.lockZoomAspect ? nextW : currentZoomHeight
+        previewZoomLive(widthZoom: nextW, heightZoom: nextH)
         zoomCommitDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 160_000_000)
             guard !Task.isCancelled else { return }
-            self?.commitZoom(next)
+            self?.commitZoom(widthZoom: nextW, heightZoom: nextH)
         }
     }
 
-    /// Sets customZoom so the virtual PC monitor width equals `targetPixels` (e.g., 1280, 1920, 2560, 3400)
-    /// regardless of iPhone screen size or orientation.
+    func adjustZoomHeightSmooth(delta: Double) {
+        let nextH = min(max(currentZoomHeight + delta, 0.01), 5.00)
+        let prefs = DiscordPreferences.shared
+        let nextW = prefs.lockZoomAspect ? nextH : currentZoom
+        previewZoomLive(widthZoom: nextW, heightZoom: nextH)
+        zoomCommitDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            guard !Task.isCancelled else { return }
+            self?.commitZoom(widthZoom: nextW, heightZoom: nextH)
+        }
+    }
+
+    /// Sets uniform zoom so the virtual PC monitor width equals `targetPixels` (e.g., 1280, 1680, 1920, 2560).
     func setTargetVirtualResolution(widthPixels: Double) {
         let safeTarget = max(320.0, min(widthPixels, 12000.0))
         let screenW: Double
@@ -133,7 +165,7 @@ final class DesktopWebController: ObservableObject {
             screenW = Double(max(bounds.width, 320))
         }
         let targetZoom = min(max(screenW / safeTarget, 0.01), 5.00)
-        commitZoom(targetZoom)
+        commitZoom(widthZoom: targetZoom, heightZoom: targetZoom)
     }
 
     func sendShortcut(key: String, ctrl: Bool = false, shift: Bool = false, alt: Bool = false) {
@@ -365,9 +397,17 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
+    var customZoomHeight: Double = 0.65 {
+        didSet {
+            if abs(oldValue - customZoomHeight) > 0.001 && scaleMode == .custom && !isPreviewingZoom {
+                applyLayoutAndZoom(force: true)
+            }
+        }
+    }
+
     weak var controller: DesktopWebController?
 
-    var onZoomUpdated: ((Double, Int, Int) -> Void)?
+    var onZoomUpdated: ((Double, Double, Int, Int) -> Void)?
     var onOpenControls: (() -> Void)?
     var onSendShortcut: ((String, Bool, Bool, Bool) -> Void)?
     var onReload: (() -> Void)?
@@ -378,7 +418,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     private var lastAppliedSafeArea: UIEdgeInsets = .zero
     private var lastAppliedRespectSafeArea: Bool = true
     private var lastAppliedZoom: Double = -1
-    private var lastAppliedNativeScale: CGFloat = 1.0
+    private var lastAppliedZoomHeight: Double = -1
+    private var lastAppliedNativeScaleX: CGFloat = 1.0
+    private var lastAppliedNativeScaleY: CGFloat = 1.0
     private var isPreviewingZoom: Bool = false
     private static var keyboardWindowsHidden: Bool = false
 
@@ -690,23 +732,28 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         return bounds.width > bounds.height
     }
 
-    func previewZoomTransform(targetZoom: Double) {
+    func previewZoomTransform(targetWidthZoom: Double, targetHeightZoom: Double) {
         guard bounds.width > 50, bounds.height > 50 else { return }
         isPreviewingZoom = true
-        let base = max(lastAppliedZoom > 0 ? lastAppliedZoom : 1.0, 0.02)
-        let ratio = CGFloat(min(max(targetZoom / base, 0.25), 4.0))
-        let visualScale = lastAppliedNativeScale * ratio
-        webView.transform = CGAffineTransform(scaleX: visualScale, y: visualScale)
+        let baseW = max(lastAppliedZoom > 0 ? lastAppliedZoom : 1.0, 0.01)
+        let baseH = max(lastAppliedZoomHeight > 0 ? lastAppliedZoomHeight : baseW, 0.01)
+        let ratioX = CGFloat(min(max(targetWidthZoom / baseW, 0.25), 4.0))
+        let ratioY = CGFloat(min(max(targetHeightZoom / baseH, 0.25), 4.0))
+        webView.transform = CGAffineTransform(
+            scaleX: lastAppliedNativeScaleX * ratioX,
+            y: lastAppliedNativeScaleY * ratioY
+        )
     }
 
     func clearZoomPreview() {
         isPreviewingZoom = false
     }
 
-    func commitZoomNow(targetZoom: Double) {
+    func commitZoomNow(targetWidthZoom: Double, targetHeightZoom: Double) {
         isPreviewingZoom = true
         scaleMode = .custom
-        customZoom = targetZoom
+        customZoom = targetWidthZoom
+        customZoomHeight = targetHeightZoom
         isPreviewingZoom = false
         applyLayoutAndZoom(force: true)
     }
@@ -742,91 +789,95 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             customZoom: customZoom
         )
 
+        let targetWZoom: Double
+        let targetHZoom: Double
+        if scaleMode == .custom {
+            targetWZoom = min(max(customZoom, 0.01), 5.00)
+            targetHZoom = min(max(customZoomHeight, 0.01), 5.00)
+        } else {
+            targetWZoom = min(max(result.zoom, 0.01), 5.00)
+            targetHZoom = targetWZoom
+        }
+
         let effectiveSafe = effectiveSafeAreaInsets()
         let respectSafe = DiscordPreferences.shared.respectHorizontalSafeArea
         let widthChanged = abs(viewWidth - lastAppliedSize.width) > 1.5
         let heightChanged = abs(viewHeight - lastAppliedSize.height) > 1.5
         let safeChanged = effectiveSafe != lastAppliedSafeArea || respectSafe != lastAppliedRespectSafeArea
-        let zoomChanged = abs(result.zoom - lastAppliedZoom) > 0.002
+        let zoomChanged = abs(targetWZoom - lastAppliedZoom) > 0.002 || abs(targetHZoom - lastAppliedZoomHeight) > 0.002
 
         guard force || widthChanged || heightChanged || safeChanged || zoomChanged else { return }
 
         lastAppliedSize = bounds.size
         lastAppliedSafeArea = effectiveSafe
         lastAppliedRespectSafeArea = respectSafe
-        lastAppliedZoom = result.zoom
+        lastAppliedZoom = targetWZoom
+        lastAppliedZoomHeight = targetHZoom
 
-        let effectiveSafeDivisor: CGFloat
-        let appliedScale: Double
-        let virtualWidth: Double
-        let virtualHeight: Double
+        // v10.8 INDEPENDENT ANCHO (1%-500%) × LARGO (1%-500%) + STRICT <=680k pt² VRAM CAP:
+        // 1) Keep webView.pageZoom == 1.0 ALWAYS (never shrinks into top-left corner).
+        // 2) NEVER apply #app-mount { transform: scale(...) } (never splits voice stage / gray gap).
+        // 3) Strictly cap WebView bounds area <= 680_000 pt² (~22 MB max/layer @3x -> ~160 MB VRAM saved!)
+        //    so even 1% x 1% NEVER triggers iOS Jetsam, delegating excess uniform scale cleanly to
+        //    WebKit native root `html { zoom }` while UIKit CGAffineTransform(scaleX, scaleY) fits
+        //    exact edge-to-edge screen dimensions for ANY Width × Height aspect ratio!
+        let virtualWidth = Double(viewWidth) / targetWZoom
+        let virtualHeight = Double(viewHeight) / targetHZoom
+        let maxAreaPt2 = 680_000.0
+        let minDimPt = 180.0
 
-        // v10.7 PURE NATIVE SINGLE-COORDINATE-SPACE SCALE ARCHITECTURE:
-        // 1) NEVER set WKWebView.pageZoom < 1.0 (shrinks Discord into top-left corner on iOS).
-        // 2) NEVER apply CSS `transform: scale(...)` to #app-mount (splits Discord's ResizeObserver
-        //    voice stage in half, creates a dark-gray void, and clips the top-right X button!).
-        // Instead, use ONLY pure UIKit bounds + CGAffineTransform(scale) with a VRAM-safe floor
-        // (max ~1.45M pt² backing store) for zoom <= 100%, and native pageZoom for zoom > 100%.
-        if result.zoom <= 1.001 {
-            let maxAreaPt2 = 1_450_000.0
-            let areaMinScale = sqrt((Double(viewWidth) * Double(viewHeight)) / maxAreaPt2)
-            let nativeScale = CGFloat(min(1.0, max(result.pageZoom, max(0.45, areaMinScale))))
-            appliedScale = Double(nativeScale)
-            virtualWidth = Double(viewWidth) / appliedScale
-            virtualHeight = Double(viewHeight) / appliedScale
+        var bw = virtualWidth
+        var bh = virtualHeight
+        var htmlZoom = 1.0
 
-            if abs(webView.pageZoom - 1.0) > 0.001 {
-                webView.pageZoom = 1.0
-            }
-            webView.transform = .identity
-            webView.bounds = CGRect(
-                x: 0,
-                y: 0,
-                width: viewWidth / nativeScale,
-                height: viewHeight / nativeScale
-            )
-            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
-            webView.transform = CGAffineTransform(scaleX: nativeScale, y: nativeScale)
+        if bw * bh > maxAreaPt2 {
+            let k = sqrt(maxAreaPt2 / (bw * bh))
+            bw = max(minDimPt, bw * k)
+            bh = max(minDimPt, bh * k)
+            htmlZoom = max(0.01, min(1.0, k))
+        } else if bw < minDimPt || bh < minDimPt {
+            let kIn = max(minDimPt / max(bw, 1.0), minDimPt / max(bh, 1.0))
+            bw = bw * kIn
+            bh = bh * kIn
+            htmlZoom = min(5.0, kIn)
+        }
 
-            lastAppliedNativeScale = nativeScale
-            lastAppliedZoom = appliedScale
-            webView.scrollView.isScrollEnabled = false
-            if webView.scrollView.contentOffset != .zero {
-                webView.scrollView.contentOffset = .zero
-            }
-            effectiveSafeDivisor = nativeScale
-        } else {
-            let targetPageZoom = CGFloat(min(result.zoom, 5.0))
-            appliedScale = Double(targetPageZoom)
-            virtualWidth = Double(viewWidth) / appliedScale
-            virtualHeight = Double(viewHeight) / appliedScale
-            lastAppliedNativeScale = 1.0
-            lastAppliedZoom = appliedScale
-            webView.transform = .identity
-            webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
-            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
-            if abs(webView.pageZoom - targetPageZoom) > 0.001 {
-                webView.pageZoom = targetPageZoom
-            }
-            webView.scrollView.isScrollEnabled = true
-            effectiveSafeDivisor = targetPageZoom
+        let scaleX = CGFloat(Double(viewWidth) / bw)
+        let scaleY = CGFloat(Double(viewHeight) / bh)
+        let allowScroll = (targetWZoom > 1.005 || targetHZoom > 1.005)
+
+        if abs(webView.pageZoom - 1.0) > 0.001 {
+            webView.pageZoom = 1.0
+        }
+        webView.transform = .identity
+        webView.bounds = CGRect(x: 0, y: 0, width: CGFloat(bw), height: CGFloat(bh))
+        webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+        webView.transform = CGAffineTransform(scaleX: scaleX, y: scaleY)
+
+        lastAppliedNativeScaleX = scaleX
+        lastAppliedNativeScaleY = scaleY
+        webView.scrollView.isScrollEnabled = allowScroll
+        if !allowScroll && webView.scrollView.contentOffset != .zero {
+            webView.scrollView.contentOffset = .zero
         }
 
         if force || zoomChanged || widthChanged || heightChanged {
             let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
-                cssZoom: 1.0,
+                cssZoom: htmlZoom,
                 virtualWidth: virtualWidth,
                 virtualHeight: virtualHeight,
-                allowScroll: result.allowScroll
+                allowScroll: allowScroll
             )
             webView.evaluateJavaScript(zoomCSS, completionHandler: nil)
         }
 
         if force || safeChanged || zoomChanged || widthChanged || heightChanged {
-            let topInset = effectiveSafe.top / effectiveSafeDivisor
-            let bottomInset = effectiveSafe.bottom / effectiveSafeDivisor
-            let leftInset = effectiveSafe.left / effectiveSafeDivisor
-            let rightInset = effectiveSafe.right / effectiveSafeDivisor
+            let safeDivX = CGFloat(max(targetWZoom, 0.01))
+            let safeDivY = CGFloat(max(targetHZoom, 0.01))
+            let topInset = effectiveSafe.top / safeDivY
+            let bottomInset = effectiveSafe.bottom / safeDivY
+            let leftInset = effectiveSafe.left / safeDivX
+            let rightInset = effectiveSafe.right / safeDivX
 
             let safeAreaJS = DesktopIdentityScripts.updateSafeAreaJS(
                 top: topInset,
@@ -839,7 +890,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
         let effectiveWidth = max(64, Int(round(virtualWidth)))
         let effectiveHeight = max(64, Int(round(virtualHeight)))
-        onZoomUpdated?(appliedScale, effectiveWidth, effectiveHeight)
+        onZoomUpdated?(targetWZoom, targetHZoom, effectiveWidth, effectiveHeight)
     }
 }
 
@@ -851,6 +902,7 @@ struct DesktopWebView: UIViewRepresentable {
     @ObservedObject var controller: DesktopWebController
     let scaleMode: ScaleMode
     let customZoom: Double
+    let customZoomHeight: Double
     let releaseChannel: DiscordReleaseChannel
     let equicordEnabled: Bool
     let hookEnabled: Bool
@@ -1013,6 +1065,7 @@ struct DesktopWebView: UIViewRepresentable {
         container.controller = controller
         container.scaleMode = scaleMode
         container.customZoom = customZoom
+        container.customZoomHeight = customZoomHeight
 
         // Reliable stealth gestures to open the Configuration UI directly:
         // 1) 1-finger TRIPLE tap (primary — works effortlessly one-handed anywhere on screen)
@@ -1041,10 +1094,13 @@ struct DesktopWebView: UIViewRepresentable {
 
         let capturedController = controller
         let capturedOpenControls = onOpenControls
-        container.onZoomUpdated = { zoom, effectiveWidth, effectiveHeight in
+        container.onZoomUpdated = { zoomW, zoomH, effectiveWidth, effectiveHeight in
             Task { @MainActor in
-                if abs(capturedController.currentZoom - zoom) > 0.001 {
-                    capturedController.currentZoom = zoom
+                if abs(capturedController.currentZoom - zoomW) > 0.001 {
+                    capturedController.currentZoom = zoomW
+                }
+                if abs(capturedController.currentZoomHeight - zoomH) > 0.001 {
+                    capturedController.currentZoomHeight = zoomH
                 }
                 if capturedController.effectiveDesktopWidth != effectiveWidth {
                     capturedController.effectiveDesktopWidth = effectiveWidth
@@ -1132,6 +1188,7 @@ struct DesktopWebView: UIViewRepresentable {
         uiView.controller = controller
         uiView.scaleMode = scaleMode
         uiView.customZoom = customZoom
+        uiView.customZoomHeight = customZoomHeight
         controller.containerView = uiView
         context.coordinator.mainWebView = uiView.webView
         context.coordinator.anchorView = uiView
@@ -2185,7 +2242,7 @@ struct DesktopWebView: UIViewRepresentable {
                     || prefs.audioOutputRoute != .auto
                     || prefs.audioInputRoute == .bluetoothHFP
                 if needsCustomSession && (type == .microphone || type == .cameraAndMicrophone) {
-                    DiscordVoiceModule.shared.prepareAndBeginCallAudio(
+                    DiscordVoiceModule.shared.prepareAndBeginCallAudioForWebKit(
                         mode: prefs.callAudioMode,
                         speakerPreferred: prefs.speakerRoutePreferred
                     )

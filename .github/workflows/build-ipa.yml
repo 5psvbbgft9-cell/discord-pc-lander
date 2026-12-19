@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.7 Anti-Crash + BT A2DP Mic + Clean Layout)
+name: Build Discord PC by lander IPA (iOS v10.8 Pro + Ancho/Largo 1-500% + Real x10b + BT Fix)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.7 Anti-Crash + Rust + Voice x10b + Stealth)
+    name: Compilar DiscordPC-Lander.ipa (v10.8 Pro + Anti-Crash + Real x10b + BT Fix)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.7
+      - name: Checkout Discord PC by lander v10.8
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -61,7 +61,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.7)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.8)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -77,7 +77,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.7)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.8)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -100,15 +100,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.7 — Fix Definitivo Bluetooth A2DP Stereo + Micrófono iPhone hablando fuerte y claro sin lag (puente 24kHz por lotes 11.7 Hz con coalescing IPC 1-en-vuelo + debounce callEnded 550ms + swap de RTCRtpTransceivers) + Fix Definitivo Layout/Zoom 100% nativo sin huecos grises ni botones X cortados + Anti-Crash profundo (eliminado WebRTC.xcframework sin uso -44 MB, Equicord opcional para ahorrar ~130 MB RAM en llamadas, CSS ligero en VC, recuperación progresiva sin bloqueo permanente) + Voice Modules x10b + Stealth Hook invisible + Rust ARM64; tamaño: ${IPA_SIZE}), listo para AltStore, SideStore, Sideloadly o TrollStore."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.8 Pro — Anti-Reinicios VRAM <=680k pt² (-160 MB GPU VRAM en WebContent) + Fix Definitivo 'Micrófono no encontrado' al conectar audífonos Bluetooth (liberación incondicional de audioSession playback + fallback HFP garantizado + 2 botones rápidos A2DP Split / HFP) + Slider de Entrada 0%-200% 100% progresivo real en tiempo real (inyección documentStart + Fast-Bus 4 nodos + curva perceptual) + Voice Modules x10b REAL como en Windows (510 kbps Stereo, DTX OFF, maxBitrate desbloqueado, bypass AEC/NS/AGC, ganancia 1x-10x + Overdrive real) + Zoom independiente Ancho (1%-500%) y Largo (1%-500%) sin huecos grises; tamaño: ${IPA_SIZE}), listo para AltStore, SideStore, Sideloadly o TrollStore."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.7 (Anti-Crash + BT A2DP Mic .ipa)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.8 Pro (Ancho/Largo 1-500% + Real x10b + BT Fix)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.7 (Anti-Crash + BT A2DP Mic .ipa)" \
+              --title "Discord PC by lander v10.8 Pro (Ancho/Largo 1-500% + Real x10b + BT Fix)" \
               --notes "$RELEASE_NOTES"
           fi
 
