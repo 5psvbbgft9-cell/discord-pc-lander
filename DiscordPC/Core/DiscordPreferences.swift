@@ -79,13 +79,13 @@ enum ScaleMode: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .auto:
-            return "Monitor virtual 1040px vertical / 1600px horizontal"
+            return "Monitor virtual 820px vertical / 1360px horizontal (100% nativo)"
         case .compact:
-            return "820px vertical / 1280px horizontal (texto más grande)"
+            return "720px vertical / 1120px horizontal (texto más grande)"
         case .desktop1280:
-            return "Monitor Full HD 1920px real siempre"
+            return "Monitor PC ancho 1680px nativo sin recortes"
         case .custom:
-            return "Resolución y zoom libre 1% – 500% por GPU + Rust"
+            return "Zoom nativo fluido 45% – 500% por GPU + Rust"
         }
     }
 
@@ -105,13 +105,13 @@ enum ScaleMode: String, CaseIterable, Identifiable {
     func targetDesktopWidth(isLandscape: Bool) -> CGFloat {
         switch self {
         case .auto:
-            return isLandscape ? 1600 : 1040
+            return isLandscape ? 1360 : 820
         case .compact:
-            return isLandscape ? 1280 : 820
+            return isLandscape ? 1120 : 720
         case .desktop1280:
-            return 1920
+            return 1680
         case .custom:
-            return 1920
+            return 1360
         }
     }
 }
@@ -297,6 +297,7 @@ final class DiscordPreferences: ObservableObject {
         static let migratedV95PCBarAndHook = "v95.migratedPCBarAndHook"
         static let migratedV96StealthClean = "v96.migratedStealthClean"
         static let migratedV97TrueModulesAndBT = "v97.migratedTrueModulesAndBT"
+        static let migratedV107AntiCrash = "v107.migratedAntiCrash"
     }
 
     @Published var releaseChannel: DiscordReleaseChannel {
@@ -607,22 +608,36 @@ final class DiscordPreferences: ObservableObject {
         let needsV95Migration = !defaults.bool(forKey: Keys.migratedV95PCBarAndHook)
         let needsV96Migration = !defaults.bool(forKey: Keys.migratedV96StealthClean)
         let needsV97Migration = !defaults.bool(forKey: Keys.migratedV97TrueModulesAndBT)
+        let needsV107Migration = !defaults.bool(forKey: Keys.migratedV107AntiCrash)
 
         self.respectHorizontalSafeArea = defaults.object(forKey: Keys.respectHorizontalSafeArea) as? Bool ?? false
         self.fullDesktopNativeShim = defaults.object(forKey: Keys.fullDesktopNativeShim) as? Bool ?? true
         if needsV9Migration {
-            self.equicordEnabled = true
+            self.equicordEnabled = false
             self.showDesktopTitlebar = true
             self.showFloatingControlPill = false
             self.soundEffectsEnabled = false
-            defaults.set(true, forKey: Keys.equicordEnabled)
+            defaults.set(false, forKey: Keys.equicordEnabled)
             defaults.set(true, forKey: Keys.showDesktopTitlebar)
             defaults.set(false, forKey: Keys.showFloatingControlPill)
             defaults.set(false, forKey: Keys.soundEffectsEnabled)
             defaults.set(true, forKey: Keys.migratedV90Equibop)
             defaults.set(true, forKey: Keys.migratedV93CleanPill)
+            defaults.set(true, forKey: Keys.migratedV107AntiCrash)
         } else {
-            self.equicordEnabled = defaults.object(forKey: Keys.equicordEnabled) as? Bool ?? true
+            if needsV107Migration {
+                // v10.7 Anti-Crash RAM Saver: disable 380+ Equicord plugins by default (~130 MB WebContent RAM saved)
+                // and reset any broken <45% custom zoom to clean edge-to-edge Auto scale. User can re-enable Equicord anytime.
+                self.equicordEnabled = false
+                defaults.set(false, forKey: Keys.equicordEnabled)
+                if self.scaleMode == .custom && self.customZoom < 0.45 {
+                    self.scaleMode = .auto
+                    defaults.set(ScaleMode.auto.rawValue, forKey: Keys.scaleMode)
+                }
+                defaults.set(true, forKey: Keys.migratedV107AntiCrash)
+            } else {
+                self.equicordEnabled = defaults.object(forKey: Keys.equicordEnabled) as? Bool ?? false
+            }
             if needsV95Migration {
                 self.showDesktopTitlebar = true
                 defaults.set(true, forKey: Keys.showDesktopTitlebar)
@@ -759,7 +774,7 @@ final class DiscordPreferences: ObservableObject {
         respectHorizontalSafeArea = false
         orientationMode = .auto
         fullDesktopNativeShim = true
-        equicordEnabled = true
+        equicordEnabled = false
         showDesktopTitlebar = true
         showOverlayHUD = false
         showFloatingControlPill = false

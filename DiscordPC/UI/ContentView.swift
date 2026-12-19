@@ -19,12 +19,10 @@ struct ContentView: View {
     private let discordBlurple = Color(red: 88 / 255, green: 101 / 255, blue: 242 / 255)
     private let discordGreen = Color(red: 35 / 255, green: 165 / 255, blue: 90 / 255)
     private let discordRed = Color(red: 242 / 255, green: 63 / 255, blue: 66 / 255)
-    private let quickZoomPresets: [Int] = [25, 35, 45, 60, 75, 100, 150, 250, 500]
+    private let quickZoomPresets: [Int] = [45, 50, 60, 75, 100, 150, 250, 500]
     private let monitorPresets: [(label: String, width: Double)] = [
         ("HD", 1280),
-        ("1080p", 1920),
-        ("2K", 2560),
-        ("4K", 3400)
+        ("Wide", 1680)
     ]
 
     @MainActor
@@ -53,7 +51,7 @@ struct ContentView: View {
                 draggingQuickZoom ?? (preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom)
             },
             set: { newValue in
-                let clamped = min(max(newValue, 0.01), 5.00)
+                let clamped = min(max(newValue, 0.45), 5.00)
                 draggingQuickZoom = clamped
                 controller.previewZoomLive(clamped)
             }
@@ -555,7 +553,7 @@ struct ContentView: View {
                 Text("+Res")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(discordGreen)
-                Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01) { editing in
+                Slider(value: liveZoomBinding, in: 0.45...5.00, step: 0.01) { editing in
                     if !editing {
                         let finalZoom = draggingQuickZoom ?? liveZoomBinding.wrappedValue
                         draggingQuickZoom = nil

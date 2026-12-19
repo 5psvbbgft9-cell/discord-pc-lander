@@ -34,9 +34,6 @@ targets:
         buildPhase: resources
         optional: true
     dependencies:
-      - framework: Frameworks/WebRTC.xcframework
-        embed: true
-        codeSign: false
       - sdk: WebKit.framework
       - sdk: AVFoundation.framework
       - sdk: AVKit.framework
@@ -56,8 +53,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.lander.discordpc
         INFOPLIST_FILE: DiscordPC/Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "10.6.0"
-        CURRENT_PROJECT_VERSION: "106"
+        MARKETING_VERSION: "10.7.0"
+        CURRENT_PROJECT_VERSION: "107"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_BITCODE: NO
         DEVELOPMENT_TEAM: ""
@@ -68,9 +65,6 @@ targets:
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
           - "$(PROJECT_DIR)/DiscordPC/RustLib"
-        FRAMEWORK_SEARCH_PATHS:
-          - "$(inherited)"
-          - "$(PROJECT_DIR)/Frameworks"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"

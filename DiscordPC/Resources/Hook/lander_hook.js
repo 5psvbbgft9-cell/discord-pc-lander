@@ -483,15 +483,34 @@ _needsFullDSP:function(){
 _dspEngaged:false,
 _swapActiveSendersTrack:function(nt){
   if(!nt||typeof NET!=='object'||!NET||!Array.isArray(NET.pcs))return;
+  try{nt.enabled=true;}catch(_){}
   NET.pcs.forEach(function(pc){
     try{
-      if(!pc||!pc.getSenders)return;
-      pc.getSenders().forEach(function(s){
-        if(s&&s.track&&s.track.kind==='audio'&&typeof s.replaceTrack==='function'){
-          var fn=window.__yexOrigRT||s.replaceTrack;
-          fn.call(s,nt).catch(function(){});
-        }
-      });
+      if(!pc)return;
+      var swapped=new Set();
+      if(typeof pc.getSenders==='function'){
+        pc.getSenders().forEach(function(s){
+          if(s&&s.track&&s.track.kind==='audio'&&typeof s.replaceTrack==='function'){
+            swapped.add(s);
+            var fn=window.__yexOrigRT||s.replaceTrack;
+            fn.call(s,nt).catch(function(){});
+          }
+        });
+      }
+      if(typeof pc.getTransceivers==='function'){
+        pc.getTransceivers().forEach(function(t){
+          try{
+            var s=t&&t.sender;
+            if(!s||swapped.has(s)||typeof s.replaceTrack!=='function')return;
+            var isAud=(s.track&&s.track.kind==='audio')||(t.receiver&&t.receiver.track&&t.receiver.track.kind==='audio');
+            if(isAud&&t.direction!=='recvonly'&&t.direction!=='inactive'){
+              swapped.add(s);
+              var fn=window.__yexOrigRT||s.replaceTrack;
+              fn.call(s,nt).catch(function(){});
+            }
+          }catch(_){}
+        });
+      }
     }catch(_){}
   });
 },
@@ -1462,7 +1481,7 @@ function onIncomingTrack(event){if(window.__yex_killed)return;if(window.__lander
 function hookPC(pc){
 if(pc.__yexHooked)return pc;
 try{Object.defineProperty(pc,'__yexHooked',{value:true});}catch(e){pc.__yexHooked=true;}
-NET.pcs=NET.pcs.filter(function(p0){try{return p0&&p0.connectionState!=='closed'&&p0.connectionState!=='failed'&&p0.signalingState!=='closed';}catch(_){return false;}});NET.pcs.push(pc);window.__yexRegSwitchAt=Date.now();var _yexSafeClean=function(deadPc){setTimeout(function(){try{var rg=window.__yexEnemyRig;if(!rg||!rg.tracks)return;Object.keys(rg.tracks).forEach(function(k){var tk=rg.tracks[k];if(!tk)return;var dead=!tk.track||tk.track.readyState==='ended'||(deadPc&&tk._pc===deadPc)||(tk._pc&&(tk._pc.connectionState==='closed'||tk._pc.connectionState==='failed'||NET.pcs.indexOf(tk._pc)===-1));if(dead){try{if(tk.src)tk.src.disconnect();}catch(_){}try{if(tk.up)tk.up.disconnect();}catch(_){}try{if(tk.sp)tk.sp.disconnect();}catch(_){}try{if(tk.el){tk.el.pause();tk.el.srcObject=null;tk.el.remove();}}catch(_){}delete rg.tracks[k];}});}catch(_){}},220);};window.__yexPurgeDeadTracks=_yexSafeClean;_yexSafeClean(null);if(typeof pc.addTransceiver==='function'){var _origATr=pc.addTransceiver.bind(pc);pc.addTransceiver=function(trackOrKind){if(!window.__yex_killed&&C._dspEngaged&&trackOrKind&&typeof trackOrKind==='object'&&trackOrKind.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){try{return _origATr.apply(pc,[ct].concat([].slice.call(arguments,1)));}catch(_){}}}return _origATr.apply(pc,arguments);};}pc.addEventListener('connectionstatechange',function(){var st=pc.connectionState;if(st==='closed'||st==='failed'||st==='disconnected'){window.__yexRegSwitchAt=Date.now();if(st!=='disconnected')_yexSafeClean(pc);}else if(st==='connecting'||st==='connected'){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);}});pc.addEventListener('iceconnectionstatechange',function(){var ist=pc.iceConnectionState;if(ist==='connected'||ist==='completed'){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);}else if(ist==='failed'||ist==='closed'){_yexSafeClean(pc);}});pc.addEventListener('track',function(ev){window.__yexLastTrackPc=pc;try{onIncomingTrack(ev);}finally{window.__yexLastTrackPc=null;}});setTimeout(function(){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);},250);setTimeout(function(){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);},1100);
+NET.pcs=NET.pcs.filter(function(p0){try{return p0&&p0.connectionState!=='closed'&&p0.connectionState!=='failed'&&p0.signalingState!=='closed';}catch(_){return false;}});NET.pcs.push(pc);window.__yex_pcs=NET.pcs;window.__yexRegSwitchAt=Date.now();var _yexSafeClean=function(deadPc){setTimeout(function(){try{var rg=window.__yexEnemyRig;if(!rg||!rg.tracks)return;Object.keys(rg.tracks).forEach(function(k){var tk=rg.tracks[k];if(!tk)return;var dead=!tk.track||tk.track.readyState==='ended'||(deadPc&&tk._pc===deadPc)||(tk._pc&&(tk._pc.connectionState==='closed'||tk._pc.connectionState==='failed'||NET.pcs.indexOf(tk._pc)===-1));if(dead){try{if(tk.src)tk.src.disconnect();}catch(_){}try{if(tk.up)tk.up.disconnect();}catch(_){}try{if(tk.sp)tk.sp.disconnect();}catch(_){}try{if(tk.el){tk.el.pause();tk.el.srcObject=null;tk.el.remove();}}catch(_){}delete rg.tracks[k];}});}catch(_){}},220);};window.__yexPurgeDeadTracks=_yexSafeClean;_yexSafeClean(null);if(typeof pc.addTransceiver==='function'){var _origATr=pc.addTransceiver.bind(pc);pc.addTransceiver=function(trackOrKind){if(!window.__yex_killed&&C._dspEngaged&&trackOrKind&&typeof trackOrKind==='object'&&trackOrKind.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){try{return _origATr.apply(pc,[ct].concat([].slice.call(arguments,1)));}catch(_){}}}return _origATr.apply(pc,arguments);};}pc.addEventListener('connectionstatechange',function(){var st=pc.connectionState;if(st==='closed'||st==='failed'||st==='disconnected'){window.__yexRegSwitchAt=Date.now();if(st!=='disconnected')_yexSafeClean(pc);}else if(st==='connecting'||st==='connected'){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);}});pc.addEventListener('iceconnectionstatechange',function(){var ist=pc.iceConnectionState;if(ist==='connected'||ist==='completed'){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);}else if(ist==='failed'||ist==='closed'){_yexSafeClean(pc);}});pc.addEventListener('track',function(ev){window.__yexLastTrackPc=pc;try{onIncomingTrack(ev);}finally{window.__yexLastTrackPc=null;}});setTimeout(function(){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);},250);setTimeout(function(){if(window.__yexOnRegionPC)window.__yexOnRegionPC(pc);},1100);
 pc.addEventListener('iceconnectionstatechange',function(){if(window.__yexForceAlive)return;window.__yexForceAlive=setInterval(function(){if(!document.hidden&&C.engineCtx&&C.engineCtx.state!=='running')C.engineCtx.resume().catch(function(){});},3500);});
 var origAddTrack=pc.addTrack.bind(pc);
 pc.addTrack=function(track){
@@ -1955,20 +1974,27 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       switchMicStream:function(newRawStream){
         try{
           if(!newRawStream||typeof C!=="object"||!C)return false;
+          var oldRaw=C._rawStream;
+          C._rawStream=newRawStream;
           if(!C._dspEngaged||!C.engineCtx||!window.BienNodes){
-            C._rawStream=newRawStream;
             if(newRawStream.__landerIsNativeMicStream||C._needsFullDSP()){
               C.build(newRawStream,C._needsFullDSP()).then(function(proc){
                 C.processedStream=proc;
                 if(typeof window.__landerFinalizeAudioStream==="function"){try{window.__landerFinalizeAudioStream(proc,false);}catch(_){}}
                 var nt=proc&&proc.getAudioTracks&&proc.getAudioTracks()[0];
                 C._swapActiveSendersTrack(nt);
+                if(oldRaw&&oldRaw!==newRawStream&&!oldRaw.__landerIsNativeMicStream){
+                  try{oldRaw.getAudioTracks().forEach(function(t){try{t.stop();}catch(_){}});}catch(_){}
+                }
               }).catch(function(){});
             }else{
               if(typeof window.__landerFinalizeAudioStream==="function"){try{window.__landerFinalizeAudioStream(newRawStream,true);}catch(_){}}
               var rt=newRawStream.getAudioTracks&&newRawStream.getAudioTracks()[0];
               C._outTrack=rt||null;
               C._swapActiveSendersTrack(rt);
+              if(oldRaw&&oldRaw!==newRawStream&&!oldRaw.__landerIsNativeMicStream){
+                try{oldRaw.getAudioTracks().forEach(function(t){try{t.stop();}catch(_){}});}catch(_){}
+              }
             }
             return true;
           }
@@ -1979,12 +2005,21 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
             :ctx.createMediaStreamSource(newRawStream);
           if(newRawStream.__landerIsNativeMicStream&&newSrc){try{newSrc.mediaStream=newRawStream;}catch(_){}}
           try{if(b.source&&b.micSourceGain)b.source.disconnect(b.micSourceGain);}catch(_){}
-          try{if(b.source&&b.source.mediaStream&&b.source.mediaStream!==newRawStream){b.source.mediaStream.getAudioTracks().forEach(function(t){try{t.stop();}catch(_){}});}}catch(_){}
+          try{
+            var prevMs=b.source&&b.source.mediaStream;
+            if(prevMs&&prevMs!==newRawStream&&!(newRawStream.__landerIsNativeMicStream&&prevMs.__landerIsNativeMicStream)){
+              prevMs.getAudioTracks().forEach(function(t){try{t.stop();}catch(_){}});
+            }
+          }catch(_){}
           b.source=newSrc;
           if(b.micSourceGain)newSrc.connect(b.micSourceGain);
           if(C._rawProbe){try{newSrc.connect(C._rawProbe);}catch(_){}}
           if(C._directBypassActive&&C._directBypassGain){try{newSrc.connect(C._directBypassGain);}catch(_){}}
           if(ctx.state!=="running")ctx.resume().catch(function(){});
+          var liveOut=(b.dest&&b.dest.stream&&b.dest.stream.getAudioTracks&&b.dest.stream.getAudioTracks()[0])||C._outTrack;
+          if(liveOut&&liveOut.readyState==="live"){
+            C._swapActiveSendersTrack(liveOut);
+          }
           return true;
         }catch(_){return false;}
       },

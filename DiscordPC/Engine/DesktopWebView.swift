@@ -757,21 +757,23 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         lastAppliedZoom = result.zoom
 
         let effectiveSafeDivisor: CGFloat
-        let safeZoom = max(result.zoom, 0.02)
-        let virtualWidth = Double(viewWidth) / safeZoom
-        let virtualHeight = Double(viewHeight) / safeZoom
-        let remainingCssScale: Double
+        let appliedScale: Double
+        let virtualWidth: Double
+        let virtualHeight: Double
 
-        // v10.6 EDGE-TO-EDGE + ANTI-JETSAM HYBRID SCALE ARCHITECTURE:
-        // NEVER set WKWebView.pageZoom < 1.0 (which shrinks Discord into the top-left corner on iOS!).
-        // For zoom <= 100%, cap native bounds/CGAffineTransform scale at max(result.pageZoom, 0.55, areaMinScale)
-        // so the GPU backing store stays strictly <= ~18 MB VRAM, and pass any remaining scale (< 55%)
-        // to #app-mount edge-to-edge CSS transform scaling.
+        // v10.7 PURE NATIVE SINGLE-COORDINATE-SPACE SCALE ARCHITECTURE:
+        // 1) NEVER set WKWebView.pageZoom < 1.0 (shrinks Discord into top-left corner on iOS).
+        // 2) NEVER apply CSS `transform: scale(...)` to #app-mount (splits Discord's ResizeObserver
+        //    voice stage in half, creates a dark-gray void, and clips the top-right X button!).
+        // Instead, use ONLY pure UIKit bounds + CGAffineTransform(scale) with a VRAM-safe floor
+        // (max ~1.45M pt² backing store) for zoom <= 100%, and native pageZoom for zoom > 100%.
         if result.zoom <= 1.001 {
-            let maxAreaPt2 = 1_050_000.0
+            let maxAreaPt2 = 1_450_000.0
             let areaMinScale = sqrt((Double(viewWidth) * Double(viewHeight)) / maxAreaPt2)
-            let nativeScale = CGFloat(min(1.0, max(result.pageZoom, max(0.55, areaMinScale))))
-            remainingCssScale = max(0.02, min(1.0, result.zoom / Double(nativeScale)))
+            let nativeScale = CGFloat(min(1.0, max(result.pageZoom, max(0.45, areaMinScale))))
+            appliedScale = Double(nativeScale)
+            virtualWidth = Double(viewWidth) / appliedScale
+            virtualHeight = Double(viewHeight) / appliedScale
 
             if abs(webView.pageZoom - 1.0) > 0.001 {
                 webView.pageZoom = 1.0
@@ -787,14 +789,19 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             webView.transform = CGAffineTransform(scaleX: nativeScale, y: nativeScale)
 
             lastAppliedNativeScale = nativeScale
+            lastAppliedZoom = appliedScale
             webView.scrollView.isScrollEnabled = false
             if webView.scrollView.contentOffset != .zero {
                 webView.scrollView.contentOffset = .zero
             }
-            effectiveSafeDivisor = CGFloat(max(result.zoom, 0.02))
+            effectiveSafeDivisor = nativeScale
         } else {
             let targetPageZoom = CGFloat(min(result.zoom, 5.0))
+            appliedScale = Double(targetPageZoom)
+            virtualWidth = Double(viewWidth) / appliedScale
+            virtualHeight = Double(viewHeight) / appliedScale
             lastAppliedNativeScale = 1.0
+            lastAppliedZoom = appliedScale
             webView.transform = .identity
             webView.bounds = CGRect(x: 0, y: 0, width: viewWidth, height: viewHeight)
             webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
@@ -803,12 +810,11 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             }
             webView.scrollView.isScrollEnabled = true
             effectiveSafeDivisor = targetPageZoom
-            remainingCssScale = 1.0
         }
 
         if force || zoomChanged || widthChanged || heightChanged {
             let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
-                cssZoom: remainingCssScale,
+                cssZoom: 1.0,
                 virtualWidth: virtualWidth,
                 virtualHeight: virtualHeight,
                 allowScroll: result.allowScroll
@@ -831,8 +837,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             webView.evaluateJavaScript(safeAreaJS, completionHandler: nil)
         }
 
-        let effectiveHeight = max(64, Int(round(Double(viewHeight) / result.zoom)))
-        onZoomUpdated?(result.zoom, result.effectiveWidth, effectiveHeight)
+        let effectiveWidth = max(64, Int(round(virtualWidth)))
+        let effectiveHeight = max(64, Int(round(virtualHeight)))
+        onZoomUpdated?(appliedScale, effectiveWidth, effectiveHeight)
     }
 }
 
@@ -1077,16 +1084,10 @@ struct DesktopWebView: UIViewRepresentable {
 
         controller.containerView = container
         context.coordinator.mainWebView = webView
-        DiscordVoiceModule.shared.onNativeMicPCMChunk = { [weak webView] b64, sr in
-            Task { @MainActor in
-                guard let wv = webView else { return }
-                wv.callAsyncJavaScript(
-                    "if(window.__landerPushNativeMicPCM)window.__landerPushNativeMicPCM(b64,sr);",
-                    arguments: ["b64": b64, "sr": sr],
-                    in: nil,
-                    in: .page,
-                    completionHandler: nil
-                )
+        let coord = context.coordinator
+        DiscordVoiceModule.shared.onNativeMicPCMChunk = { [weak coord] b64, sr in
+            Task { @MainActor [weak coord] in
+                coord?.enqueueNativeMicPCM(base64: b64, sampleRate: sr)
             }
         }
         DiscordVoiceModule.shared.onNativeMicFailed = { [weak webView] in
@@ -1140,6 +1141,7 @@ struct DesktopWebView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: DesktopContainerView, coordinator: Coordinator) {
         coordinator.cancelRevealFallback()
+        coordinator.resetNativeMicIPC()
         coordinator.removeLifecycleObservers()
         coordinator.stopScreenShareCapture(sessionId: nil)
         DesktopContainerView.restoreKeyboardWindowsIfInactive()
@@ -1196,6 +1198,51 @@ struct DesktopWebView: UIViewRepresentable {
         private var screenShareTask: Task<Void, Never>? = nil
         private var screenShareAwaitingAck: Bool = false
         private var screenShareLastPushAt: CFAbsoluteTime = 0
+
+        // v10.7 Zero-Backlog Native Mic IPC Coalescer (max 1 evaluateJavaScript in flight!)
+        private var nativeMicIPCInFlight: Bool = false
+        private var pendingNativeMicChunk: (b64: String, sr: Double)? = nil
+        private var crashRecoveryTask: Task<Void, Never>? = nil
+
+        func resetNativeMicIPC() {
+            nativeMicIPCInFlight = false
+            pendingNativeMicChunk = nil
+            crashRecoveryTask?.cancel()
+            crashRecoveryTask = nil
+        }
+
+        func enqueueNativeMicPCM(base64: String, sampleRate: Double) {
+            guard mainWebView != nil, !base64.isEmpty else { return }
+            if nativeMicIPCInFlight {
+                // Keep ONLY the newest frame while WebContent finishes the active eval (zero XPC pileup!)
+                pendingNativeMicChunk = (base64, sampleRate)
+                return
+            }
+            dispatchNativeMicPCM(base64: base64, sampleRate: sampleRate)
+        }
+
+        private func dispatchNativeMicPCM(base64: String, sampleRate: Double) {
+            guard let wv = mainWebView else {
+                nativeMicIPCInFlight = false
+                pendingNativeMicChunk = nil
+                return
+            }
+            nativeMicIPCInFlight = true
+            let srInt = max(8000, Int(round(sampleRate)))
+            // Base64 strictly contains [A-Za-z0-9+/=] — safe inline literal without callAsyncJavaScript Promise overhead!
+            let js = "if(window.__landerPushNativeMicPCM)window.__landerPushNativeMicPCM('\(base64)',\(srInt));"
+            wv.evaluateJavaScript(js) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let next = self.pendingNativeMicChunk {
+                        self.pendingNativeMicChunk = nil
+                        self.dispatchNativeMicPCM(base64: next.b64, sampleRate: next.sr)
+                    } else {
+                        self.nativeMicIPCInFlight = false
+                    }
+                }
+            }
+        }
 
         init(
             controller: DesktopWebController,
@@ -1611,11 +1658,13 @@ struct DesktopWebView: UIViewRepresentable {
             let prefs = DiscordPreferences.shared
             switch event {
             case "startNativeMic":
+                resetNativeMicIPC()
                 // Proactively trim transient native + web caches before spinning up native AVAudioEngine tap
                 trimTransientMemory(includeWebMemory: true)
                 DiscordVoiceModule.shared.startNativeMicCapture()
 
             case "stopNativeMic":
+                resetNativeMicIPC()
                 DiscordVoiceModule.shared.stopNativeMicCapture()
 
             case "callStarting":
@@ -1633,6 +1682,7 @@ struct DesktopWebView: UIViewRepresentable {
                 )
 
             case "callEnded":
+                resetNativeMicIPC()
                 DiscordVoiceModule.shared.endCallAudio()
 
             case "deviceRoute":
@@ -1957,7 +2007,13 @@ struct DesktopWebView: UIViewRepresentable {
             }
 
             cancelRevealFallback()
+            crashRecoveryTask?.cancel()
+            crashRecoveryTask = nil
             stopScreenShareCapture(sessionId: nil)
+            resetNativeMicIPC()
+            if DiscordVoiceModule.shared.nativeMicActive {
+                DiscordVoiceModule.shared.stopNativeMicCapture(keepCallActive: false)
+            }
 
             // Shed transient caches immediately before recovery so Jetsam stays happy.
             trimTransientMemory(includeWebMemory: false)
@@ -1972,25 +2028,24 @@ struct DesktopWebView: UIViewRepresentable {
             }
 
             let now = Date()
-            recentProcessCrashDates = recentProcessCrashDates.filter { now.timeIntervalSince($0) < 25 }
+            recentProcessCrashDates = recentProcessCrashDates.filter { now.timeIntervalSince($0) < 40 }
             recentProcessCrashDates.append(now)
 
-            if recentProcessCrashDates.count == 1 {
-                // First recovery: show authentic Clyde loading screen and reload cleanly (never blank gray!)
-                controller.loadError = nil
-                controller.isLoading = true
-                scheduleRevealFallback()
+            // v10.7 NEVER PERMANENTLY LOCK OUT:
+            // Reload cleanly inside the existing WKWebView with progressive cooldown backoff
+            // (0.25s -> 1.0s -> 2.2s) instead of recreating duplicate WKWebViews or locking the screen!
+            let attempt = recentProcessCrashDates.count
+            let delayNs: UInt64 = attempt <= 1 ? 250_000_000 : (attempt == 2 ? 1_000_000_000 : 2_200_000_000)
+
+            controller.loadError = nil
+            controller.isLoading = true
+            crashRecoveryTask = Task { @MainActor [weak self, weak webView] in
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled, let self, let wv = webView, wv === self.mainWebView else { return }
+                self.scheduleRevealFallback()
                 var request = URLRequest(url: targetURL)
                 request.cachePolicy = .useProtocolCachePolicy
-                webView.load(request)
-            } else if recentProcessCrashDates.count <= 4 {
-                // Repeated WebContent kill: recreate a brand-new WKWebView process cleanly so iOS never hangs gray!
-                controller.loadError = nil
-                controller.isLoading = true
-                onRequireWebViewReload()
-            } else {
-                controller.isLoading = false
-                controller.loadError = "El proceso web se reinició por memoria baja en iOS. Pulsa Reintentar."
+                wv.load(request)
             }
         }
 

@@ -46,11 +46,10 @@ struct ControlCenterSheet: View {
     private let discordBlurple = Color(red: 88 / 255, green: 101 / 255, blue: 242 / 255)
     private let discordGreen = Color(red: 35 / 255, green: 165 / 255, blue: 90 / 255)
     private let discordRed = Color(red: 242 / 255, green: 63 / 255, blue: 66 / 255)
-    private let zoomPresets: [Int] = [25, 35, 45, 60, 75, 100, 150, 250, 500]
+    private let zoomPresets: [Int] = [45, 50, 60, 75, 100, 150, 250, 500]
     private let monitorPresets: [(label: String, width: Double)] = [
         ("HD 1280", 1280),
-        ("1080p", 1920),
-        ("2K", 2560)
+        ("Wide 1680", 1680)
     ]
 
     private var liveZoomBinding: Binding<Double> {
@@ -59,7 +58,7 @@ struct ControlCenterSheet: View {
                 draggingZoom ?? (preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom)
             },
             set: { newValue in
-                let clamped = min(max(newValue, 0.01), 5.00)
+                let clamped = min(max(newValue, 0.45), 5.00)
                 draggingZoom = clamped
                 controller.previewZoomLive(clamped)
             }
@@ -84,7 +83,7 @@ struct ControlCenterSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                // MARK: Header v10.6 Stealth + Rust Core + WebRTC M159
+                // MARK: Header v10.7 Anti-Crash + Stealth + Rust Core
                 Section {
                     HStack(spacing: 12) {
                         ZStack {
@@ -101,7 +100,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.6 Stealth")
+                                Text("v10.7 Anti-Crash")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -126,7 +125,7 @@ struct ControlCenterSheet: View {
                     .padding(.vertical, 2)
 
                     HStack {
-                        Text("Motor ARM64 Rust + WebRTC M159")
+                        Text("Motor ARM64 Rust + Voice x10b")
                             .font(.caption)
                             .foregroundColor(.white.opacity(0.8))
                         Spacer()
@@ -183,7 +182,7 @@ struct ControlCenterSheet: View {
                             }
                             .buttonStyle(.plain)
 
-                            Slider(value: liveZoomBinding, in: 0.01...5.00, step: 0.01) { editing in
+                            Slider(value: liveZoomBinding, in: 0.45...5.00, step: 0.01) { editing in
                                 if !editing {
                                     let finalZoom = draggingZoom ?? liveZoomBinding.wrappedValue
                                     draggingZoom = nil
@@ -284,7 +283,7 @@ struct ControlCenterSheet: View {
                         }
 
                         HStack {
-                            Text("1%")
+                            Text("45%")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                             Spacer()
@@ -634,6 +633,22 @@ struct ControlCenterSheet: View {
                             }
                         }
 
+                        if voiceModule.nativeMicActive {
+                            HStack(spacing: 6) {
+                                Image(systemName: "waveform")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(voiceModule.nativeMicPacketsSent > 0 ? discordGreen : .orange)
+                                Text(
+                                    voiceModule.nativeMicPacketsSent > 0
+                                    ? String(format: "Mic iPhone puente activo · %.0f dB · %d paq", voiceModule.nativeMicInputLevelDB, voiceModule.nativeMicPacketsSent)
+                                    : "Iniciando puente Mic iPhone..."
+                                )
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundColor(voiceModule.nativeMicPacketsSent > 0 ? discordGreen : .orange)
+                                Spacer()
+                            }
+                        }
+
                         HStack(spacing: 8) {
                             let isA2DPSplitPresetActive =
                                 preferences.audioOutputRoute == .bluetoothA2DP
@@ -828,8 +843,8 @@ struct ControlCenterSheet: View {
                 Section {
                     Toggle(isOn: $preferences.equicordEnabled) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Inyectar Equicord oficial")
-                            Text("Plugins oficiales (380+), temas y QuickCSS inyectados al arrancar")
+                            Text("Inyectar Equicord oficial (Opcional)")
+                            Text("Desactivado por defecto en v10.7 para ahorrar ~130 MB RAM y evitar reinicios · actívalo solo si usas plugins")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }

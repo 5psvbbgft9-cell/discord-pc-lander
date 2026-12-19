@@ -7,10 +7,10 @@ final class DiscordAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        // Keep host RAM ultra-lean (4 MB) so iOS Jetsam spares WKWebView WebContent while keeping 128 MB disk cache.
+        // Keep host RAM ultra-lean (2 MB) so iOS Jetsam spares WKWebView WebContent while keeping 64 MB disk cache.
         URLCache.shared = URLCache(
-            memoryCapacity: 4 * 1024 * 1024,
-            diskCapacity: 128 * 1024 * 1024
+            memoryCapacity: 2 * 1024 * 1024,
+            diskCapacity: 64 * 1024 * 1024
         )
 
         let prefs = DiscordPreferences.shared
