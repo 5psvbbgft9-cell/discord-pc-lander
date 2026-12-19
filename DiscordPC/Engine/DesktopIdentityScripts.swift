@@ -3472,13 +3472,13 @@ enum DesktopIdentityScripts {
                     "/* iOS Anti-Jetsam 2K/4K GPU VRAM & WebContent RAM Saver (zero feature loss) */",
                     "*, *::before, *::after { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }",
                     "[class*='backdrop_'], [class*='blur_'], [class*='glass_'] { -webkit-filter: none !important; filter: none !important; }",
-                    "[id^='chat-messages-'] { will-change: auto !important; }",
+                    "[id^='chat-messages-'] { will-change: auto !important; contain: layout style !important; }",
                     "[class*='scroller_'], [class*='guilds_'], [class*='sidebar_'], [class*='membersWrap_'] { will-change: auto !important; }",
                     "[class*='membersWrap_'] [role='listitem'], [class*='member_'] { will-change: auto !important; }",
                     "[class*='tile_'], [class*='participant_'] { contain: layout style !important; will-change: auto !important; }",
                     "[class*='profileEffects_'], [class*='profileEffect_'], [class*='profileEffects_'] *, [class*='avatarDecoration_'] img[src*='.png'] { animation: none !important; transition: none !important; will-change: auto !important; }",
                     "body.lander-in-vc [class*='avatarDecoration_'], body.lander-in-vc [class*='profileEffects_'], body.lander-in-vc [class*='nameplate_'] { display: none !important; }",
-                    "body.lander-in-vc [class*='tile_'] *, body.lander-in-vc [class*='participant_'] * { will-change: auto !important; }",
+                    "body.lander-in-vc [class*='tile_'] *, body.lander-in-vc [class*='participant_'] * { will-change: auto !important; box-shadow: none !important; }",
                     "body.lander-in-vc * { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }",
                     "img { decoding: async; }",
                     "html, body, #app-mount {",
@@ -3487,8 +3487,8 @@ enum DesktopIdentityScripts {
                     "  touch-action: manipulation !important;",
                     "}",
                     "html, body {",
-                    "  width: 100% !important;",
-                    "  height: 100% !important;",
+                    "  width: var(--lander-vw, 100%) !important;",
+                    "  height: var(--lander-vh, 100%) !important;",
                     "  margin: 0 !important;",
                     "  overflow: hidden !important;",
                     "  background-color: #1e1f22 !important;",
@@ -3500,8 +3500,8 @@ enum DesktopIdentityScripts {
                     "  touch-action: manipulation !important;",
                     "}",
                     "#app-mount {",
-                    "  width: 100% !important;",
-                    "  height: 100% !important;",
+                    "  width: var(--lander-vw, 100%) !important;",
+                    "  height: var(--lander-vh, 100%) !important;",
                     "  box-sizing: border-box !important;",
                     "  padding-top: var(--ios-safe-top, 0px) !important;",
                     "  padding-bottom: var(--ios-safe-bottom, 0px) !important;",
@@ -3898,10 +3898,12 @@ enum DesktopIdentityScripts {
 
                     // Inverse scale getBoundingClientRect() when hybrid html transform scale < 1
                     const scaleRect = (r, s) => {
-                        const x = r.x / s;
-                        const y = r.y / s;
-                        const w = r.width / s;
-                        const h = r.height / s;
+                        const rx = typeof r.x === "number" ? r.x : (r.left || 0);
+                        const ry = typeof r.y === "number" ? r.y : (r.top || 0);
+                        const x = rx / s;
+                        const y = ry / s;
+                        const w = (r.width || 0) / s;
+                        const h = (r.height || 0) / s;
                         if (typeof DOMRect === "function") {
                             try { return new DOMRect(x, y, w, h); } catch (_) {}
                         }
@@ -3929,6 +3931,58 @@ enum DesktopIdentityScripts {
                                 }
                                 return r;
                             };
+                        }
+                    } catch (_) {}
+
+                    // Map virtual coordinates back to physical WKWebView coordinates for hit-testing
+                    try {
+                        if (typeof Document !== "undefined" && Document.prototype) {
+                            const origElFromPt = Document.prototype.elementFromPoint;
+                            if (typeof origElFromPt === "function") {
+                                Document.prototype.elementFromPoint = function (x, y) {
+                                    const s = window.__landerCssScale;
+                                    if (typeof s === "number" && s > 0.05 && s < 0.999 && typeof x === "number" && typeof y === "number") {
+                                        return origElFromPt.call(this, x * s, y * s);
+                                    }
+                                    return origElFromPt.call(this, x, y);
+                                };
+                            }
+                            const origElsFromPt = Document.prototype.elementsFromPoint;
+                            if (typeof origElsFromPt === "function") {
+                                Document.prototype.elementsFromPoint = function (x, y) {
+                                    const s = window.__landerCssScale;
+                                    if (typeof s === "number" && s > 0.05 && s < 0.999 && typeof x === "number" && typeof y === "number") {
+                                        return origElsFromPt.call(this, x * s, y * s);
+                                    }
+                                    return origElsFromPt.call(this, x, y);
+                                };
+                            }
+                        }
+                    } catch (_) {}
+
+                    // Match visualViewport.width/height to virtual desktop dimensions so tooltips & popouts never clamp to 55%
+                    try {
+                        if (typeof VisualViewport !== "undefined" && VisualViewport.prototype) {
+                            const origVVW = Object.getOwnPropertyDescriptor(VisualViewport.prototype, "width");
+                            const origVVH = Object.getOwnPropertyDescriptor(VisualViewport.prototype, "height");
+                            if (origVVW && origVVW.get && origVVW.configurable !== false) {
+                                Object.defineProperty(VisualViewport.prototype, "width", {
+                                    configurable: true,
+                                    get() {
+                                        if (window.__landerVirtualWidth > 180) return window.__landerVirtualWidth;
+                                        return origVVW.get.call(this);
+                                    }
+                                });
+                            }
+                            if (origVVH && origVVH.get && origVVH.configurable !== false) {
+                                Object.defineProperty(VisualViewport.prototype, "height", {
+                                    configurable: true,
+                                    get() {
+                                        if (window.__landerVirtualHeight > 180) return window.__landerVirtualHeight;
+                                        return origVVH.get.call(this);
+                                    }
+                                });
+                            }
                         }
                     } catch (_) {}
 
@@ -3962,27 +4016,125 @@ enum DesktopIdentityScripts {
                         }
                     } catch (_) {}
 
-                    // v10.17: Patch window.matchMedia width queries so Discord's responsive hooks see virtualWidth
-                    // instead of physical WKWebView bounds (prevents narrow/low-res layout snap on server tap!)
+                    // v10.18 WEBKIT-SAFE window.matchMedia PATCH (ZERO React "Vaya, qué incómodo" crash!):
+                    // NEVER use Object.create(mql) — Safari/WebKit throws TypeError on MediaQueryList.addEventListener!
+                    // Instead return a pure JS MediaQueryList-compatible wrapper with live change notifications.
                     try {
                         const origMatchMedia = window.matchMedia && window.matchMedia.bind(window);
                         if (typeof origMatchMedia === "function" && !window.__landerMatchMediaPatched) {
                             window.__landerMatchMediaPatched = true;
+                            const trackedMqlEntries = new Set();
+                            window.__landerNotifyMatchMediaChange = function () {
+                                for (const entry of Array.from(trackedMqlEntries)) {
+                                    try {
+                                        if (entry.listeners.size === 0 && typeof entry.wrapper.onchange !== "function") {
+                                            trackedMqlEntries.delete(entry);
+                                            continue;
+                                        }
+                                        const nextMatches = entry.evaluate();
+                                        if (nextMatches !== entry.lastMatches) {
+                                            entry.lastMatches = nextMatches;
+                                            const ev = { type: "change", matches: nextMatches, media: entry.media, target: entry.wrapper, currentTarget: entry.wrapper };
+                                            if (typeof entry.wrapper.onchange === "function") {
+                                                try { entry.wrapper.onchange.call(entry.wrapper, ev); } catch (_) {}
+                                            }
+                                            entry.listeners.forEach((fn) => {
+                                                try {
+                                                    if (typeof fn === "function") fn.call(entry.wrapper, ev);
+                                                    else if (fn && typeof fn.handleEvent === "function") fn.handleEvent(ev);
+                                                } catch (_) {}
+                                            });
+                                        }
+                                    } catch (_) {}
+                                }
+                            };
                             window.matchMedia = function (query) {
                                 const mql = origMatchMedia(query);
                                 try {
-                                    const vw = window.__landerVirtualWidth;
-                                    if (typeof query === "string" && typeof vw === "number" && vw > 180) {
-                                        const mMax = query.match(/^\s*\(\s*max-width\s*:\s*([0-9.]+)px\s*\)\s*$/i);
-                                        const mMin = query.match(/^\s*\(\s*min-width\s*:\s*([0-9.]+)px\s*\)\s*$/i);
-                                        if (mMax || mMin) {
-                                            const px = parseFloat((mMax || mMin)[1]);
+                                    if (typeof query === "string") {
+                                        const mDim = query.match(/^\s*\(\s*(min|max)-(width|height)\s*:\s*([0-9.]+)px\s*\)\s*$/i);
+                                        if (mDim) {
+                                            const bound = mDim[1].toLowerCase();
+                                            const axis = mDim[2].toLowerCase();
+                                            const px = parseFloat(mDim[3]);
                                             if (Number.isFinite(px)) {
-                                                const matches = mMax ? (vw <= px) : (vw >= px);
-                                                return Object.create(mql, {
-                                                    matches: { get() { return matches; } },
-                                                    media: { get() { return query; } }
-                                                });
+                                                const evaluate = () => {
+                                                    const v = axis === "width"
+                                                        ? (window.__landerVirtualWidth > 180 ? window.__landerVirtualWidth : window.innerWidth)
+                                                        : (window.__landerVirtualHeight > 180 ? window.__landerVirtualHeight : window.innerHeight);
+                                                    if (typeof v === "number" && v > 0) {
+                                                        return bound === "max" ? (v <= px) : (v >= px);
+                                                    }
+                                                    return Boolean(mql && mql.matches);
+                                                };
+                                                const listeners = new Set();
+                                                const entry = {
+                                                    media: query,
+                                                    evaluate,
+                                                    lastMatches: evaluate(),
+                                                    listeners,
+                                                    wrapper: null
+                                                };
+                                                const syncTracking = () => {
+                                                    if (listeners.size > 0 || typeof wrapper.onchange === "function") {
+                                                        if (!trackedMqlEntries.has(entry)) {
+                                                            entry.lastMatches = evaluate();
+                                                            if (trackedMqlEntries.size > 240) {
+                                                                const first = trackedMqlEntries.values().next().value;
+                                                                if (first) trackedMqlEntries.delete(first);
+                                                            }
+                                                            trackedMqlEntries.add(entry);
+                                                        }
+                                                    } else {
+                                                        trackedMqlEntries.delete(entry);
+                                                    }
+                                                };
+                                                const wrapper = {
+                                                    get matches() { return evaluate(); },
+                                                    get media() { return query; },
+                                                    _onchange: null,
+                                                    get onchange() { return this._onchange; },
+                                                    set onchange(fn) {
+                                                        this._onchange = typeof fn === "function" ? fn : null;
+                                                        syncTracking();
+                                                    },
+                                                    addEventListener(type, fn) {
+                                                        if (type === "change" && (typeof fn === "function" || (fn && typeof fn.handleEvent === "function"))) {
+                                                            listeners.add(fn);
+                                                            syncTracking();
+                                                        }
+                                                    },
+                                                    removeEventListener(type, fn) {
+                                                        if (type === "change") {
+                                                            listeners.delete(fn);
+                                                            syncTracking();
+                                                        }
+                                                    },
+                                                    addListener(fn) {
+                                                        if (typeof fn === "function") {
+                                                            listeners.add(fn);
+                                                            syncTracking();
+                                                        }
+                                                    },
+                                                    removeListener(fn) {
+                                                        listeners.delete(fn);
+                                                        syncTracking();
+                                                    },
+                                                    dispatchEvent(ev) {
+                                                        try {
+                                                            if (typeof wrapper._onchange === "function") wrapper._onchange.call(wrapper, ev);
+                                                            listeners.forEach((fn) => {
+                                                                try {
+                                                                    if (typeof fn === "function") fn.call(wrapper, ev);
+                                                                    else if (fn && typeof fn.handleEvent === "function") fn.handleEvent(ev);
+                                                                } catch (_) {}
+                                                            });
+                                                        } catch (_) {}
+                                                        return true;
+                                                    }
+                                                };
+                                                entry.wrapper = wrapper;
+                                                return wrapper;
                                             }
                                         }
                                     }
@@ -3992,8 +4144,8 @@ enum DesktopIdentityScripts {
                         }
                     } catch (_) {}
 
-                    // v10.17: Always cap decoded Discord avatar/icon/emoji/decoration/banner textures
-                    // so large VCs (20-50+ people) and busy servers use 16x less RGBA texture RAM (never touches /attachments/).
+                    // v10.18: Cap decoded Discord avatar/icon/emoji/decoration/banner textures & animated VC GIFs
+                    // so large Nitro VCs (20-50+ people) save 50-120 MB of decoded RGBA frames (never touches /attachments/).
                     const imgSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
                     if (imgSrcDesc && imgSrcDesc.set && imgSrcDesc.get) {
                         const rewriteHiResAvatarUrl = (url) => {
@@ -4002,12 +4154,18 @@ enum DesktopIdentityScripts {
                             if (url.indexOf("/attachments/") !== -1) return url;
                             const inVC = Boolean(document.body && document.body.classList.contains("lander-in-vc"));
                             if (url.indexOf("/banners/") !== -1 || url.indexOf("/guild-events/") !== -1) {
-                                return url.replace(/([?&]size=)(?:320|480|512|600|640|1024|2048|4096)\b/i, "$1256");
+                                let out = url.replace(/([?&]size=)(?:320|480|512|600|640|1024|2048|4096)\b/i, "$1256");
+                                if (inVC) {
+                                    out = out.replace(/\.gif(\?|$)/i, ".webp$1");
+                                    out = out.replace(/([?&]animated=)true\b/i, "$1false");
+                                }
+                                return out;
                             }
                             if (url.indexOf("/avatars/") !== -1 || url.indexOf("/icons/") !== -1 || url.indexOf("/emojis/") !== -1 || url.indexOf("/avatar-decoration") !== -1 || url.indexOf("/role-icons/") !== -1 || url.indexOf("/clan-badges/") !== -1) {
                                 const cap = inVC ? "48" : "64";
                                 let out = url.replace(/([?&]size=)(?:80|96|128|160|240|256|300|320|480|512|600|640|1024|2048|4096)\b/i, "$1" + cap);
                                 if (inVC) {
+                                    out = out.replace(/\.gif(\?|$)/i, ".webp$1");
                                     out = out.replace(/([?&]animated=)true\b/i, "$1false");
                                     out = out.replace(/([?&]passthrough=)true\b/i, "$1false");
                                 }
@@ -4296,41 +4454,84 @@ enum DesktopIdentityScripts {
             if (existingStyle) {
                 existingStyle.remove();
             }
-            // v10.17 ZERO-BUG + ZERO-CRASH COMPENSATED HTML TRANSFORM:
-            // 1) NEVER use `html { zoom: s }` — WebKit breaks <svg><foreignObject> server icons,
-            //    100vh/100vw, ResizeObserver, and double-scales getBoundingClientRect()!
-            // 2) Persistent `<style id="lander-zoom-sheet">` with !important ensures Discord's
-            //    SPA server-switch/theme updates NEVER wipe html width/height/transform!
-            // 3) Paired with capped virtual area (<=2.8M pt²) + capped physical bounds (<=520K pt²)
-            //    -> crisp round server icons, edge-to-edge layout, pixel-exact popups, ZERO Jetsam!
+            // v10.18 ZERO-QUADRANT-BUG + ZERO-CRASH EDGE-TO-EDGE HYBRID TRANSFORM:
+            // 1) Keep #lander-zoom-sheet at the VERY END of <head> so it ALWAYS wins over installDesktopCSS & Discord CSS.
+            // 2) Override Discord's 100vw/100vh/100dvh root shells (#app-mount > div, appAsidePanelWrapper_, notAppAsidePanel_,
+            //    notAppAsidePanel_ > app_, layers_, layers_ > layer_, errorPage_, standardSidebarView_) to 100% of virtualW × virtualH
+            //    so Discord NEVER shrinks into a 55% top-left quadrant!
+            // 3) Notify WebKit-safe matchMedia listeners on resolution change.
+            const headOrRoot = document.head || root;
             let sheet = document.getElementById("lander-zoom-sheet");
             if (!sheet) {
                 sheet = document.createElement("style");
                 sheet.id = "lander-zoom-sheet";
-                (document.head || root).appendChild(sheet);
+            }
+            if (headOrRoot && sheet.parentNode !== headOrRoot || (headOrRoot && headOrRoot.lastElementChild !== sheet)) {
+                headOrRoot.appendChild(sheet);
             }
             if (useHybrid) {
+                root.style.setProperty("--lander-vw", "\(vwStr)px");
+                root.style.setProperty("--lander-vh", "\(vhStr)px");
                 sheet.textContent = [
+                    ":root {",
+                    "  --lander-vw: \(vwStr)px;",
+                    "  --lander-vh: \(vhStr)px;",
+                    "}",
                     "html {",
+                    "  position: fixed !important;",
+                    "  top: 0 !important;",
+                    "  left: 0 !important;",
                     "  width: \(vwStr)px !important;",
                     "  height: \(vhStr)px !important;",
+                    "  min-width: \(vwStr)px !important;",
+                    "  min-height: \(vhStr)px !important;",
+                    "  max-width: none !important;",
+                    "  max-height: none !important;",
                     "  transform: scale(\(scaleStr)) !important;",
                     "  transform-origin: 0 0 !important;",
                     "  zoom: normal !important;",
                     "  overflow: \(scrollMode) !important;",
                     "}",
                     "body, #app-mount {",
-                    "  width: 100% !important;",
-                    "  height: 100% !important;",
+                    "  width: \(vwStr)px !important;",
+                    "  height: \(vhStr)px !important;",
+                    "  min-width: \(vwStr)px !important;",
+                    "  min-height: \(vhStr)px !important;",
+                    "  max-width: none !important;",
+                    "  max-height: none !important;",
                     "  transform: none !important;",
                     "  zoom: normal !important;",
+                    "}",
+                    "#app-mount > div,",
+                    "#app-mount [class*='appAsidePanelWrapper_'],",
+                    "#app-mount [class*='notAppAsidePanel_'],",
+                    "#app-mount [class*='notAppAsidePanel_'] > [class*='app_'],",
+                    "#app-mount [class*='layers_'],",
+                    "#app-mount [class*='layers_'] > [class*='layer_'],",
+                    "#app-mount [class*='layers_'] > [class*='layer_'] > div,",
+                    "#app-mount [class*='bg_'],",
+                    "#app-mount [class*='errorPage_'],",
+                    "#app-mount [class*='splashBackground_'],",
+                    "#app-mount [class*='standardSidebarView_'],",
+                    "#app-mount > [class*='layerContainer_'] {",
+                    "  width: 100% !important;",
+                    "  height: 100% !important;",
+                    "  min-width: 100% !important;",
+                    "  min-height: 100% !important;",
+                    "  max-width: none !important;",
+                    "  max-height: none !important;",
                     "}"
                 ].join("\\n");
             } else {
+                root.style.removeProperty("--lander-vw");
+                root.style.removeProperty("--lander-vh");
                 sheet.textContent = [
                     "html {",
+                    "  position: static !important;",
                     "  width: 100% !important;",
                     "  height: 100% !important;",
+                    "  min-width: 0 !important;",
+                    "  min-height: 0 !important;",
                     "  transform: none !important;",
                     "  zoom: normal !important;",
                     "  overflow: \(scrollMode) !important;",
@@ -4341,11 +4542,17 @@ enum DesktopIdentityScripts {
             root.style.setProperty("-webkit-text-size-adjust", "none", "important");
             root.style.setProperty("overflow", "\(scrollMode)", "important");
             if (useHybrid) {
+                root.style.setProperty("position", "fixed", "important");
+                root.style.setProperty("top", "0", "important");
+                root.style.setProperty("left", "0", "important");
                 root.style.setProperty("width", "\(vwStr)px", "important");
                 root.style.setProperty("height", "\(vhStr)px", "important");
                 root.style.setProperty("transform", "scale(\(scaleStr))", "important");
                 root.style.setProperty("transform-origin", "0 0", "important");
             } else {
+                root.style.removeProperty("position");
+                root.style.removeProperty("top");
+                root.style.removeProperty("left");
                 root.style.removeProperty("width");
                 root.style.removeProperty("height");
                 root.style.removeProperty("transform");
@@ -4356,8 +4563,8 @@ enum DesktopIdentityScripts {
                 body.style.removeProperty("transform");
                 body.style.removeProperty("transform-origin");
                 if (useHybrid) {
-                    body.style.setProperty("width", "100%", "important");
-                    body.style.setProperty("height", "100%", "important");
+                    body.style.setProperty("width", "\(vwStr)px", "important");
+                    body.style.setProperty("height", "\(vhStr)px", "important");
                 } else {
                     body.style.removeProperty("width");
                     body.style.removeProperty("height");
@@ -4372,8 +4579,8 @@ enum DesktopIdentityScripts {
                 mount.style.removeProperty("transform");
                 mount.style.removeProperty("transform-origin");
                 if (useHybrid) {
-                    mount.style.setProperty("width", "100%", "important");
-                    mount.style.setProperty("height", "100%", "important");
+                    mount.style.setProperty("width", "\(vwStr)px", "important");
+                    mount.style.setProperty("height", "\(vhStr)px", "important");
                 } else {
                     mount.style.removeProperty("width");
                     mount.style.removeProperty("height");
@@ -4383,6 +4590,9 @@ enum DesktopIdentityScripts {
                 try { window.scrollTo(0, 0); } catch (_) {}
             }
             const dimsChanged = Math.abs(prevVW - nextVW) > 1 || Math.abs(prevVH - nextVH) > 1 || Math.abs(prevScale - nextScale) > 0.002;
+            if (dimsChanged && typeof window.__landerNotifyMatchMediaChange === "function") {
+                try { window.__landerNotifyMatchMediaChange(); } catch (_) {}
+            }
             if (dimsChanged && !window.__landerResizeRafPending) {
                 window.__landerResizeRafPending = true;
                 requestAnimationFrame(() => {

@@ -909,16 +909,17 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         lastAppliedZoom = targetWZoom
         lastAppliedZoomHeight = targetHZoom
 
-        // v10.17 ZERO-CRASH + ZERO-DISTORTION VIRTUAL AREA CAP (<=2.8M pt²) + SAFE PHYSICAL BOUNDS (<=520K pt²):
-        // 1) Uniformly caps virtualW * virtualH <= 2.8M pt² (and height <= 2200) so portrait 1080p/2K/3K/4K
-        //    NEVER allocates 7.4M-11M pt² composited layers or stretches aspect ratio!
-        // 2) Physical `webView.bounds` NEVER exceeds 1080×720 / 520_000 pt² (~15 MB VRAM max at @3x).
-        // 3) Paired with persistent stylesheet-backed `html { transform: scale(cssScale) }` -> crisp round
-        //    server icons, edge-to-edge layout, pixel-exact popups, and ZERO resolution drop on server tap!
+        // v10.18 SINGLE-SURFACE PURE UIKIT ZONE (<=1.05M pt²) + LOW-VRAM HYBRID ZONE (<=1.85M pt²):
+        // 1) Up to 1520×920 / 1_050_000 pt² (Auto HD, Compact, 1280p, >=60% zoom), run 100% pure UIKit
+        //    bounds + CGAffineTransform (`cssScale = 1.0`) — ONE single backing surface (~29-37 MB VRAM),
+        //    ZERO `html { transform }` extra layer, ZERO 100vw/100vh mismatch!
+        // 2) Above 1.05M pt² (1080p 1920px, Curvo 21:9, 2K/3K/4K/5K, Portrait HD/1080p), cap virtual area
+        //    proportionally to <= 1.85M pt² (-34% GPU VRAM vs v10.17's 2.8M pt²) and cap physical bounds
+        //    to <= 1040×680 / 500_000 pt² paired with edge-to-edge root shell CSS overrides!
         let minDimPt = 180.0
-        let maxVirtualWidth = 3840.0
-        let maxVirtualHeight = 2200.0
-        let maxVirtualArea = 2_800_000.0
+        let maxVirtualWidth = 2560.0
+        let maxVirtualHeight = 1800.0
+        let maxVirtualArea = 1_850_000.0
         var virtualW = max(Double(viewWidth) / targetWZoom, minDimPt)
         var virtualH = max(Double(viewHeight) / targetHZoom, minDimPt)
         let isUniformZoom = abs(targetWZoom - targetHZoom) < 0.002
@@ -944,17 +945,28 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             }
         }
 
-        let maxPhysWidth = 1080.0
-        let maxPhysHeight = 720.0
-        let maxPhysArea = 520_000.0
+        let pureMaxWidth = 1520.0
+        let pureMaxHeight = 920.0
+        let pureMaxArea = 1_050_000.0
+        let fitsPureNative = (virtualW <= pureMaxWidth)
+            && (virtualH <= pureMaxHeight)
+            && ((virtualW * virtualH) <= pureMaxArea)
 
-        var k = 1.0
-        if virtualW > maxPhysWidth { k = min(k, maxPhysWidth / virtualW) }
-        if virtualH > maxPhysHeight { k = min(k, maxPhysHeight / virtualH) }
-        if (virtualW * k) * (virtualH * k) > maxPhysArea {
-            k = min(k, sqrt(maxPhysArea / (virtualW * virtualH)))
+        let cssScale: Double
+        if fitsPureNative {
+            cssScale = 1.0
+        } else {
+            let maxPhysWidth = 1040.0
+            let maxPhysHeight = 680.0
+            let maxPhysArea = 500_000.0
+            var k = 1.0
+            if virtualW > maxPhysWidth { k = min(k, maxPhysWidth / virtualW) }
+            if virtualH > maxPhysHeight { k = min(k, maxPhysHeight / virtualH) }
+            if (virtualW * k) * (virtualH * k) > maxPhysArea {
+                k = min(k, sqrt(maxPhysArea / (virtualW * virtualH)))
+            }
+            cssScale = (k < 0.995) ? max(0.12, k) : 1.0
         }
-        let cssScale = (k < 0.995) ? max(0.12, k) : 1.0
         let bw = max(minDimPt, virtualW * cssScale)
         let bh = max(minDimPt, virtualH * cssScale)
 
@@ -1496,7 +1508,7 @@ struct DesktopWebView: UIViewRepresentable {
                         self.memoryPressureThrottled = true
                         self.screenSharePauseUntil = CFAbsoluteTimeGetCurrent() + 2.5
                     }
-                    self.trimTransientMemory(includeWebMemory: true)
+                    self.trimTransientMemory(includeWebMemory: true, purgeWebKitMemoryCache: true)
                 }
             }
 
@@ -1515,15 +1527,17 @@ struct DesktopWebView: UIViewRepresentable {
             }
         }
 
-        private func trimTransientMemory(includeWebMemory: Bool) {
+        private func trimTransientMemory(includeWebMemory: Bool, purgeWebKitMemoryCache: Bool = false) {
             URLCache.shared.removeAllCachedResponses()
             DiscordUpdaterModule.shared.releaseTransientMemory()
             DiscordVoiceModule.shared.clearSFXCache()
             DiscordRustBridge.shared.cacheClear()
-            WKWebsiteDataStore.default().removeData(
-                ofTypes: [WKWebsiteDataTypeMemoryCache],
-                modifiedSince: Date(timeIntervalSince1970: 0)
-            ) {}
+            if purgeWebKitMemoryCache {
+                WKWebsiteDataStore.default().removeData(
+                    ofTypes: [WKWebsiteDataTypeMemoryCache],
+                    modifiedSince: Date(timeIntervalSince1970: 0)
+                ) {}
+            }
             if includeWebMemory {
                 // DesktopIdentityScripts.relieveMemoryJS() invokes window.__landerTrimWebMemory()
                 mainWebView?.evaluateJavaScript(
@@ -2315,7 +2329,7 @@ struct DesktopWebView: UIViewRepresentable {
             }
 
             // Shed transient caches immediately before recovery so Jetsam stays happy.
-            trimTransientMemory(includeWebMemory: false)
+            trimTransientMemory(includeWebMemory: false, purgeWebKitMemoryCache: true)
 
             let targetURL = webView.url ?? lastStableURL ?? DiscordPreferences.shared.releaseChannel.appURL
 
