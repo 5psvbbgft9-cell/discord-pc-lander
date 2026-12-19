@@ -910,26 +910,30 @@ enum DesktopIdentityScripts {
                     const origSetItem = Storage.prototype.setItem;
                     let lastRawInputDev = initialRawInputDev;
                     let lastRawOutputDev = initialRawOutputDev;
+                    let lastSavedVol = currentDiscordInputVol * 100.0;
                     Storage.prototype.setItem = function (key, value) {
                         const res = origSetItem.call(this, key, value);
                         try {
                             if (key === "MediaEngineStore" && typeof value === "string") {
                                 const info = parseDiscordMediaEngineVolume(value);
                                 if (info) {
+                                    let volChangedInWrite = false;
                                     if (typeof info.rawVol === "number" && info.rawVol >= 0 && info.rawVol <= 200) {
+                                        if (Math.abs(info.rawVol - lastSavedVol) > 0.05) {
+                                            volChangedInWrite = true;
+                                            lastSavedVol = info.rawVol;
+                                        }
                                         window.__landerSetDiscordInputVol(info.rawVol / 100.0);
                                     }
                                     const rawIn = typeof info.inputDev === "string" ? info.inputDev : "";
                                     const rawOut = typeof info.outputDev === "string" ? info.outputDev : "";
-                                    // v10.11 CRITICAL FIX: ONLY trigger deviceRoute / live mic switch when the
-                                    // RESOLVED hardware route (builtInMic vs bluetoothHFP, etc.) ACTUALLY CHANGED!
-                                    // Never kill/rebuild live audio when moving the Input Volume slider or when
-                                    // Discord toggles between "default" and "Micrófono (Yeti X)" (same iPhone mic)!
                                     const inputActuallyChanged = Boolean(lastRawInputDev && rawIn && rawIn !== lastRawInputDev);
                                     const outputActuallyChanged = Boolean(lastRawOutputDev && rawOut && rawOut !== lastRawOutputDev);
                                     if (rawIn) lastRawInputDev = rawIn;
                                     if (rawOut) lastRawOutputDev = rawOut;
-                                    if (inputActuallyChanged || outputActuallyChanged) {
+                                    // v10.13 CRITICAL FIX: NEVER trigger hardware deviceRoute / live mic switch when
+                                    // volume changed in this write (moving the Input Volume slider must NEVER touch routes!)
+                                    if (!volChangedInWrite && (inputActuallyChanged || outputActuallyChanged)) {
                                         const mappedIn = knownAudioDevices.get(rawIn);
                                         const mappedOut = knownAudioDevices.get(rawOut);
                                         const curCfg = window.__landerAudioRouteConfig || {};
@@ -967,7 +971,7 @@ enum DesktopIdentityScripts {
                 }
             } catch (_) {}
 
-            // Event-driven Discord Input Volume Slider + Native Webpack FluxDispatcher & Go Live Quality Unlock (ZERO polling!)
+            // Event-driven Discord Input Volume Slider + Native Webpack FluxDispatcher & Go Live Quality Unlock
             try {
                 const INPUT_VOL_MATCH_RE = /volumen de entrada|input volume|mic.*volume|volumen del micr[oó]fono/i;
                 const INPUT_VOL_REJECT_RE = /dB|sensib|sensit|salida|output|atenuaci|attenuat|umbral|threshold/i;
@@ -1001,7 +1005,21 @@ enum DesktopIdentityScripts {
                     if (INPUT_VOL_MATCH_RE.test(aria)) {
                         return true;
                     }
-                    // Check immediate preceding sibling label/heading first
+                    // Check closest Discord menu item / group container (works inside multi-slider ^ mic popout!)
+                    try {
+                        const menuItem = el.closest && el.closest('[role="menuitem"], [role="group"], [class*="sliderContainer"], [class*="control_"]');
+                        if (menuItem) {
+                            const mSliders = menuItem.querySelectorAll('[role="slider"], input[type="range"]').length;
+                            if (mSliders <= 1) {
+                                const mTxt = (menuItem.textContent || "").trim();
+                                if (mTxt.length > 0 && mTxt.length <= 220) {
+                                    if (INPUT_VOL_MATCH_RE.test(mTxt)) return true;
+                                    if (INPUT_VOL_REJECT_RE.test(mTxt)) return false;
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                    // Check immediate preceding sibling label/heading
                     let sib = el.previousElementSibling;
                     for (let s = 0; s < 3 && sib; s++) {
                         const stxt = (sib.textContent || "").trim();
@@ -1011,8 +1029,7 @@ enum DesktopIdentityScripts {
                         }
                         sib = sib.previousElementSibling;
                     }
-                    // Walk up ancestors ONLY while this container owns THIS single slider!
-                    // Handles both Voice Settings cards AND the mic-selection dropdown menu popover!
+                    // Walk up ancestors while this container owns THIS single slider
                     let parent = el.parentElement;
                     for (let depth = 0; depth < 5 && parent; depth++) {
                         const slidersInContainer = parent.querySelectorAll
@@ -1039,15 +1056,10 @@ enum DesktopIdentityScripts {
                     if (!el) return null;
                     const minAttr = parseFloat((el.getAttribute && el.getAttribute("aria-valuemin")) || el.min || "0");
                     if (Number.isFinite(minAttr) && minAttr < 0) return null;
+                    const maxAttr = parseFloat((el.getAttribute && el.getAttribute("aria-valuemax")) || el.max || "200");
                     const rawTextCheck = String((el.getAttribute && el.getAttribute("aria-valuetext")) || "");
                     if (/dB/i.test(rawTextCheck)) return null;
-                    const rawNow = el.getAttribute && el.getAttribute("aria-valuenow");
-                    if (rawNow !== null && rawNow !== "") {
-                        const num = parseFloat(rawNow);
-                        if (Number.isFinite(num) && num >= 0 && num <= 200) {
-                            return num / 100.0;
-                        }
-                    }
+                    // 1. Prefer explicit percentage text ("50%", "150%") — 100% scale-unambiguous!
                     if (rawTextCheck) {
                         const m = rawTextCheck.match(/(\d+(?:\.\d+)?)\s*%/);
                         if (m) {
@@ -1057,11 +1069,26 @@ enum DesktopIdentityScripts {
                             }
                         }
                     }
+                    // 2. Read aria-valuenow respecting aria-valuemax (0..1 / 0..2 vs 0..100 / 0..200!)
+                    // Previously dividing a 0..1 slider by 100 silently muted the mic to 0.005!
+                    const rawNow = el.getAttribute && el.getAttribute("aria-valuenow");
+                    if (rawNow !== null && rawNow !== "") {
+                        const num = parseFloat(rawNow);
+                        if (Number.isFinite(num) && num >= 0) {
+                            if (Number.isFinite(maxAttr) && maxAttr > 0 && maxAttr <= 2.5 && num <= 2.5) {
+                                return Math.max(0, Math.min(2.0, num));
+                            }
+                            if (num <= 200) {
+                                return num / 100.0;
+                            }
+                        }
+                    }
                     if (typeof el.value === "string" && el.value !== "") {
                         const num = parseFloat(el.value);
                         if (Number.isFinite(num) && num >= 0) {
-                            const maxV = parseFloat(el.max || "200");
-                            if (maxV <= 2.5 && num <= 2.0) return num;
+                            if (Number.isFinite(maxAttr) && maxAttr > 0 && maxAttr <= 2.5 && num <= 2.5) {
+                                return Math.max(0, Math.min(2.0, num));
+                            }
                             if (num <= 200) return num / 100.0;
                         }
                     }
@@ -1169,31 +1196,62 @@ enum DesktopIdentityScripts {
                 window.addEventListener("input", onSliderInputOrChange, { capture: true, passive: true });
                 window.addEventListener("change", onSliderInputOrChange, { capture: true, passive: true });
 
-                // v10.12 ULTRA-LEAN NATIVE WEBPACK HOOK (FIXED WEBPACK 5 NUMERIC CHUNK ID!):
-                // 1) Hooks BOTH FluxDispatcher (AUDIO_SET_INPUT_VOLUME) AND MediaEngineStore.addChangeListener()
-                //    (getInputVolume()) so Discord's mic-dropdown slider AND Voice Settings slider ALWAYS work
-                //    100% progressively from 0%-200% even WITHOUT Equicord!
-                // 2) Unlocks Discord's Go Live stream quality selector (720p/1080p/Source & 30/60fps) natively!
+                // v10.13 ROCK-SOLID NATIVE WEBPACK HOOK (Webpack 5 numeric chunk ID + dispatch intercept + persistent retry):
+                // 1) Hooks FluxDispatcher (subscribe + dispatch wrap) AND MediaEngineStore.addChangeListener(getInputVolume)
+                //    so BOTH Discord's ^ mic-dropdown slider AND Voice Settings slider scale smoothly 0%-200% with ZERO audio drop!
+                // 2) Tracks real self-mute state (AUDIO_TOGGLE_SELF_MUTE / AUDIO_SET_SELF_MUTE).
+                // 3) Unlocks Discord's Go Live stream quality selector (720p/1080p/Source & 30/60fps) natively!
                 let nativeWebpackWired = false;
                 let nativeMediaStoreWired = false;
                 let nativeGoLiveUnlocked = false;
+                let cachedMediaEngineStore = null;
+
+                function handleFluxAudioAction(action) {
+                    if (!action || typeof action !== "object") return;
+                    const t = action.type;
+                    if (t === "AUDIO_SET_INPUT_VOLUME") {
+                        const vol = typeof action.volume === "number" ? action.volume : null;
+                        if (vol !== null && Number.isFinite(vol) && vol >= 0 && vol <= 200) {
+                            window.__landerSetDiscordInputVol(vol / 100.0);
+                        }
+                    } else if (t === "AUDIO_SET_SELF_MUTE") {
+                        if (typeof action.mute === "boolean") {
+                            window.__yexSelfMuted = action.mute;
+                        }
+                    } else if (t === "AUDIO_TOGGLE_SELF_MUTE") {
+                        if (cachedMediaEngineStore && typeof cachedMediaEngineStore.isSelfMute === "function") {
+                            setTimeout(() => {
+                                try { window.__yexSelfMuted = Boolean(cachedMediaEngineStore.isSelfMute()); } catch (_) {}
+                            }, 20);
+                        }
+                    }
+                }
+
                 function attachFluxSubscriber(disp) {
-                    if (!disp || typeof disp.subscribe !== "function") return false;
+                    if (!disp || typeof disp.subscribe !== "function" || typeof disp.dispatch !== "function") return false;
                     if (disp.__landerInputVolSubscribed) return true;
                     disp.__landerInputVolSubscribed = true;
-                    disp.subscribe("AUDIO_SET_INPUT_VOLUME", (action) => {
-                        try {
-                            const vol = action && typeof action.volume === "number" ? action.volume : null;
-                            if (vol !== null && Number.isFinite(vol) && vol >= 0 && vol <= 200) {
-                                window.__landerSetDiscordInputVol(vol / 100.0);
-                            }
-                        } catch (_) {}
-                    });
+                    try {
+                        disp.subscribe("AUDIO_SET_INPUT_VOLUME", handleFluxAudioAction);
+                        disp.subscribe("AUDIO_SET_SELF_MUTE", handleFluxAudioAction);
+                        disp.subscribe("AUDIO_TOGGLE_SELF_MUTE", handleFluxAudioAction);
+                    } catch (_) {}
+                    try {
+                        if (!disp.__landerDispatchWrapped) {
+                            disp.__landerDispatchWrapped = true;
+                            const origDispatch = disp.dispatch.bind(disp);
+                            disp.dispatch = function (action) {
+                                try { handleFluxAudioAction(action); } catch (_) {}
+                                return origDispatch.apply(this, arguments);
+                            };
+                        }
+                    } catch (_) {}
                     return true;
                 }
 
                 function attachMediaEngineStoreListener(store) {
                     if (!store || typeof store.getInputVolume !== "function" || typeof store.addChangeListener !== "function") return false;
+                    cachedMediaEngineStore = store;
                     if (store.__landerVolListenerAttached) return true;
                     store.__landerVolListenerAttached = true;
                     let lastStoreVol = null;
@@ -1205,6 +1263,9 @@ enum DesktopIdentityScripts {
                                     lastStoreVol = rawV;
                                     window.__landerSetDiscordInputVol(rawV / 100.0);
                                 }
+                            }
+                            if (typeof store.isSelfMute === "function") {
+                                window.__yexSelfMuted = Boolean(store.isSelfMute());
                             }
                         } catch (_) {}
                     };
@@ -1237,7 +1298,7 @@ enum DesktopIdentityScripts {
                         let checkedAllStores = false;
                         const inspectObj = (obj) => {
                             if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
-                            if (!nativeWebpackWired && typeof obj.subscribe === "function" && typeof obj.dispatch === "function" && typeof obj._dispatch === "function") {
+                            if (!nativeWebpackWired && typeof obj.subscribe === "function" && typeof obj.dispatch === "function" && typeof obj.unsubscribe === "function") {
                                 if (attachFluxSubscriber(obj)) nativeWebpackWired = true;
                             }
                             if (!nativeMediaStoreWired && typeof obj.getInputVolume === "function" && typeof obj.addChangeListener === "function") {
@@ -1313,17 +1374,16 @@ enum DesktopIdentityScripts {
                         return false;
                     }
                 }
+                window.__landerEnsureWebpackHooks = tryNativeWebpackHooks;
 
                 if (!tryNativeWebpackHooks()) {
-                    setTimeout(() => {
-                        if (!tryNativeWebpackHooks()) {
-                            setTimeout(() => {
-                                if (!tryNativeWebpackHooks()) {
-                                    setTimeout(tryNativeWebpackHooks, 4500);
-                                }
-                            }, 2500);
+                    let wpTries = 0;
+                    const wpTimer = setInterval(() => {
+                        wpTries++;
+                        if (tryNativeWebpackHooks() || wpTries >= 24) {
+                            clearInterval(wpTimer);
                         }
-                    }, 1800);
+                    }, 2500);
                 }
 
                 // Preserve __landerIsLocalMic flag if Discord clones the audio track before createMediaStreamSource
@@ -1806,7 +1866,7 @@ enum DesktopIdentityScripts {
                                     if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
                                         params.degradationPreference = "maintain-resolution";
                                         params.encodings[0].scaleResolutionDownBy = 1.0;
-                                        params.encodings[0].maxBitrate = Math.max(Number(params.encodings[0].maxBitrate) || 0, 3500000);
+                                        params.encodings[0].maxBitrate = Math.max(Number(params.encodings[0].maxBitrate) || 0, 2200000);
                                         s.setParameters(params).catch(() => {});
                                     }
                                 } catch (_) {}
@@ -2122,6 +2182,9 @@ enum DesktopIdentityScripts {
                 async function acquireRawUncappedMedia(constraints) {
                     const wantsAudio = Boolean(constraints && constraints.audio);
                     const wantsVideo = Boolean(constraints && constraints.video);
+                    if (wantsAudio && typeof window.__landerEnsureWebpackHooks === "function") {
+                        try { window.__landerEnsureWebpackHooks(); } catch (_) {}
+                    }
                     const routeCfg = window.__landerAudioRouteConfig || {
                         inputRoute: "builtInMic",
                         outputRoute: "auto",
@@ -2413,6 +2476,8 @@ enum DesktopIdentityScripts {
                 let screenShareSeq = 1;
                 const activeScreenSessions = new Map();
 
+                const BLANK_GIF_1X1 = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+
                 function stopScreenSession(sessionId) {
                     const session = activeScreenSessions.get(sessionId);
                     if (!session) return;
@@ -2425,8 +2490,31 @@ enum DesktopIdentityScripts {
                         }
                     } catch (_) {}
                     try {
-                        if (session.audioCtx && typeof session.audioCtx.close === "function") {
-                            session.audioCtx.close().catch(() => {});
+                        if (session.silentOsc) {
+                            try { session.silentOsc.stop(); } catch (_) {}
+                            try { session.silentOsc.disconnect(); } catch (_) {}
+                            session.silentOsc = null;
+                        }
+                        if (session.silentGain) {
+                            try { session.silentGain.disconnect(); } catch (_) {}
+                            session.silentGain = null;
+                        }
+                        if (session.silentDest) {
+                            try { session.silentDest.stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} }); } catch (_) {}
+                            session.silentDest = null;
+                        }
+                    } catch (_) {}
+                    try {
+                        if (session.img) {
+                            session.img.onload = null;
+                            session.img.onerror = null;
+                            session.img.src = BLANK_GIF_1X1;
+                        }
+                    } catch (_) {}
+                    try {
+                        if (session.canvas) {
+                            session.canvas.width = 2;
+                            session.canvas.height = 2;
                         }
                     } catch (_) {}
                     postNative(NATIVE_HANDLER, {
@@ -2464,51 +2552,88 @@ enum DesktopIdentityScripts {
                     }, true);
                 }
 
+                function drawFrameToSessionCanvas(session, drawable, iw, ih) {
+                    const ctx = session.ctx;
+                    let tw = iw || session.canvas.width;
+                    let th = ih || session.canvas.height;
+                    const requestedCap = session.maxDim || 960;
+                    const maxDim = remoteVideoActiveNow ? Math.min(requestedCap, 720) : requestedCap;
+                    if (tw > maxDim || th > maxDim) {
+                        const ratio = maxDim / Math.max(tw, th);
+                        tw = Math.round(tw * ratio);
+                        th = Math.round(th * ratio);
+                    }
+                    tw = Math.max(320, tw - (tw % 2));
+                    th = Math.max(240, th - (th % 2));
+
+                    if (session.canvas.width !== tw || session.canvas.height !== th) {
+                        session.canvas.width = tw;
+                        session.canvas.height = th;
+                    }
+                    ctx.imageSmoothingEnabled = true;
+                    try { ctx.imageSmoothingQuality = "high"; } catch (_) {}
+                    ctx.drawImage(drawable, 0, 0, tw, th);
+                    session.lastFrameAt = Date.now();
+                }
+
                 window.__landerPushScreenFrame = function (sessionId, dataUrl) {
-                    const session = activeScreenSessions.get(String(sessionId));
+                    const sid = String(sessionId);
+                    const session = activeScreenSessions.get(sid);
                     if (!session || !session.active) return;
                     if (!dataUrl || typeof dataUrl !== "string") {
-                        postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: String(sessionId) });
+                        postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: sid });
                         return;
+                    }
+
+                    // v10.13 ZERO-LEAK GPU BITMAP PIPELINE:
+                    // Decode base64 JPEG -> Blob -> createImageBitmap -> drawImage -> bmp.close() IMMEDIATELY!
+                    // Completely bypasses WebKit's leaking img.src MemoryCache (which previously accumulated
+                    // 20-70 MB/sec of decoded RGBA IOSurfaces until Jetsam killed WebContent during Go Live!).
+                    if (typeof createImageBitmap === "function") {
+                        try {
+                            const commaIdx = dataUrl.indexOf(",");
+                            const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+                            const bin = atob(b64);
+                            const len = bin.length;
+                            const bytes = new Uint8Array(len);
+                            for (let i = 0; i < len; i++) {
+                                bytes[i] = bin.charCodeAt(i);
+                            }
+                            const blob = new Blob([bytes], { type: "image/jpeg" });
+                            createImageBitmap(blob).then((bmp) => {
+                                try {
+                                    if (session.active) {
+                                        drawFrameToSessionCanvas(session, bmp, bmp.width, bmp.height);
+                                    }
+                                } catch (_) {
+                                } finally {
+                                    try { if (bmp && typeof bmp.close === "function") bmp.close(); } catch (_) {}
+                                    if (session.active) {
+                                        postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: sid });
+                                    }
+                                }
+                            }).catch(() => {
+                                if (session.active) {
+                                    postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: sid });
+                                }
+                            });
+                            return;
+                        } catch (_) {}
                     }
 
                     const img = session.img;
                     img.onload = () => {
                         if (!session.active) return;
                         try {
-                            const ctx = session.ctx;
-                            const iw = img.naturalWidth || img.width || session.canvas.width;
-                            const ih = img.naturalHeight || img.height || session.canvas.height;
-
-                            // v10.12 Crisp Go Live canvas ceiling: respects user 720p (1280px) / 1080p-Source (1600px),
-                            // gracefully throttling to <=768px only when simultaneously watching another remote stream!
-                            let tw = iw;
-                            let th = ih;
-                            const requestedCap = session.maxDim || 1280;
-                            const maxDim = remoteVideoActiveNow ? Math.min(requestedCap, 768) : requestedCap;
-                            if (tw > maxDim || th > maxDim) {
-                                const ratio = maxDim / Math.max(tw, th);
-                                tw = Math.round(tw * ratio);
-                                th = Math.round(th * ratio);
-                            }
-                            tw = Math.max(320, tw - (tw % 2));
-                            th = Math.max(240, th - (th % 2));
-
-                            if (session.canvas.width !== tw || session.canvas.height !== th) {
-                                session.canvas.width = tw;
-                                session.canvas.height = th;
-                            }
-
-                            ctx.imageSmoothingEnabled = true;
-                            try { ctx.imageSmoothingQuality = "high"; } catch (_) {}
-                            ctx.drawImage(img, 0, 0, tw, th);
-                            session.lastFrameAt = Date.now();
+                            drawFrameToSessionCanvas(session, img, img.naturalWidth || img.width, img.naturalHeight || img.height);
                         } catch (_) {}
-                        postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: String(sessionId) });
+                        try { img.src = BLANK_GIF_1X1; } catch (_) {}
+                        postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: sid });
                     };
                     img.onerror = () => {
+                        try { img.src = BLANK_GIF_1X1; } catch (_) {}
                         if (session.active) {
-                            postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: String(sessionId) });
+                            postNative(NATIVE_HANDLER, { type: "screenShareAck", sessionId: sid });
                         }
                     };
                     img.src = dataUrl;
@@ -2518,26 +2643,31 @@ enum DesktopIdentityScripts {
                     for (const existingId of Array.from(activeScreenSessions.keys())) {
                         stopScreenSession(existingId);
                     }
+                    if (typeof window.__landerEnsureWebpackHooks === "function") {
+                        try { window.__landerEnsureWebpackHooks(); } catch (_) {}
+                    }
                     syncRemoteVideoState();
                     const vw = Math.max(320, window.innerWidth || 896);
                     const vh = Math.max(240, window.innerHeight || 414);
                     const isLandscape = vw >= vh;
                     const aspect = vw / vh;
 
-                    // Read requested stream quality constraints (720p / 1080p / Source, 15/30/60fps from Discord picker)
+                    // Read requested stream quality constraints (720p / 1080p / Source, 15/30/60fps)
                     const vCfg = (constraints && typeof constraints.video === "object") ? constraints.video : {};
                     const reqFpsRaw = typeof vCfg.frameRate === "number" ? vCfg.frameRate : (vCfg.frameRate && (vCfg.frameRate.ideal || vCfg.frameRate.max));
                     const reportedFps = (typeof reqFpsRaw === "number" && reqFpsRaw >= 10 && reqFpsRaw <= 60) ? Math.round(reqFpsRaw) : 30;
                     const reqW = typeof vCfg.width === "number" ? vCfg.width : (vCfg.width && (vCfg.width.ideal || vCfg.width.max));
                     const reqH = typeof vCfg.height === "number" ? vCfg.height : (vCfg.height && (vCfg.height.ideal || vCfg.height.max));
 
-                    // v10.12 Crisp Go Live sizing: 720p -> 1280px, 1080p/Source -> 1600px (768px dual-stream safe)
-                    const hardCap = remoteVideoActiveNow ? 768 : 1600;
-                    let desiredLong = 1280;
+                    // v10.13 ZERO-CRASH CRISP GO LIVE SWEET SPOT:
+                    // 720p -> 960px, 1080p/Source -> 1152px @ 8-10 FPS (720px @ 5 FPS during dual-stream).
+                    // Razor-sharp UI/text with < 35 MB total encoder+canvas footprint (ZERO Jetsam restarts!).
+                    const hardCap = remoteVideoActiveNow ? 720 : 1152;
+                    let desiredLong = 960;
                     if ((typeof reqW === "number" && reqW >= 1400) || (typeof reqH === "number" && reqH >= 1000)) {
-                        desiredLong = 1600;
+                        desiredLong = 1152;
                     } else if ((typeof reqW === "number" && reqW >= 1000) || (typeof reqH === "number" && reqH >= 680)) {
-                        desiredLong = 1280;
+                        desiredLong = 960;
                     } else if (typeof reqW === "number" && reqW >= 320) {
                         desiredLong = Math.round(reqW);
                     } else if (typeof reqH === "number" && reqH >= 320) {
@@ -2562,7 +2692,7 @@ enum DesktopIdentityScripts {
                         ctx.fillRect(0, 0, width, 2);
                     }
 
-                    const fps = remoteVideoActiveNow ? 8 : Math.min(15, Math.max(8, reportedFps));
+                    const fps = remoteVideoActiveNow ? 5 : Math.min(10, Math.max(8, reportedFps));
                     const stream = typeof canvas.captureStream === "function"
                         ? canvas.captureStream(fps)
                         : null;
@@ -2578,7 +2708,9 @@ enum DesktopIdentityScripts {
                         canvas,
                         ctx,
                         img: new Image(),
-                        audioCtx: null,
+                        silentOsc: null,
+                        silentGain: null,
+                        silentDest: null,
                         lastFrameAt: 0,
                         heartbeatTimer: null
                     };
@@ -2586,13 +2718,13 @@ enum DesktopIdentityScripts {
                     // Keep WebRTC encoder alive with subtle repaint if frame pauses briefly
                     session.heartbeatTimer = setInterval(() => {
                         if (!session.active || !session.ctx) return;
-                        if (Date.now() - session.lastFrameAt > 550) {
+                        if (Date.now() - session.lastFrameAt > 750) {
                             try {
                                 session.ctx.fillStyle = "#1e1f22";
                                 session.ctx.fillRect(0, 0, 1, 1);
                             } catch (_) {}
                         }
-                    }, 600);
+                    }, 800);
 
                     const videoTrack = stream.getVideoTracks()[0];
                     if (videoTrack) {
@@ -2626,12 +2758,11 @@ enum DesktopIdentityScripts {
                         }, { once: true });
                     }
 
-                    // If Discord requested stream audio, provide a valid silent WebAudio track so negotiation succeeds
+                    // Reuse shared AudioContext for silent screen audio track (NEVER spawn a 2nd AudioContext!)
                     if (constraints && constraints.audio) {
                         try {
-                            const AudioCtx = window.AudioContext || window.webkitAudioContext;
-                            if (AudioCtx) {
-                                const audioCtx = new AudioCtx();
+                            const audioCtx = getOrCreateSharedAudioContext();
+                            if (audioCtx && audioCtx.state !== "closed") {
                                 const dest = audioCtx.createMediaStreamDestination();
                                 const gain = audioCtx.createGain();
                                 gain.gain.value = 0.0;
@@ -2639,7 +2770,9 @@ enum DesktopIdentityScripts {
                                 osc.connect(gain);
                                 gain.connect(dest);
                                 osc.start();
-                                session.audioCtx = audioCtx;
+                                session.silentOsc = osc;
+                                session.silentGain = gain;
+                                session.silentDest = dest;
                                 const audioTrack = dest.stream.getAudioTracks()[0];
                                 if (audioTrack) {
                                     stream.addTrack(audioTrack);

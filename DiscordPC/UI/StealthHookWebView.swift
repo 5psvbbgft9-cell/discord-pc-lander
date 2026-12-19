@@ -209,6 +209,8 @@ struct StealthHookWebView: UIViewRepresentable {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
+                    // Save CPU/IPC/RAM while Go Live screen sharing is active
+                    if self.controller.isScreenSharing { continue }
                     self.controller.evaluateHookJS("window.__landerHookBridge && window.__landerHookBridge.getMeter ? window.__landerHookBridge.getMeter() : null") { raw in
                         guard let jsonStr = raw as? String, !jsonStr.isEmpty, jsonStr != lastPayload else { return }
                         lastPayload = jsonStr
@@ -262,15 +264,44 @@ struct StealthHookWebView: UIViewRepresentable {
                 guard let payload = message.body as? [String: Any] else {
                     return
                 }
-                if (payload["action"] as? String) == "closeStealthUI" {
+                let action = payload["action"] as? String
+                if action == "closeStealthUI" {
                     DiscordPreferences.shared.hookVisible = false
                     return
                 }
-                guard let data = try? JSONSerialization.data(withJSONObject: payload),
-                      let jsonStr = String(data: data, encoding: .utf8) else {
+                let ackKey = (action == "mp3Chunk") ? (payload["ackKey"] as? String) : nil
+                let jsonStr: String? = autoreleasepool {
+                    guard let data = try? JSONSerialization.data(withJSONObject: payload) else {
+                        return nil
+                    }
+                    return String(data: data, encoding: .utf8)
+                }
+                guard let jsonStr else {
+                    if let ackKey, let hookWV = hookWebView {
+                        hookWV.callAsyncJavaScript(
+                            "if(window.__landerOnMp3ChunkAck)window.__landerOnMp3ChunkAck(k);",
+                            arguments: ["k": ackKey],
+                            in: nil,
+                            in: .page,
+                            completionHandler: nil
+                        )
+                    }
                     return
                 }
-                controller.forwardStealthHookMessage(jsonStr)
+                if let ackKey {
+                    controller.forwardStealthHookMessage(jsonStr) { [weak self] in
+                        guard let hookWV = self?.hookWebView else { return }
+                        hookWV.callAsyncJavaScript(
+                            "if(window.__landerOnMp3ChunkAck)window.__landerOnMp3ChunkAck(k);",
+                            arguments: ["k": ackKey],
+                            in: nil,
+                            in: .page,
+                            completionHandler: nil
+                        )
+                    }
+                } else {
+                    controller.forwardStealthHookMessage(jsonStr)
+                }
 
             default:
                 break

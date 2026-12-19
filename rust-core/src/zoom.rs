@@ -2,14 +2,14 @@ use serde::Serialize;
 
 pub const MIN_ZOOM: f64 = 0.01; // 1%
 pub const MAX_ZOOM: f64 = 5.00; // 500%
-// v10.12 ZERO-CRASH HYBRID SAFE-BOUNDS + COMPENSATED HTML TRANSFORM (UP TO 4K / 5K):
+// v10.13 ZERO-CRASH HYBRID SAFE-BOUNDS + COMPENSATED HTML TRANSFORM (UP TO 4K / 5K):
 // 1) Never set WKWebView.pageZoom < 1.0 (shrinks Discord into top-left corner on iOS).
-// 2) Keep physical WKWebView bounds <= MAX_VIRTUAL_AREA_PT2 (1_150_000 pt²) so GPU VRAM NEVER
-//    exceeds ~40 MB — physically impossible to crash WebContent when switching to 2K / 3K / 4K!
+// 2) Keep physical WKWebView bounds <= MAX_VIRTUAL_AREA_PT2 (950_000 pt²) so GPU VRAM NEVER
+//    exceeds ~30 MB — rock-solid even during simultaneous Go Live + Voice Channel + 4K/5K!
 // 3) Below the safe bounds floor, apply uniform css_zoom via compensated html transform: scale(s)
 //    with getBoundingClientRect() + clientX/clientY inverse scaling -> ZERO popup/Settings bugs!
 pub const WK_MIN_NATIVE_SCALE: f64 = 0.42;
-pub const MAX_VIRTUAL_AREA_PT2: f64 = 1_150_000.0;
+pub const MAX_VIRTUAL_AREA_PT2: f64 = 950_000.0;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

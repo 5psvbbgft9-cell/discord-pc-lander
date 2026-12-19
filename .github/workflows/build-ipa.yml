@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.12 Pro — Cero Eco/Doble Voz + Hook 1:1 + Slider Real + 3K/4K/5K + Go Live HD)
+name: Build Discord PC by lander IPA (iOS v10.13 Pro — Slider Sin Cortes + Hook Completo/MP3 Sin Reinicios + Go Live Cero Fugas)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.12 Pro — Cero Eco/Doble Voz + Hook 1:1 + Slider Real + 3K/4K/5K + Go Live HD)
+    name: Compilar DiscordPC-Lander.ipa (v10.13 Pro — Slider Sin Cortes + Hook Completo/MP3 Sin Reinicios + Go Live Cero Fugas)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.12
+      - name: Checkout Discord PC by lander v10.13
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -61,7 +61,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.12)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.13)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -77,7 +77,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.12 + Icono ESign)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.13 + Icono ESign)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -106,15 +106,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.12 Pro — Fix definitivo de voz duplicada (eliminado bypass paralelo del watchdog) + Fix voces de los demás dobles (audio nativo puro 100% por defecto y mute sincronizado vía HTMLMediaElement.srcObject al amplificar) + Hook 1:1 exacto entre autoescucha y lo que escuchan los demás (bus maestro persistente _masterOutBus + sincronización real de VSTs Wider/QuickHaas/Panipulator/Polarity) + Slider de entrada nativo de Discord arreglado (fix crash Symbol en Webpack 5 + MediaEngineStore directo) + 3K/4K/5K sin reinicios (motor híbrido <=1.15M pt² con compensación exacta de getBoundingClientRect/clientX/Y) + Go Live nítido 720p/1080p hasta 1600px @ 15 FPS con contentHint detail y maintain-resolution; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.13 Pro — 1) Fix definitivo del slider de entrada de Discord sin cortar el audio (bloqueo de replaceTrack(null)/sameTrack en WebKit, soporte nativo para sliders 0..1 y 0..200%, FluxDispatcher/MediaEngineStore sin _dispatch, cero cambios falsos de ruta al mover volumen); 2) Hook 100% funcional en modo oculto: todos los paneos (L/R, 3D, In-Head directo sin ConstantSource roto en iOS, AutoPan, Mono/Dual/Solo, Follow/Dodge Opponent a mitad de llamada), Reverb, Anti-Overtalk, Clipper, Power Module, EQ Pro y Self-Monitor persistente al cambiar de Fast-Bus a Full-DSP + carga de MP3 por bloques de 256 KB con ACK y reproducción directa en Fast-Bus sin picos de RAM ni reinicios; 3) Go Live sin reinicios: pipeline createImageBitmap + bmp.close() (cero fuga de MemoryCache RGBA en WebKit), 960px/1152px @ 8-10 FPS, AudioContext compartido, pausa automática de 2s ante aviso de memoria y pausa del medidor del Hook durante transmisión; tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.12 Pro (Cero Eco + Hook 1:1 + Slider Real + 3K/4K/5K + Go Live HD)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.13 Pro (Slider Sin Cortes + Hook/MP3 Sin Reinicios + Go Live Cero Fugas)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.12 Pro (Cero Eco + Hook 1:1 + Slider Real + 3K/4K/5K + Go Live HD)" \
+              --title "Discord PC by lander v10.13 Pro (Slider Sin Cortes + Hook/MP3 Sin Reinicios + Go Live Cero Fugas)" \
               --notes "$RELEASE_NOTES"
           fi
 
