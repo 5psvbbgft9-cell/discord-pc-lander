@@ -87,6 +87,8 @@ struct StealthHookWebView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         coordinator.stopMeterSync()
         coordinator.rectBox.globalRects = []
+        DiscordNativeAudioStreamer.shared.onTrackPicked = nil
+        DiscordNativeAudioStreamer.shared.onPickerStatus = nil
         let ucc = uiView.configuration.userContentController
         ucc.removeScriptMessageHandler(forName: Coordinator.bridgeHandlerName)
         ucc.removeScriptMessageHandler(forName: Coordinator.rectsHandlerName)
@@ -199,7 +201,63 @@ struct StealthHookWebView: UIViewRepresentable {
                     completionHandler: nil
                 )
             }
+            // Re-sync any already-picked native 100MB+ tracks into #mp3Name / #mp3Name2 when Hook reopens
+            for slot in [1, 2] {
+                if let info = DiscordNativeAudioStreamer.shared.trackInfo(slot: slot) {
+                    notifyStealthTrackPicked(info)
+                }
+            }
+            bindNativeAudioPickerCallbacks()
             startMeterSync()
+        }
+
+        private func bindNativeAudioPickerCallbacks() {
+            DiscordNativeAudioStreamer.shared.onTrackPicked = { [weak self] info in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.notifyStealthTrackPicked(info)
+                    let payload: [String: Any] = [
+                        "action": "nativeAudioReady",
+                        "slot": info.slot,
+                        "name": info.fileName,
+                        "sizeBytes": info.fileSizeBytes,
+                        "duration": info.durationSeconds
+                    ]
+                    if let data = try? JSONSerialization.data(withJSONObject: payload),
+                       let jsonStr = String(data: data, encoding: .utf8) {
+                        self.controller.forwardStealthHookMessage(jsonStr)
+                    }
+                }
+            }
+            DiscordNativeAudioStreamer.shared.onPickerStatus = { [weak self] slot, msg in
+                Task { @MainActor [weak self] in
+                    guard let self, msg != "cancel", let hookWV = self.hookWebView else { return }
+                    hookWV.callAsyncJavaScript(
+                        "if(window.__landerOnNativeAudioStatus)window.__landerOnNativeAudioStatus(slot,msg);",
+                        arguments: ["slot": slot, "msg": msg],
+                        in: nil,
+                        in: .page,
+                        completionHandler: nil
+                    )
+                }
+            }
+        }
+
+        private func notifyStealthTrackPicked(_ info: DiscordNativeAudioStreamer.PickedTrackInfo) {
+            guard let hookWV = hookWebView else { return }
+            let sizeMB = Double(info.fileSizeBytes) / (1024.0 * 1024.0)
+            hookWV.callAsyncJavaScript(
+                "if(window.__landerOnNativeAudioPicked)window.__landerOnNativeAudioPicked(slot,name,sizeMB,dur);",
+                arguments: [
+                    "slot": info.slot,
+                    "name": info.fileName,
+                    "sizeMB": sizeMB,
+                    "dur": info.durationSeconds
+                ],
+                in: nil,
+                in: .page,
+                completionHandler: nil
+            )
         }
 
         func startMeterSync() {
@@ -268,6 +326,24 @@ struct StealthHookWebView: UIViewRepresentable {
                 if action == "closeStealthUI" {
                     DiscordPreferences.shared.hookVisible = false
                     return
+                }
+                if action == "pickNativeAudio" {
+                    let slot = (payload["slot"] as? NSNumber)?.intValue ?? 1
+                    bindNativeAudioPickerCallbacks()
+                    DiscordNativeAudioStreamer.shared.presentPicker(slot: slot)
+                    return
+                }
+                if action == "playMp3" && DiscordNativeAudioStreamer.shared.hasLoadedTrack(slot: 1) {
+                    DiscordNativeAudioStreamer.shared.startStreaming(slot: 1, loop: true)
+                    if DiscordNativeAudioStreamer.shared.hasLoadedTrack(slot: 2) {
+                        DiscordNativeAudioStreamer.shared.startStreaming(slot: 2, loop: true)
+                    }
+                } else if action == "stopMp3" {
+                    DiscordNativeAudioStreamer.shared.stopAll()
+                } else if action == "playMp32" && DiscordNativeAudioStreamer.shared.hasLoadedTrack(slot: 2) {
+                    DiscordNativeAudioStreamer.shared.startStreaming(slot: 2, loop: true)
+                } else if action == "stopMp32" {
+                    DiscordNativeAudioStreamer.shared.stopStreaming(slot: 2)
                 }
                 let ackKey = (action == "mp3Chunk") ? (payload["ackKey"] as? String) : nil
                 let jsonStr: String? = autoreleasepool {

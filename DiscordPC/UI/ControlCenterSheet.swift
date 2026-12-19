@@ -114,7 +114,7 @@ struct ControlCenterSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                // MARK: Header v10.13 Pro + Anti-Crash + Rust Core
+                // MARK: Header v10.14 Pro + Anti-Crash + Rust Core
                 Section {
                     HStack(spacing: 12) {
                         ZStack {
@@ -131,7 +131,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.13 Pro")
+                                Text("v10.14 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -1200,7 +1200,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v10.13 Pro")
+                    Text("Discord PC by lander v10.14 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

@@ -1214,6 +1214,11 @@ struct DesktopWebView: UIViewRepresentable {
         DiscordVoiceModule.shared.onBluetoothStateChanged = { [weak capturedController] _ in
             capturedController?.pushAudioRouteUpdate(switchLiveMic: false)
         }
+        DiscordNativeAudioStreamer.shared.onPCMChunk = { [weak coord] slot, b64, sr, ch in
+            Task { @MainActor [weak coord] in
+                coord?.enqueueNativeAudioPCM(slot: slot, base64: b64, sampleRate: sr, channels: ch)
+            }
+        }
         context.coordinator.anchorView = container
         DiscordClipsModule.shared.attachWebView(webView)
         container.applyKeyboardStealthState()
@@ -1269,6 +1274,8 @@ struct DesktopWebView: UIViewRepresentable {
         uiView.webView.stopLoading()
         uiView.webView.navigationDelegate = nil
         uiView.webView.uiDelegate = nil
+        DiscordNativeAudioStreamer.shared.onPCMChunk = nil
+        DiscordNativeAudioStreamer.shared.stopAll()
         DiscordVoiceModule.shared.onNativeMicPCMChunk = nil
         DiscordVoiceModule.shared.onNativeMicFailed = nil
         DiscordVoiceModule.shared.onBluetoothStateChanged = nil
@@ -1322,13 +1329,56 @@ struct DesktopWebView: UIViewRepresentable {
         // v10.7 Zero-Backlog Native Mic IPC Coalescer (max 1 evaluateJavaScript in flight!)
         private var nativeMicIPCInFlight: Bool = false
         private var pendingNativeMicChunk: (b64: String, sr: Double)? = nil
+        // v10.14 Zero-RAM Native 100MB+ Disk-Streaming Audio IPC Queue (max 1 in-flight, bounded 2 chunks!)
+        private var nativeAudioIPCInFlight: Bool = false
+        private var pendingNativeAudioChunks: [(slot: Int, b64: String, sr: Int, ch: Int)] = []
         private var crashRecoveryTask: Task<Void, Never>? = nil
 
         func resetNativeMicIPC() {
             nativeMicIPCInFlight = false
             pendingNativeMicChunk = nil
+            nativeAudioIPCInFlight = false
+            pendingNativeAudioChunks.removeAll(keepingCapacity: false)
             crashRecoveryTask?.cancel()
             crashRecoveryTask = nil
+        }
+
+        func enqueueNativeAudioPCM(slot: Int, base64: String, sampleRate: Int, channels: Int) {
+            guard mainWebView != nil, !base64.isEmpty else { return }
+            if nativeAudioIPCInFlight {
+                if pendingNativeAudioChunks.count >= 2 {
+                    pendingNativeAudioChunks.removeFirst()
+                }
+                pendingNativeAudioChunks.append((slot, base64, sampleRate, channels))
+                return
+            }
+            dispatchNativeAudioPCM(slot: slot, base64: base64, sampleRate: sampleRate, channels: channels)
+        }
+
+        private func dispatchNativeAudioPCM(slot: Int, base64: String, sampleRate: Int, channels: Int) {
+            guard let wv = mainWebView else {
+                nativeAudioIPCInFlight = false
+                pendingNativeAudioChunks.removeAll(keepingCapacity: false)
+                return
+            }
+            nativeAudioIPCInFlight = true
+            let safeSlot = (slot == 2) ? 2 : 1
+            let safeSr = max(8000, min(96000, sampleRate))
+            let safeCh = max(1, min(2, channels))
+            autoreleasepool {
+                let js = "if(window.__landerPushNativeAudioPCM)window.__landerPushNativeAudioPCM(\(safeSlot),'\(base64)',\(safeSr),\(safeCh));"
+                wv.evaluateJavaScript(js) { [weak self] _, _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if !self.pendingNativeAudioChunks.isEmpty {
+                            let next = self.pendingNativeAudioChunks.removeFirst()
+                            self.dispatchNativeAudioPCM(slot: next.slot, base64: next.b64, sampleRate: next.sr, channels: next.ch)
+                        } else {
+                            self.nativeAudioIPCInFlight = false
+                        }
+                    }
+                }
+            }
         }
 
         func enqueueNativeMicPCM(base64: String, sampleRate: Double) {
@@ -1413,7 +1463,7 @@ struct DesktopWebView: UIViewRepresentable {
                     guard let self else { return }
                     if self.activeScreenShareSessionId != nil {
                         self.memoryPressureThrottled = true
-                        self.screenSharePauseUntil = CFAbsoluteTimeGetCurrent() + 2.0
+                        self.screenSharePauseUntil = CFAbsoluteTimeGetCurrent() + 2.5
                     }
                     self.trimTransientMemory(includeWebMemory: true)
                 }
@@ -1422,7 +1472,7 @@ struct DesktopWebView: UIViewRepresentable {
             periodicMemoryTrimTask?.cancel()
             periodicMemoryTrimTask = Task { @MainActor [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 45_000_000_000)
+                    try? await Task.sleep(nanoseconds: 25_000_000_000)
                     guard !Task.isCancelled, let self else { break }
                     if UIApplication.shared.applicationState == .active {
                         URLCache.shared.removeAllCachedResponses()
@@ -1549,7 +1599,9 @@ struct DesktopWebView: UIViewRepresentable {
                     }
 
                     let dualStreamThrottle = self.isRemoteVideoActive || self.memoryPressureThrottled
-                    let frameWidthPx = dualStreamThrottle ? min(self.screenShareTargetWidth, 720) : self.screenShareTargetWidth
+                    let frameWidthPx = self.memoryPressureThrottled
+                        ? min(self.screenShareTargetWidth, 640)
+                        : (dualStreamThrottle ? min(self.screenShareTargetWidth, 720) : self.screenShareTargetWidth)
                     let displayScale = max(1.0, Double(webView.window?.screen.scale ?? UIScreen.main.scale))
                     // WKSnapshotConfiguration.snapshotWidth is in points (multiplied by Retina scale -> px).
                     // Dividing by displayScale gives exact 1:1 native pixels with 9x less RAM!
@@ -1814,8 +1866,20 @@ struct DesktopWebView: UIViewRepresentable {
                     trimTransientMemory(includeWebMemory: true)
                 }
 
+            case "nativeAudioStart":
+                let slot = (body["slot"] as? NSNumber)?.intValue ?? 1
+                DiscordNativeAudioStreamer.shared.startStreaming(slot: slot, loop: true)
+
+            case "nativeAudioStop":
+                if let slot = (body["slot"] as? NSNumber)?.intValue {
+                    DiscordNativeAudioStreamer.shared.stopStreaming(slot: slot)
+                } else {
+                    DiscordNativeAudioStreamer.shared.stopAll()
+                }
+
             case "relaunch":
                 stopScreenShareCapture(sessionId: nil)
+                DiscordNativeAudioStreamer.shared.stopAll()
                 controller.reload()
 
             default:
@@ -2185,6 +2249,7 @@ struct DesktopWebView: UIViewRepresentable {
             crashRecoveryTask?.cancel()
             crashRecoveryTask = nil
             stopScreenShareCapture(sessionId: nil)
+            DiscordNativeAudioStreamer.shared.stopAll()
             resetNativeMicIPC()
             if DiscordVoiceModule.shared.nativeMicActive {
                 DiscordVoiceModule.shared.stopNativeMicCapture(keepCallActive: false)

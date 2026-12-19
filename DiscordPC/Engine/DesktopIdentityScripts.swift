@@ -1418,6 +1418,13 @@ enum DesktopIdentityScripts {
                             trackedAudioContexts.delete(ctx);
                         }
                     }
+                    if (window.__landerAllPCs && typeof window.__landerAllPCs.forEach === "function") {
+                        for (const pc of Array.from(window.__landerAllPCs)) {
+                            if (!pc || pc.connectionState === "closed" || pc.signalingState === "closed") {
+                                window.__landerAllPCs.delete(pc);
+                            }
+                        }
+                    }
                     if (window.__landerHookBridge && typeof window.__landerHookBridge.relieveMemory === "function") {
                         window.__landerHookBridge.relieveMemory();
                     }
