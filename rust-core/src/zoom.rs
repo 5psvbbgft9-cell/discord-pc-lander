@@ -9,7 +9,7 @@ pub const MAX_ZOOM: f64 = 5.00; // 500%
 // 3) Below the safe bounds floor, apply uniform css_zoom via compensated html transform: scale(s)
 //    with getBoundingClientRect() + clientX/clientY inverse scaling -> ZERO popup/Settings bugs!
 pub const WK_MIN_NATIVE_SCALE: f64 = 0.56;
-pub const MAX_VIRTUAL_AREA_PT2: f64 = 480_000.0;
+pub const MAX_VIRTUAL_AREA_PT2: f64 = 520_000.0;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

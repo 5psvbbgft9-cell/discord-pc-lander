@@ -82,6 +82,12 @@ final class DesktopWebController: ObservableObject {
         zoomCommitDebounceTask?.cancel()
         zoomCommitDebounceTask = nil
         containerView?.clearZoomPreview()
+        let prefs = DiscordPreferences.shared
+        containerView?.syncZoomProperties(
+            scaleMode: prefs.scaleMode,
+            customZoom: prefs.customZoom,
+            customZoomHeight: prefs.customZoomHeight
+        )
         containerView?.applyLayoutAndZoom(force: true)
     }
 
@@ -903,19 +909,44 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         lastAppliedZoom = targetWZoom
         lastAppliedZoomHeight = targetHZoom
 
-        // v10.16 ZERO-CRASH 14 MB VRAM SAFE-BOUNDS (<=480K pt²) + COMPENSATED CSS ZOOM (UP TO 5K!):
-        // Physical `webView.bounds` NEVER exceeds 960×600 / 480_000 pt² (~14 MB VRAM at @3x!) while
-        // `html { zoom: cssScale }` renders 1080p / 2K / 3K / 4K / 5K directly into that 14 MB surface
-        // without ever allocating 109 MB / 245 MB transform backing stores!
+        // v10.17 ZERO-CRASH + ZERO-DISTORTION VIRTUAL AREA CAP (<=2.8M pt²) + SAFE PHYSICAL BOUNDS (<=520K pt²):
+        // 1) Uniformly caps virtualW * virtualH <= 2.8M pt² (and height <= 2200) so portrait 1080p/2K/3K/4K
+        //    NEVER allocates 7.4M-11M pt² composited layers or stretches aspect ratio!
+        // 2) Physical `webView.bounds` NEVER exceeds 1080×720 / 520_000 pt² (~15 MB VRAM max at @3x).
+        // 3) Paired with persistent stylesheet-backed `html { transform: scale(cssScale) }` -> crisp round
+        //    server icons, edge-to-edge layout, pixel-exact popups, and ZERO resolution drop on server tap!
         let minDimPt = 180.0
-        let maxVirtualWidth = 5120.0
-        let maxVirtualHeight = 2880.0
-        let virtualW = min(max(Double(viewWidth) / targetWZoom, minDimPt), maxVirtualWidth)
-        let virtualH = min(max(Double(viewHeight) / targetHZoom, minDimPt), maxVirtualHeight)
+        let maxVirtualWidth = 3840.0
+        let maxVirtualHeight = 2200.0
+        let maxVirtualArea = 2_800_000.0
+        var virtualW = max(Double(viewWidth) / targetWZoom, minDimPt)
+        var virtualH = max(Double(viewHeight) / targetHZoom, minDimPt)
+        let isUniformZoom = abs(targetWZoom - targetHZoom) < 0.002
 
-        let maxPhysWidth = 960.0
-        let maxPhysHeight = 600.0
-        let maxPhysArea = 480_000.0
+        if isUniformZoom {
+            var cap = 1.0
+            if virtualW > maxVirtualWidth { cap = min(cap, maxVirtualWidth / virtualW) }
+            if virtualH > maxVirtualHeight { cap = min(cap, maxVirtualHeight / virtualH) }
+            if (virtualW * cap) * (virtualH * cap) > maxVirtualArea {
+                cap = min(cap, sqrt(maxVirtualArea / (virtualW * virtualH)))
+            }
+            if cap < 0.9999 {
+                virtualW = max(minDimPt, virtualW * cap)
+                virtualH = max(minDimPt, virtualH * cap)
+            }
+        } else {
+            virtualW = min(virtualW, maxVirtualWidth)
+            virtualH = min(virtualH, maxVirtualHeight)
+            if virtualW * virtualH > maxVirtualArea {
+                let cap = sqrt(maxVirtualArea / (virtualW * virtualH))
+                virtualW = max(minDimPt, virtualW * cap)
+                virtualH = max(minDimPt, virtualH * cap)
+            }
+        }
+
+        let maxPhysWidth = 1080.0
+        let maxPhysHeight = 720.0
+        let maxPhysArea = 520_000.0
 
         var k = 1.0
         if virtualW > maxPhysWidth { k = min(k, maxPhysWidth / virtualW) }

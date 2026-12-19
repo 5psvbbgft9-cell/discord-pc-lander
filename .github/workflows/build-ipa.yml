@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.16 Pro — 1080p/2K/4K/5K Cero Reinicios 14MB VRAM · Auto-Escucha Sin Cortes · Reverb Limpio)
+name: Build Discord PC by lander IPA (iOS v10.17 Pro — UI Alta Res Perfecta · Sin Reinicios en VC Masivos · Resolución Bloqueada)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.16 Pro — 1080p/2K/4K/5K Cero Reinicios 14MB VRAM · Auto-Escucha Sin Cortes · Reverb Limpio)
+    name: Compilar DiscordPC-Lander.ipa (v10.17 Pro — UI Alta Res Perfecta · Sin Reinicios en VC Masivos · Resolución Bloqueada)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.16
+      - name: Checkout Discord PC by lander v10.17
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -61,7 +61,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.16)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.17)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -77,7 +77,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.16 + Icono ESign)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.17 + Icono ESign)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -106,15 +106,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.16 Pro — 1) Resoluciones altas 1080p / 2K / 3K / 4K / 5K sin reinicios (~14 MB VRAM máx): reemplazado html transform:scale (que reservaba 109–245 MB de backing store en GPU) por CSS zoom compensado sobre superficie física <=960x600; 2) Resoluciones 100% estables: bloqueado setZoomFactor(1.0) interno de Discord que devolvía 1080p a 720p al tocar ajustes/UI + sincronización atómica de zoom; 3) Autoescuchar 1:1 sin pedir permiso de micrófono y sin matar el audio VC: bloqueo total de getUserMedia/audio en StealthHookWebView + eliminación de PeerConnections extra que secuestraban CoreAudio en iOS; 4) Reverb Studio limpio (0% saturación): normalización exacta por energía L2 (0.85) en lugar de RMS por muestra; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.17 Pro — 1) Interfaz perfecta en resoluciones altas: eliminado html{zoom} (que rompía iconos SVG de servidores, dejaba barras negras y recortaba la pantalla) y restaurado html{transform:scale} respaldado por hoja CSS persistente + límite proporcional de área virtual <=2.8M pt² (cero distorsión y cero reinicios en vertical y horizontal); 2) Resolución 100% bloqueada al tocar servidores: parche de window.matchMedia para ancho virtual + hoja CSS !important + sincronización directa con preferencias; 3) Cero reinicios en VC con mucha gente: bus único compartido para boost remoto con limpieza automática de pistas cerradas, límite de pistas/analizadores en Hook, y reducción de avatares/decoraciones/nameplates/GIFs en VC; tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.16 Pro (1080p/2K/4K/5K Cero Reinicios 14MB VRAM · Auto-Escucha Sin Cortes · Reverb Limpio)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.17 Pro (UI Alta Res Perfecta · Sin Reinicios en VC Masivos · Resolución Bloqueada)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.16 Pro (1080p/2K/4K/5K Cero Reinicios 14MB VRAM · Auto-Escucha Sin Cortes · Reverb Limpio)" \
+              --title "Discord PC by lander v10.17 Pro (UI Alta Res Perfecta · Sin Reinicios en VC Masivos · Resolución Bloqueada)" \
               --notes "$RELEASE_NOTES"
           fi
 

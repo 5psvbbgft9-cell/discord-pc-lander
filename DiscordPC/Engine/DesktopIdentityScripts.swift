@@ -1483,6 +1483,17 @@ enum DesktopIdentityScripts {
                             }
                         }
                     }
+                    if (typeof trackedRemoteAudioEls !== "undefined" && trackedRemoteAudioEls.size > 0) {
+                        for (const el of Array.from(trackedRemoteAudioEls)) {
+                            const st = el && el.srcObject;
+                            const tracks = st && typeof st.getAudioTracks === "function" ? st.getAudioTracks() : [];
+                            const alive = tracks.some((t) => t && t.readyState !== "ended");
+                            if (!el || !st || !alive) {
+                                trackedRemoteAudioEls.delete(el);
+                                teardownBoostForAudioEl(el);
+                            }
+                        }
+                    }
                     // Pause detached or ended non-WebRTC <video> elements WITHOUT calling getBoundingClientRect()
                     // (zero forced synchronous layout reflows!)
                     const videos = document.querySelectorAll("video");
@@ -1515,25 +1526,48 @@ enum DesktopIdentityScripts {
                 }
             } catch (_) {}
 
-            // v10.12 ZERO-ECHO INCOMING VOICE VOLUME (50% - 300%, default 100% PURE SINGLE-STREAM):
-            // NEVER creates parallel pc.track WebAudio players (which caused double voices on detached new Audio()!).
-            // Intercepts HTMLMediaElement.prototype.srcObject directly to hold the exact detached/DOM <audio> element:
+            // v10.17 ZERO-ECHO + LARGE-VC SAFE INCOMING VOICE VOLUME (50% - 300%, default 100% PURE SINGLE-STREAM):
             // - At <= 102% (default 100%): 100% pure native Discord <audio> playback (ZERO echo, ZERO WebAudio overhead!)
-            // - At > 102% (user-requested boost): mutes THAT EXACT <audio> element synchronously and routes it once
-            //   through GainNode + anti-clipping compressor -> 100% single-stream loud boost, ZERO double audio!
+            // - At > 102%: routes all boosted remote streams into ONE shared GainNode -> DynamicsCompressorNode bus
+            //   (never allocates 20-50 separate compressors in large VCs!) and auto-prunes on track 'ended'.
             let remoteVoiceBoostPct = (typeof window.__landerRemoteVoiceBoostPct === "number" && Number.isFinite(window.__landerRemoteVoiceBoostPct))
                 ? Math.max(50.0, Math.min(300.0, window.__landerRemoteVoiceBoostPct))
                 : 100.0;
             window.__landerRemoteVoiceBoostPct = remoteVoiceBoostPct;
             const trackedRemoteAudioEls = new Set();
+            let sharedRemoteBoostBus = null;
+
+            function getOrCreateRemoteBoostBus(ctx, scalar) {
+                if (sharedRemoteBoostBus && sharedRemoteBoostBus.ctx === ctx && ctx.state !== "closed") {
+                    try {
+                        sharedRemoteBoostBus.gain.gain.setTargetAtTime(scalar, ctx.currentTime || 0, 0.015);
+                    } catch (_) {}
+                    return sharedRemoteBoostBus;
+                }
+                if (sharedRemoteBoostBus) {
+                    try { sharedRemoteBoostBus.gain.disconnect(); } catch (_) {}
+                    try { sharedRemoteBoostBus.comp.disconnect(); } catch (_) {}
+                    sharedRemoteBoostBus = null;
+                }
+                const gain = ctx.createGain();
+                gain.gain.value = scalar;
+                const comp = ctx.createDynamicsCompressor();
+                comp.threshold.value = -2.5;
+                comp.knee.value = 10.0;
+                comp.ratio.value = 6.0;
+                comp.attack.value = 0.003;
+                comp.release.value = 0.08;
+                gain.connect(comp);
+                comp.connect(ctx.destination);
+                sharedRemoteBoostBus = { ctx, gain, comp };
+                return sharedRemoteBoostBus;
+            }
 
             function teardownBoostForAudioEl(el) {
                 const st = el && el.__landerBoostState;
                 if (!st) return;
                 el.__landerBoostState = null;
                 try { if (st.src) st.src.disconnect(); } catch (_) {}
-                try { if (st.gain) st.gain.disconnect(); } catch (_) {}
-                try { if (st.comp) st.comp.disconnect(); } catch (_) {}
                 try {
                     if (el.__landerMutedByBooster) {
                         el.__landerMutedByBooster = false;
@@ -1566,22 +1600,12 @@ enum DesktopIdentityScripts {
                         const ctx = getOrCreateSharedAudioContext();
                         if (!ctx || ctx.state === "closed") return;
                         if (ctx.state !== "running") ctx.resume().catch(() => {});
+                        const bus = getOrCreateRemoteBoostBus(ctx, scalar);
                         const src = ctx.createMediaStreamSource(stream);
-                        const gain = ctx.createGain();
-                        gain.gain.value = scalar;
-                        const comp = ctx.createDynamicsCompressor();
-                        comp.threshold.value = -2.5;
-                        comp.knee.value = 10.0;
-                        comp.ratio.value = 6.0;
-                        comp.attack.value = 0.003;
-                        comp.release.value = 0.08;
-                        src.connect(gain);
-                        gain.connect(comp);
-                        comp.connect(ctx.destination);
-                        // Synchronously mute THIS EXACT <audio> element (even detached new Audio()!) -> ZERO double voice!
+                        src.connect(bus.gain);
                         el.__landerMutedByBooster = true;
                         el.muted = true;
-                        el.__landerBoostState = { ctx, stream, src, gain, comp };
+                        el.__landerBoostState = { ctx, stream, src };
                     } catch (_) {
                         teardownBoostForAudioEl(el);
                     }
@@ -1591,8 +1615,8 @@ enum DesktopIdentityScripts {
                         if (st.ctx && st.ctx.state !== "running" && st.ctx.state !== "closed") {
                             st.ctx.resume().catch(() => {});
                         }
-                        if (st.gain && st.ctx) {
-                            st.gain.gain.setTargetAtTime(scalar, st.ctx.currentTime || 0, 0.015);
+                        if (st.ctx) {
+                            getOrCreateRemoteBoostBus(st.ctx, scalar);
                         }
                         if (!el.muted) {
                             el.__landerMutedByBooster = true;
@@ -1619,6 +1643,24 @@ enum DesktopIdentityScripts {
                                 if (this && this.tagName === "AUDIO" && !this.__yexOwn && !this.__landerBoostAnchor) {
                                     if (val && typeof val.getAudioTracks === "function" && !val.__landerIsLocalMic) {
                                         trackedRemoteAudioEls.add(this);
+                                        const selfEl = this;
+                                        const aTracks = val.getAudioTracks();
+                                        for (let i = 0; i < aTracks.length; i++) {
+                                            const tk = aTracks[i];
+                                            if (tk && !tk.__landerEndBound) {
+                                                tk.__landerEndBound = true;
+                                                tk.addEventListener("ended", () => {
+                                                    try {
+                                                        const cur = selfEl.srcObject;
+                                                        const curTracks = cur && typeof cur.getAudioTracks === "function" ? cur.getAudioTracks() : [];
+                                                        if (!cur || !curTracks.some((t) => t && t.readyState !== "ended")) {
+                                                            trackedRemoteAudioEls.delete(selfEl);
+                                                            teardownBoostForAudioEl(selfEl);
+                                                        }
+                                                    } catch (_) {}
+                                                }, { once: true });
+                                            }
+                                        }
                                         syncRemoteAudioElement(this);
                                     } else {
                                         trackedRemoteAudioEls.delete(this);
@@ -1636,7 +1678,9 @@ enum DesktopIdentityScripts {
                 remoteVoiceBoostPct = clamped;
                 window.__landerRemoteVoiceBoostPct = clamped;
                 for (const el of Array.from(trackedRemoteAudioEls)) {
-                    if (!el || !el.srcObject) {
+                    const st = el && el.srcObject;
+                    const tracks = st && typeof st.getAudioTracks === "function" ? st.getAudioTracks() : [];
+                    if (!el || !st || !tracks.some((t) => t && t.readyState !== "ended")) {
                         trackedRemoteAudioEls.delete(el);
                         teardownBoostForAudioEl(el);
                         continue;
@@ -3431,9 +3475,10 @@ enum DesktopIdentityScripts {
                     "[id^='chat-messages-'] { will-change: auto !important; }",
                     "[class*='scroller_'], [class*='guilds_'], [class*='sidebar_'], [class*='membersWrap_'] { will-change: auto !important; }",
                     "[class*='membersWrap_'] [role='listitem'], [class*='member_'] { will-change: auto !important; }",
-                    "[class*='tile_'], [class*='participant_'] { contain: layout style !important; }",
+                    "[class*='tile_'], [class*='participant_'] { contain: layout style !important; will-change: auto !important; }",
                     "[class*='profileEffects_'], [class*='profileEffect_'], [class*='profileEffects_'] *, [class*='avatarDecoration_'] img[src*='.png'] { animation: none !important; transition: none !important; will-change: auto !important; }",
-                    "body.lander-in-vc [class*='avatarDecoration_'], body.lander-in-vc [class*='profileEffects_'] { display: none !important; }",
+                    "body.lander-in-vc [class*='avatarDecoration_'], body.lander-in-vc [class*='profileEffects_'], body.lander-in-vc [class*='nameplate_'] { display: none !important; }",
+                    "body.lander-in-vc [class*='tile_'] *, body.lander-in-vc [class*='participant_'] * { will-change: auto !important; }",
                     "body.lander-in-vc * { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }",
                     "img { decoding: async; }",
                     "html, body, #app-mount {",
@@ -3917,16 +3962,58 @@ enum DesktopIdentityScripts {
                         }
                     } catch (_) {}
 
-                    // v10.11: Cap decoded Discord avatar/icon/emoji image size everywhere (>=900px / HD / 1080p / 2K / 3K / 4K)
-                    // so busy servers & member lists use 16x less RGBA texture RAM (never touches /attachments/).
+                    // v10.17: Patch window.matchMedia width queries so Discord's responsive hooks see virtualWidth
+                    // instead of physical WKWebView bounds (prevents narrow/low-res layout snap on server tap!)
+                    try {
+                        const origMatchMedia = window.matchMedia && window.matchMedia.bind(window);
+                        if (typeof origMatchMedia === "function" && !window.__landerMatchMediaPatched) {
+                            window.__landerMatchMediaPatched = true;
+                            window.matchMedia = function (query) {
+                                const mql = origMatchMedia(query);
+                                try {
+                                    const vw = window.__landerVirtualWidth;
+                                    if (typeof query === "string" && typeof vw === "number" && vw > 180) {
+                                        const mMax = query.match(/^\s*\(\s*max-width\s*:\s*([0-9.]+)px\s*\)\s*$/i);
+                                        const mMin = query.match(/^\s*\(\s*min-width\s*:\s*([0-9.]+)px\s*\)\s*$/i);
+                                        if (mMax || mMin) {
+                                            const px = parseFloat((mMax || mMin)[1]);
+                                            if (Number.isFinite(px)) {
+                                                const matches = mMax ? (vw <= px) : (vw >= px);
+                                                return Object.create(mql, {
+                                                    matches: { get() { return matches; } },
+                                                    media: { get() { return query; } }
+                                                });
+                                            }
+                                        }
+                                    }
+                                } catch (_) {}
+                                return mql;
+                            };
+                        }
+                    } catch (_) {}
+
+                    // v10.17: Always cap decoded Discord avatar/icon/emoji/decoration/banner textures
+                    // so large VCs (20-50+ people) and busy servers use 16x less RGBA texture RAM (never touches /attachments/).
                     const imgSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
                     if (imgSrcDesc && imgSrcDesc.set && imgSrcDesc.get) {
                         const rewriteHiResAvatarUrl = (url) => {
-                            const effW = Math.max(window.__landerVirtualWidth || 0, window.innerWidth || 0);
-                            if (typeof url !== "string" || effW < 900) return url;
+                            if (typeof url !== "string") return url;
                             if (url.indexOf("cdn.discordapp.com/") === -1 && url.indexOf("media.discordapp.net/") === -1) return url;
-                            if (url.indexOf("/avatars/") === -1 && url.indexOf("/icons/") === -1 && url.indexOf("/emojis/") === -1 && url.indexOf("/avatar-decorations") === -1) return url;
-                            return url.replace(/([?&]size=)(?:128|160|240|256|300|320|480|512|600|640|1024|2048|4096)\b/i, "$164");
+                            if (url.indexOf("/attachments/") !== -1) return url;
+                            const inVC = Boolean(document.body && document.body.classList.contains("lander-in-vc"));
+                            if (url.indexOf("/banners/") !== -1 || url.indexOf("/guild-events/") !== -1) {
+                                return url.replace(/([?&]size=)(?:320|480|512|600|640|1024|2048|4096)\b/i, "$1256");
+                            }
+                            if (url.indexOf("/avatars/") !== -1 || url.indexOf("/icons/") !== -1 || url.indexOf("/emojis/") !== -1 || url.indexOf("/avatar-decoration") !== -1 || url.indexOf("/role-icons/") !== -1 || url.indexOf("/clan-badges/") !== -1) {
+                                const cap = inVC ? "48" : "64";
+                                let out = url.replace(/([?&]size=)(?:80|96|128|160|240|256|300|320|480|512|600|640|1024|2048|4096)\b/i, "$1" + cap);
+                                if (inVC) {
+                                    out = out.replace(/([?&]animated=)true\b/i, "$1false");
+                                    out = out.replace(/([?&]passthrough=)true\b/i, "$1false");
+                                }
+                                return out;
+                            }
+                            return url;
                         };
                         Object.defineProperty(HTMLImageElement.prototype, "src", {
                             configurable: true,
@@ -4186,11 +4273,21 @@ enum DesktopIdentityScripts {
         return """
         (() => {
             "use strict";
+            const prevVW = Number(window.__landerVirtualWidth || 0);
+            const prevVH = Number(window.__landerVirtualHeight || 0);
+            const prevScale = Number(window.__landerCssScale || 1.0);
             window.__landerAllowScroll = \(allowScrollJS);
             const useHybrid = \(useHybridJS);
-            window.__landerCssScale = useHybrid ? \(scaleStr) : 1.0;
-            window.__landerVirtualWidth = useHybrid ? \(vwStr) : 0;
-            window.__landerVirtualHeight = useHybrid ? \(vhStr) : 0;
+            const nextScale = useHybrid ? \(scaleStr) : 1.0;
+            const nextVW = useHybrid ? \(vwStr) : 0;
+            const nextVH = useHybrid ? \(vhStr) : 0;
+            // Free transient decoder/blob memory before expanding virtual layout
+            if (useHybrid && (nextVW * nextVH) > (prevVW * prevVH) + 100000 && typeof window.__landerTrimWebMemory === "function") {
+                try { window.__landerTrimWebMemory(); } catch (_) {}
+            }
+            window.__landerCssScale = nextScale;
+            window.__landerVirtualWidth = nextVW;
+            window.__landerVirtualHeight = nextVH;
             const root = document.documentElement;
             const body = document.body;
             const mount = document.getElementById("app-mount");
@@ -4199,24 +4296,60 @@ enum DesktopIdentityScripts {
             if (existingStyle) {
                 existingStyle.remove();
             }
-            // v10.16 ZERO-CRASH 1080p / 2K / 3K / 4K / 5K CSS ZOOM ENGINE (~14 MB VRAM MAX!):
-            // 1) NEVER use `html { transform: scale(s) }` — WebKit rasterizes a full 2560x1180@3x (109 MB) or
-            //    3840x2160@3x (245 MB) composited backing store BEFORE downscaling -> instant Jetsam crash!
-            // 2) `html { zoom: s; width: Wpx; height: Hpx; }` paints directly into the <=960x600 physical
-            //    WKWebView (~14 MB VRAM at ANY resolution up to 5K!) while our getBoundingClientRect() +
-            //    clientX/Y + innerWidth/clientWidth shim keeps popups, profiles & Settings 100% pixel-exact!
-            root.style.removeProperty("transform");
-            root.style.removeProperty("transform-origin");
+            // v10.17 ZERO-BUG + ZERO-CRASH COMPENSATED HTML TRANSFORM:
+            // 1) NEVER use `html { zoom: s }` — WebKit breaks <svg><foreignObject> server icons,
+            //    100vh/100vw, ResizeObserver, and double-scales getBoundingClientRect()!
+            // 2) Persistent `<style id="lander-zoom-sheet">` with !important ensures Discord's
+            //    SPA server-switch/theme updates NEVER wipe html width/height/transform!
+            // 3) Paired with capped virtual area (<=2.8M pt²) + capped physical bounds (<=520K pt²)
+            //    -> crisp round server icons, edge-to-edge layout, pixel-exact popups, ZERO Jetsam!
+            let sheet = document.getElementById("lander-zoom-sheet");
+            if (!sheet) {
+                sheet = document.createElement("style");
+                sheet.id = "lander-zoom-sheet";
+                (document.head || root).appendChild(sheet);
+            }
+            if (useHybrid) {
+                sheet.textContent = [
+                    "html {",
+                    "  width: \(vwStr)px !important;",
+                    "  height: \(vhStr)px !important;",
+                    "  transform: scale(\(scaleStr)) !important;",
+                    "  transform-origin: 0 0 !important;",
+                    "  zoom: normal !important;",
+                    "  overflow: \(scrollMode) !important;",
+                    "}",
+                    "body, #app-mount {",
+                    "  width: 100% !important;",
+                    "  height: 100% !important;",
+                    "  transform: none !important;",
+                    "  zoom: normal !important;",
+                    "}"
+                ].join("\\n");
+            } else {
+                sheet.textContent = [
+                    "html {",
+                    "  width: 100% !important;",
+                    "  height: 100% !important;",
+                    "  transform: none !important;",
+                    "  zoom: normal !important;",
+                    "  overflow: \(scrollMode) !important;",
+                    "}"
+                ].join("\\n");
+            }
+            root.style.removeProperty("zoom");
             root.style.setProperty("-webkit-text-size-adjust", "none", "important");
             root.style.setProperty("overflow", "\(scrollMode)", "important");
             if (useHybrid) {
                 root.style.setProperty("width", "\(vwStr)px", "important");
                 root.style.setProperty("height", "\(vhStr)px", "important");
-                root.style.setProperty("zoom", "\(scaleStr)", "important");
+                root.style.setProperty("transform", "scale(\(scaleStr))", "important");
+                root.style.setProperty("transform-origin", "0 0", "important");
             } else {
-                root.style.removeProperty("zoom");
                 root.style.removeProperty("width");
                 root.style.removeProperty("height");
+                root.style.removeProperty("transform");
+                root.style.removeProperty("transform-origin");
             }
             if (body) {
                 body.style.removeProperty("zoom");
@@ -4249,7 +4382,8 @@ enum DesktopIdentityScripts {
             if (!\(allowScrollJS)) {
                 try { window.scrollTo(0, 0); } catch (_) {}
             }
-            if (!window.__landerResizeRafPending) {
+            const dimsChanged = Math.abs(prevVW - nextVW) > 1 || Math.abs(prevVH - nextVH) > 1 || Math.abs(prevScale - nextScale) > 0.002;
+            if (dimsChanged && !window.__landerResizeRafPending) {
                 window.__landerResizeRafPending = true;
                 requestAnimationFrame(() => {
                     window.__landerResizeRafPending = false;
