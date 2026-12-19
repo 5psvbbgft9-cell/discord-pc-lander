@@ -594,21 +594,28 @@ final class DiscordPreferences: ObservableObject {
         let savedChannel = defaults.string(forKey: Keys.releaseChannel) ?? DiscordReleaseChannel.stable.rawValue
         self.releaseChannel = DiscordReleaseChannel(rawValue: savedChannel) ?? .stable
 
-        let savedScale = defaults.string(forKey: Keys.scaleMode) ?? ScaleMode.auto.rawValue
-        self.scaleMode = ScaleMode(rawValue: savedScale) ?? .auto
-
-        let savedZoom = defaults.object(forKey: Keys.customZoom) as? Double ?? 0.65
-        self.customZoom = min(max(savedZoom, 0.01), 5.00)
-
-        let savedOrientation = defaults.string(forKey: Keys.orientationMode) ?? OrientationMode.auto.rawValue
-        self.orientationMode = OrientationMode(rawValue: savedOrientation) ?? .auto
-
         let needsV9Migration = !defaults.bool(forKey: Keys.migratedV90Equibop)
         let needsV93CleanPillMigration = !defaults.bool(forKey: Keys.migratedV93CleanPill)
         let needsV95Migration = !defaults.bool(forKey: Keys.migratedV95PCBarAndHook)
         let needsV96Migration = !defaults.bool(forKey: Keys.migratedV96StealthClean)
         let needsV97Migration = !defaults.bool(forKey: Keys.migratedV97TrueModulesAndBT)
         let needsV107Migration = !defaults.bool(forKey: Keys.migratedV107AntiCrash)
+
+        let savedScale = defaults.string(forKey: Keys.scaleMode) ?? ScaleMode.auto.rawValue
+        let parsedScale = ScaleMode(rawValue: savedScale) ?? .auto
+        let savedZoom = defaults.object(forKey: Keys.customZoom) as? Double ?? 0.65
+        let clampedZoom = min(max(savedZoom, 0.01), 5.00)
+
+        if needsV107Migration && !needsV9Migration && parsedScale == .custom && clampedZoom < 0.45 {
+            self.scaleMode = .auto
+            defaults.set(ScaleMode.auto.rawValue, forKey: Keys.scaleMode)
+        } else {
+            self.scaleMode = parsedScale
+        }
+        self.customZoom = clampedZoom
+
+        let savedOrientation = defaults.string(forKey: Keys.orientationMode) ?? OrientationMode.auto.rawValue
+        self.orientationMode = OrientationMode(rawValue: savedOrientation) ?? .auto
 
         self.respectHorizontalSafeArea = defaults.object(forKey: Keys.respectHorizontalSafeArea) as? Bool ?? false
         self.fullDesktopNativeShim = defaults.object(forKey: Keys.fullDesktopNativeShim) as? Bool ?? true
@@ -626,14 +633,10 @@ final class DiscordPreferences: ObservableObject {
             defaults.set(true, forKey: Keys.migratedV107AntiCrash)
         } else {
             if needsV107Migration {
-                // v10.7 Anti-Crash RAM Saver: disable 380+ Equicord plugins by default (~130 MB WebContent RAM saved)
-                // and reset any broken <45% custom zoom to clean edge-to-edge Auto scale. User can re-enable Equicord anytime.
+                // v10.7 Anti-Crash RAM Saver: disable 380+ Equicord plugins by default (~130 MB WebContent RAM saved).
+                // User can re-enable Equicord anytime with 1 tap in Control Center.
                 self.equicordEnabled = false
                 defaults.set(false, forKey: Keys.equicordEnabled)
-                if self.scaleMode == .custom && self.customZoom < 0.45 {
-                    self.scaleMode = .auto
-                    defaults.set(ScaleMode.auto.rawValue, forKey: Keys.scaleMode)
-                }
                 defaults.set(true, forKey: Keys.migratedV107AntiCrash)
             } else {
                 self.equicordEnabled = defaults.object(forKey: Keys.equicordEnabled) as? Bool ?? false
