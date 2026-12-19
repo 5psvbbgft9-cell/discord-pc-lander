@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.9 Pro — Zero Bugs + Curvo + BT Fix + Hook + Icono)
+name: Build Discord PC by lander IPA (iOS v10.10 Pro — Zero-Worklet Pro Bus + Fix Slider + Hook Reopen + Anti-Crash)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.9 Pro — Zero Bugs + Curvo + BT Fix + Hook + Icono)
+    name: Compilar DiscordPC-Lander.ipa (v10.10 Pro — Zero-Worklet Pro Bus + Fix Slider + Hook Reopen + Anti-Crash)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.9
+      - name: Checkout Discord PC by lander v10.10
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -61,7 +61,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.9)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.10)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -77,7 +77,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.9 + Icono ESign)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.10 + Icono ESign)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -106,15 +106,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.9 Pro — Fix definitivo de Zoom sin bugs en perfil/ajustes + Preset Monitor Curvo 21:9 + Ancho/Largo 1%-500% + Fix Panel Flotante del Hook invisible (ahora aparece al instante y dentro del área segura) + Selector de Calidad Go Live restaurado (Equicord/FakeNitro) + Anti-Reinicios al transmitir y ver otro stream a la vez + Fix real Audífonos Bluetooth A2DP + Micrófono iPhone simultáneo (AudioBufferSourceNode nativo + CoreAudio mixWithOthers) + Slider de Entrada 0%-200% progresivo real en Discord y Controles + Icono 24-bit RGB arreglado para ESign/AltStore/iOS; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.10 Pro — Fix definitivo del slider de entrada de Discord que ya NO mata el audio al moverlo + Fix Hook cerrable y reabrible infinitas veces con botón X directo + Motor Zero-Worklet Pro Bus para que el Hook suene FUERTE, claro y presente sin hundir la voz (adiós limitador 20:1, HRTF y bajada -6dB) + Anti-Reinicios real en VC aislando StealthHookWebView en su propio proceso WebKit, eliminando los 7 AudioWorklets/FFT en llamadas normales y desactivando el spam WebRTC cada 2s; tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.9 Pro (Monitor Curvo + Hook Fix + BT Mic + Anti-Crash)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.10 Pro (Zero-Worklet Pro Bus + Fix Slider + Hook + Anti-Crash)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.9 Pro (Monitor Curvo + Hook Fix + BT Mic + Anti-Crash)" \
+              --title "Discord PC by lander v10.10 Pro (Zero-Worklet Pro Bus + Fix Slider + Hook + Anti-Crash)" \
               --notes "$RELEASE_NOTES"
           fi
 

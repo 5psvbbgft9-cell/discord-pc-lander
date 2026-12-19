@@ -18,9 +18,14 @@ struct StealthHookWebView: UIViewRepresentable {
         Coordinator(controller: controller, rectBox: rectBox)
     }
 
+    private static let isolatedHookProcessPool = WKProcessPool()
+
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.processPool = DesktopWebView.sharedProcessPool
+        // v10.10 ANTI-CRASH ISOLATION: NEVER share DesktopWebView.sharedProcessPool!
+        // Keeping StealthHookWebView in its own lightweight process prevents Hook UI blur/timers
+        // from ever competing with or crashing Discord's WebContent process in a Voice Channel.
+        config.processPool = Self.isolatedHookProcessPool
         config.preferences.isFraudulentWebsiteWarningEnabled = false
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
@@ -148,15 +153,17 @@ struct StealthHookWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             didCommitInitialLoad = true
-            // Guarantee #yex-root is visible inside safe viewport bounds (never hidden behind Dynamic Island/offscreen)
+            // Guarantee #yex-root is expanded & visible inside safe viewport bounds (never stuck minimized/killed/offscreen)
             let ensureVisibleJS = """
             (() => {
                 try {
+                    try { localStorage.setItem('yex_min_col', '0'); } catch (_) {}
                     if (document.documentElement) {
                         document.documentElement.classList.remove('lander-hook-hidden', 'lander-hook-stealth');
                     }
                     const root = document.getElementById('yex-root');
                     if (root) {
+                        root.classList.remove('ym-min');
                         root.style.display = 'flex';
                         root.style.visibility = 'visible';
                         root.style.opacity = '1';
@@ -252,8 +259,14 @@ struct StealthHookWebView: UIViewRepresentable {
                 rectBox.globalRects = mapped
 
             case Self.bridgeHandlerName:
-                guard let payload = message.body as? [String: Any],
-                      let data = try? JSONSerialization.data(withJSONObject: payload),
+                guard let payload = message.body as? [String: Any] else {
+                    return
+                }
+                if (payload["action"] as? String) == "closeStealthUI" {
+                    DiscordPreferences.shared.hookVisible = false
+                    return
+                }
+                guard let data = try? JSONSerialization.data(withJSONObject: payload),
                       let jsonStr = String(data: data, encoding: .utf8) else {
                     return
                 }

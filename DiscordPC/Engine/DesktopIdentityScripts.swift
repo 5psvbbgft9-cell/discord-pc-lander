@@ -861,10 +861,16 @@ enum DesktopIdentityScripts {
             // whose gain starts at 0. Mirroring those 0-gain nodes back into C.discordInputVolGain created a
             // permanent silence deadlock (Discord Error: 3002). Input Volume is synced EXCLUSIVELY from
             // MediaEngineStore, FluxDispatcher AUDIO_SET_INPUT_VOLUME, and the real Input Volume DOM slider.
+            let initialRawInputDev = "";
+            let initialRawOutputDev = "";
             try {
                 const initEngine = parseDiscordMediaEngineVolume(window.localStorage && window.localStorage.getItem("MediaEngineStore"));
-                if (initEngine && typeof initEngine.rawVol === "number" && initEngine.rawVol >= 0 && initEngine.rawVol <= 200) {
-                    currentDiscordInputVol = initEngine.rawVol <= 0.4 ? 0.0 : Math.max(0.0, Math.min(2.0, initEngine.rawVol / 100.0));
+                if (initEngine) {
+                    if (typeof initEngine.rawVol === "number" && initEngine.rawVol >= 0 && initEngine.rawVol <= 200) {
+                        currentDiscordInputVol = initEngine.rawVol <= 0.4 ? 0.0 : Math.max(0.0, Math.min(2.0, initEngine.rawVol / 100.0));
+                    }
+                    if (typeof initEngine.inputDev === "string") initialRawInputDev = initEngine.inputDev;
+                    if (typeof initEngine.outputDev === "string") initialRawOutputDev = initEngine.outputDev;
                 }
             } catch (_) {}
             window.__landerDiscordInputVol = currentDiscordInputVol;
@@ -874,8 +880,8 @@ enum DesktopIdentityScripts {
                 if (typeof Storage !== "undefined" && Storage.prototype && !Storage.prototype.__landerInputVolWrapped) {
                     Storage.prototype.__landerInputVolWrapped = true;
                     const origSetItem = Storage.prototype.setItem;
-                    let lastInputHint = "";
-                    let lastOutputHint = "";
+                    let lastRawInputDev = initialRawInputDev;
+                    let lastRawOutputDev = initialRawOutputDev;
                     Storage.prototype.setItem = function (key, value) {
                         const res = origSetItem.call(this, key, value);
                         try {
@@ -885,28 +891,33 @@ enum DesktopIdentityScripts {
                                     if (typeof info.rawVol === "number" && info.rawVol >= 0 && info.rawVol <= 200) {
                                         window.__landerSetDiscordInputVol(info.rawVol / 100.0);
                                     }
-                                    const rawIn = info.inputDev || "";
-                                    const rawOut = info.outputDev || "";
-                                    const mappedIn = knownAudioDevices.get(rawIn);
-                                    const mappedOut = knownAudioDevices.get(rawOut);
-                                    const inH = mappedIn
-                                        ? (mappedIn.isBT ? "bluetooth " + mappedIn.realLabel : "iphone " + mappedIn.realLabel)
-                                        : rawIn;
-                                    const outH = mappedOut
-                                        ? (mappedOut.isBT ? "bluetooth " + mappedOut.realLabel : mappedOut.realLabel || rawOut)
-                                        : rawOut;
-                                    if ((inH && inH !== lastInputHint) || (outH && outH !== lastOutputHint)) {
-                                        lastInputHint = inH;
-                                        lastOutputHint = outH;
-                                        if (mappedIn) {
+                                    const rawIn = typeof info.inputDev === "string" ? info.inputDev : "";
+                                    const rawOut = typeof info.outputDev === "string" ? info.outputDev : "";
+                                    // v10.10 CRITICAL FIX: ONLY trigger deviceRoute / live mic switch when
+                                    // inputDeviceId or outputDeviceId ACTUALLY CHANGED from a previous non-empty value!
+                                    // Moving the Input Volume slider NEVER changes deviceId, so it NEVER kills live audio!
+                                    const inputActuallyChanged = Boolean(lastRawInputDev && rawIn && rawIn !== lastRawInputDev);
+                                    const outputActuallyChanged = Boolean(lastRawOutputDev && rawOut && rawOut !== lastRawOutputDev);
+                                    if (rawIn) lastRawInputDev = rawIn;
+                                    if (rawOut) lastRawOutputDev = rawOut;
+                                    if (inputActuallyChanged || outputActuallyChanged) {
+                                        const mappedIn = knownAudioDevices.get(rawIn);
+                                        const mappedOut = knownAudioDevices.get(rawOut);
+                                        const inH = mappedIn
+                                            ? (mappedIn.isBT ? "bluetooth " + mappedIn.realLabel : "iphone " + mappedIn.realLabel)
+                                            : rawIn;
+                                        const outH = mappedOut
+                                            ? (mappedOut.isBT ? "bluetooth " + mappedOut.realLabel : mappedOut.realLabel || rawOut)
+                                            : rawOut;
+                                        if (inputActuallyChanged && mappedIn) {
                                             window.__landerAudioRouteConfig.inputRoute = mappedIn.isBT ? "bluetoothHFP" : "builtInMic";
                                         }
                                         postNative(AUDIO_HANDLER, {
                                             event: "deviceRoute",
-                                            inputHint: inH,
-                                            outputHint: outH
+                                            inputHint: inputActuallyChanged ? inH : "",
+                                            outputHint: outputActuallyChanged ? outH : ""
                                         });
-                                        if (mappedIn && typeof window.__landerSwitchLiveMicRoute === "function") {
+                                        if (inputActuallyChanged && mappedIn && typeof window.__landerSwitchLiveMicRoute === "function") {
                                             setTimeout(() => { window.__landerSwitchLiveMicRoute(); }, 220);
                                         }
                                     }
