@@ -76,9 +76,9 @@ final class DiscordClipsModule: NSObject, ObservableObject {
 
         let bounds = webView.bounds.size
         let isLandscape = bounds.width >= bounds.height
-        let rawW: Double = isLandscape ? 1280.0 : 720.0
         let aspect = max(0.4, min(2.6, Double(bounds.width / max(bounds.height, 1.0))))
-        let rawH: Double = isLandscape ? (rawW / aspect) : (rawW / aspect)
+        let rawW: Double = isLandscape ? 960.0 : max(360.0, 960.0 * aspect)
+        let rawH: Double = isLandscape ? max(360.0, 960.0 / aspect) : 960.0
         let evenW = max(320, min(1280, Int(rawW) - (Int(rawW) % 2)))
         let evenH = max(320, min(1280, Int(rawH) - (Int(rawH) % 2)))
 

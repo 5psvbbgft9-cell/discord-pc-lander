@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.11 Pro — Cero Reinicios + Fix Audio/Slider + Voces 300% + 3K/4K)
+name: Build Discord PC by lander IPA (iOS v10.12 Pro — Cero Eco/Doble Voz + Hook 1:1 + Slider Real + 3K/4K/5K + Go Live HD)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.11 Pro — Cero Reinicios + Fix Audio/Slider + Voces 300% + 3K/4K)
+    name: Compilar DiscordPC-Lander.ipa (v10.12 Pro — Cero Eco/Doble Voz + Hook 1:1 + Slider Real + 3K/4K/5K + Go Live HD)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.11
+      - name: Checkout Discord PC by lander v10.12
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -61,7 +61,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.11)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.12)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -77,7 +77,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.11 + Icono ESign)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.12 + Icono ESign)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -106,15 +106,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.11 Pro — Fix definitivo de cortes de audio al mover el slider del menú de micro y en medio de VC (reutilización de stream en Pro Bus + guardia RTCPeerConnection) + Altavoz automático sin atenuación y Amplificador de voces entrantes 50%-300% (160% por defecto) + Anti-Reinicios fuera y dentro de VC (-160 MB RAM al desbloquear calidad Go Live nativamente en 3 KB sin Equicord + limpieza automática cada 20s/45s) + Resoluciones reales 2K, 3K (3200px) y 4K (3840px) sin bugs en perfil ni ajustes; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.12 Pro — Fix definitivo de voz duplicada (eliminado bypass paralelo del watchdog) + Fix voces de los demás dobles (audio nativo puro 100% por defecto y mute sincronizado vía HTMLMediaElement.srcObject al amplificar) + Hook 1:1 exacto entre autoescucha y lo que escuchan los demás (bus maestro persistente _masterOutBus + sincronización real de VSTs Wider/QuickHaas/Panipulator/Polarity) + Slider de entrada nativo de Discord arreglado (fix crash Symbol en Webpack 5 + MediaEngineStore directo) + 3K/4K/5K sin reinicios (motor híbrido <=1.15M pt² con compensación exacta de getBoundingClientRect/clientX/Y) + Go Live nítido 720p/1080p hasta 1600px @ 15 FPS con contentHint detail y maintain-resolution; tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.11 Pro (Cero Reinicios + Fix Audio/Slider + Voces 300% + 3K/4K)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.12 Pro (Cero Eco + Hook 1:1 + Slider Real + 3K/4K/5K + Go Live HD)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.11 Pro (Cero Reinicios + Fix Audio/Slider + Voces 300% + 3K/4K)" \
+              --title "Discord PC by lander v10.12 Pro (Cero Eco + Hook 1:1 + Slider Real + 3K/4K/5K + Go Live HD)" \
               --notes "$RELEASE_NOTES"
           fi
 

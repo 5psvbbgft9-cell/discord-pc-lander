@@ -54,7 +54,8 @@ struct ControlCenterSheet: View {
         ("1080p", 1920),
         ("2K", 2560),
         ("3K", 3200),
-        ("4K", 3840)
+        ("4K", 3840),
+        ("5K", 5120)
     ]
 
     private var liveZoomWidthBinding: Binding<Double> {
@@ -113,7 +114,7 @@ struct ControlCenterSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                // MARK: Header v10.11 Pro + Anti-Crash + Rust Core
+                // MARK: Header v10.12 Pro + Anti-Crash + Rust Core
                 Section {
                     HStack(spacing: 12) {
                         ZStack {
@@ -130,7 +131,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.11 Pro")
+                                Text("v10.12 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -691,7 +692,7 @@ struct ControlCenterSheet: View {
                         Slider(value: $preferences.remoteVoiceBoostPercent, in: 50.0 ... 300.0, step: 5.0)
                             .tint(discordGreen)
 
-                        Text("Amplifica las voces de los demás en VC con altavoz activo y limitador anti-distorsión")
+                        Text("100% = audio nativo puro sin eco · sube solo si necesitas amplificar voces bajas")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
@@ -1199,7 +1200,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v10.11 Pro")
+                    Text("Discord PC by lander v10.12 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

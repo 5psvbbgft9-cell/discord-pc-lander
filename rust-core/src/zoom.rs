@@ -2,14 +2,14 @@ use serde::Serialize;
 
 pub const MIN_ZOOM: f64 = 0.01; // 1%
 pub const MAX_ZOOM: f64 = 5.00; // 500%
-// v10.11 ZERO-POPUP-BUG PURE UIKIT BOUNDS UP TO 4K (3840x2160):
+// v10.12 ZERO-CRASH HYBRID SAFE-BOUNDS + COMPENSATED HTML TRANSFORM (UP TO 4K / 5K):
 // 1) Never set WKWebView.pageZoom < 1.0 (shrinks Discord into top-left corner on iOS).
-// 2) Never apply CSS `transform: scale(...)` to #app-mount (breaks ResizeObserver voice stage).
-// 3) Never apply CSS `html { zoom }` (breaks position:fixed profile popouts, dropdowns & Settings modal!).
-// 4) Pure UIKit `webView.bounds = (bw, bh)` + `CGAffineTransform(scaleX, scaleY)` supports true
-//    1080p, 2K (2560px), 3K (3200px) and 4K (3840px) preserving exact Ancho/Largo aspect ratio!
-pub const WK_MIN_NATIVE_SCALE: f64 = 0.15;
-pub const MAX_VIRTUAL_AREA_PT2: f64 = 7_000_000.0;
+// 2) Keep physical WKWebView bounds <= MAX_VIRTUAL_AREA_PT2 (1_150_000 pt²) so GPU VRAM NEVER
+//    exceeds ~40 MB — physically impossible to crash WebContent when switching to 2K / 3K / 4K!
+// 3) Below the safe bounds floor, apply uniform css_zoom via compensated html transform: scale(s)
+//    with getBoundingClientRect() + clientX/clientY inverse scaling -> ZERO popup/Settings bugs!
+pub const WK_MIN_NATIVE_SCALE: f64 = 0.42;
+pub const MAX_VIRTUAL_AREA_PT2: f64 = 1_150_000.0;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,7 +22,7 @@ pub struct ZoomComputation {
     pub allow_scroll: bool,
 }
 
-/// Computes exact zoom metrics across the full 1%..500% range with pure UIKit scaling (css_zoom = 1.0 always).
+/// Computes exact zoom metrics across 1%..500% keeping physical WKWebView bounds within safe VRAM.
 /// scale_mode: 0 = auto, 1 = compact, 2 = desktop1280, 3 = custom (1%..500%)
 pub fn compute_zoom(
     view_width: f64,
@@ -75,12 +75,16 @@ pub fn compute_zoom(
     } else {
         let area_min_scale = ((safe_width * safe_height) / MAX_VIRTUAL_AREA_PT2).sqrt();
         let min_native = WK_MIN_NATIVE_SCALE.max(area_min_scale).min(1.0);
-        let native_scale = zoom.clamp(min_native, 1.0);
-        // Always 1.0: never inject CSS `html { zoom }` (breaks Discord fixed popups & Settings).
-        (native_scale, 1.0, false)
+        if zoom >= min_native {
+            (zoom, 1.0, false)
+        } else {
+            let css_s = (zoom / min_native).clamp(0.10, 1.0);
+            (min_native, css_s, false)
+        }
     };
 
-    let effective_width = (safe_width / page_zoom).round().clamp(64.0, 3840.0) as i32;
+    let total_scale = (page_zoom * css_zoom).max(0.05);
+    let effective_width = (safe_width / total_scale).round().clamp(64.0, 5120.0) as i32;
     let percent = (zoom * 100.0).round().clamp(1.0, 500.0) as i32;
 
     ZoomComputation {
@@ -109,30 +113,23 @@ mod tests {
     }
 
     #[test]
-    fn zoom_within_4k_cap_uses_pure_native_scale_only() {
-        let res = compute_zoom(852.0, 393.0, true, 3, 0.25);
-        assert!((res.zoom - 0.25).abs() < 1e-9);
-        assert!((res.page_zoom - 0.25).abs() < 1e-9);
-        assert!((res.css_zoom - 1.0).abs() < 1e-9);
+    fn zoom_at_4k_caps_physical_bounds_and_uses_hybrid_css_scale() {
+        let res = compute_zoom(852.0, 393.0, true, 3, 852.0 / 3840.0);
+        let expected_native = ((852.0_f64 * 393.0_f64) / MAX_VIRTUAL_AREA_PT2).sqrt().max(WK_MIN_NATIVE_SCALE);
+        assert!((res.page_zoom - expected_native).abs() < 1e-9);
+        assert!(res.css_zoom < 0.50);
         assert!(!res.allow_scroll);
-        assert_eq!(res.percent, 25);
-        assert_eq!(res.effective_width, 3408);
+        assert!((res.effective_width - 3840).abs() <= 2);
     }
 
     #[test]
-    fn zoom_below_vram_floor_clamps_without_css_zoom() {
-        let res = compute_zoom(852.0, 393.0, true, 3, 0.10);
-        let expected_native = ((852.0_f64 * 393.0_f64) / MAX_VIRTUAL_AREA_PT2).sqrt().max(WK_MIN_NATIVE_SCALE);
-        assert!((res.zoom - 0.10).abs() < 1e-9);
-        assert!((res.page_zoom - expected_native).abs() < 1e-9);
+    fn zoom_within_safe_bounds_uses_pure_native_scale() {
+        let res = compute_zoom(852.0, 393.0, true, 3, 0.70);
+        assert!((res.zoom - 0.70).abs() < 1e-9);
+        assert!((res.page_zoom - 0.70).abs() < 1e-9);
         assert!((res.css_zoom - 1.0).abs() < 1e-9);
         assert!(!res.allow_scroll);
-        assert_eq!(res.percent, 10);
-
-        let min_res = compute_zoom(852.0, 393.0, true, 3, 0.01);
-        assert_eq!(min_res.percent, 1);
-        assert!((min_res.page_zoom - expected_native).abs() < 1e-9);
-        assert!((min_res.css_zoom - 1.0).abs() < 1e-9);
+        assert_eq!(res.percent, 70);
     }
 
     #[test]

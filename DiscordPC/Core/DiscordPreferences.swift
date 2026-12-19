@@ -304,6 +304,7 @@ final class DiscordPreferences: ObservableObject {
         static let migratedV107AntiCrash = "v107.migratedAntiCrash"
         static let migratedV109RestoreQuality = "v109.migratedRestoreQuality"
         static let migratedV1011ZeroCrash = "v1011.migratedZeroCrash"
+        static let migratedV1012CleanAudio = "v1012.migratedCleanAudio"
     }
 
     @Published var releaseChannel: DiscordReleaseChannel {
@@ -637,6 +638,7 @@ final class DiscordPreferences: ObservableObject {
         let needsV107Migration = !defaults.bool(forKey: Keys.migratedV107AntiCrash)
         let needsV109Migration = !defaults.bool(forKey: Keys.migratedV109RestoreQuality)
         let needsV1011Migration = !defaults.bool(forKey: Keys.migratedV1011ZeroCrash)
+        let needsV1012Migration = !defaults.bool(forKey: Keys.migratedV1012CleanAudio)
 
         let savedScale = defaults.string(forKey: Keys.scaleMode) ?? ScaleMode.auto.rawValue
         let parsedScale = ScaleMode(rawValue: savedScale) ?? .auto
@@ -778,8 +780,15 @@ final class DiscordPreferences: ObservableObject {
         self.micInputGain = min(max(savedGain, 0.25), 10.0)
 
         self.speakerRoutePreferred = defaults.object(forKey: Keys.speakerRoutePreferred) as? Bool ?? true
-        let savedRemoteBoost = defaults.object(forKey: Keys.remoteVoiceBoostPercent) as? Double ?? 160.0
-        self.remoteVoiceBoostPercent = min(max(savedRemoteBoost, 50.0), 300.0)
+        if needsV1012Migration {
+            // v10.12 ZERO-ECHO DEFAULT: 100% pure native single-stream remote audio (loudspeaker routing handles volume cleanly!)
+            self.remoteVoiceBoostPercent = 100.0
+            defaults.set(100.0, forKey: Keys.remoteVoiceBoostPercent)
+            defaults.set(true, forKey: Keys.migratedV1012CleanAudio)
+        } else {
+            let savedRemoteBoost = defaults.object(forKey: Keys.remoteVoiceBoostPercent) as? Double ?? 100.0
+            self.remoteVoiceBoostPercent = min(max(savedRemoteBoost, 50.0), 300.0)
+        }
         self.keepScreenAwake = defaults.object(forKey: Keys.keepScreenAwake) as? Bool ?? true
 
         self.rpcEnabled = defaults.object(forKey: Keys.rpcEnabled) as? Bool ?? false
@@ -859,7 +868,7 @@ final class DiscordPreferences: ObservableObject {
         micInputGain = 1.0
         soundEffectsEnabled = false
         speakerRoutePreferred = true
-        remoteVoiceBoostPercent = 160.0
+        remoteVoiceBoostPercent = 100.0
         keepScreenAwake = true
         rpcEnabled = false
         rpcAppName = "Discord PC"

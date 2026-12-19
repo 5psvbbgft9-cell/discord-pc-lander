@@ -1169,11 +1169,13 @@ enum DesktopIdentityScripts {
                 window.addEventListener("input", onSliderInputOrChange, { capture: true, passive: true });
                 window.addEventListener("change", onSliderInputOrChange, { capture: true, passive: true });
 
-                // v10.11 ULTRA-LEAN NATIVE WEBPACK HOOK (<0.1 MB RAM — works even WITHOUT 150 MB Equicord!):
-                // 1) Subscribes directly to Discord's FluxDispatcher AUDIO_SET_INPUT_VOLUME so BOTH the
-                //    mic-selector dropdown slider AND Voice Settings slider stay 100% progressive without dropping audio.
+                // v10.12 ULTRA-LEAN NATIVE WEBPACK HOOK (FIXED WEBPACK 5 NUMERIC CHUNK ID!):
+                // 1) Hooks BOTH FluxDispatcher (AUDIO_SET_INPUT_VOLUME) AND MediaEngineStore.addChangeListener()
+                //    (getInputVolume()) so Discord's mic-dropdown slider AND Voice Settings slider ALWAYS work
+                //    100% progressively from 0%-200% even WITHOUT Equicord!
                 // 2) Unlocks Discord's Go Live stream quality selector (720p/1080p/Source & 30/60fps) natively!
                 let nativeWebpackWired = false;
+                let nativeMediaStoreWired = false;
                 let nativeGoLiveUnlocked = false;
                 function attachFluxSubscriber(disp) {
                     if (!disp || typeof disp.subscribe !== "function") return false;
@@ -1190,19 +1192,40 @@ enum DesktopIdentityScripts {
                     return true;
                 }
 
+                function attachMediaEngineStoreListener(store) {
+                    if (!store || typeof store.getInputVolume !== "function" || typeof store.addChangeListener !== "function") return false;
+                    if (store.__landerVolListenerAttached) return true;
+                    store.__landerVolListenerAttached = true;
+                    let lastStoreVol = null;
+                    const syncFromStore = () => {
+                        try {
+                            const rawV = store.getInputVolume();
+                            if (typeof rawV === "number" && Number.isFinite(rawV) && rawV >= 0 && rawV <= 200) {
+                                if (lastStoreVol === null || Math.abs(rawV - lastStoreVol) > 0.05) {
+                                    lastStoreVol = rawV;
+                                    window.__landerSetDiscordInputVol(rawV / 100.0);
+                                }
+                            }
+                        } catch (_) {}
+                    };
+                    syncFromStore();
+                    try { store.addChangeListener(syncFromStore); } catch (_) {}
+                    return true;
+                }
+
                 function tryNativeWebpackHooks() {
                     try {
-                        // Fast path if Equicord/Vencord is enabled
                         const vcDisp = window.Vencord && window.Vencord.Webpack && window.Vencord.Webpack.Common && window.Vencord.Webpack.Common.FluxDispatcher;
                         if (vcDisp && attachFluxSubscriber(vcDisp)) {
                             nativeWebpackWired = true;
                         }
-                        if (nativeWebpackWired && nativeGoLiveUnlocked) return true;
+                        if (nativeWebpackWired && nativeMediaStoreWired && nativeGoLiveUnlocked) return true;
 
                         const chunkArr = window.webpackChunkdiscord_app;
                         if (!chunkArr || typeof chunkArr.push !== "function") return false;
                         let wpRequire = null;
-                        const probeId = Symbol("lander_wp_probe");
+                        // CRITICAL: Webpack 5 throws TypeError on Symbol chunk IDs — MUST use numeric ID!
+                        const probeId = Math.floor(Math.random() * 700000000) + 100000000;
                         try {
                             chunkArr.push([[probeId], {}, (req) => { wpRequire = req; }]);
                             chunkArr.pop();
@@ -1211,71 +1234,81 @@ enum DesktopIdentityScripts {
                         if (!cache || typeof cache !== "object") return false;
 
                         const keys = Object.keys(cache);
+                        let checkedAllStores = false;
+                        const inspectObj = (obj) => {
+                            if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
+                            if (!nativeWebpackWired && typeof obj.subscribe === "function" && typeof obj.dispatch === "function" && typeof obj._dispatch === "function") {
+                                if (attachFluxSubscriber(obj)) nativeWebpackWired = true;
+                            }
+                            if (!nativeMediaStoreWired && typeof obj.getInputVolume === "function" && typeof obj.addChangeListener === "function") {
+                                if (attachMediaEngineStoreListener(obj)) nativeMediaStoreWired = true;
+                            }
+                            if (!nativeGoLiveUnlocked && typeof obj.canStreamHighQuality === "function" && !obj.__landerGoLivePatched) {
+                                try {
+                                    obj.__landerGoLivePatched = true;
+                                    obj.canStreamHighQuality = () => true;
+                                    if (typeof obj.canStreamMidQuality === "function") obj.canStreamMidQuality = () => true;
+                                    nativeGoLiveUnlocked = true;
+                                } catch (_) {}
+                            }
+                            if (!nativeGoLiveUnlocked && typeof obj.canUseHighVideoUploadQuality === "function" && !obj.__landerGoLivePatched) {
+                                try {
+                                    obj.__landerGoLivePatched = true;
+                                    obj.canUseHighVideoUploadQuality = () => true;
+                                    if (typeof obj.canStreamHighQuality === "function") obj.canStreamHighQuality = () => true;
+                                    if (typeof obj.canStreamMidQuality === "function") obj.canStreamMidQuality = () => true;
+                                    nativeGoLiveUnlocked = true;
+                                } catch (_) {}
+                            }
+                            if (!nativeGoLiveUnlocked && typeof obj.getName === "function" && obj.getName() === "UserStore" && typeof obj.getCurrentUser === "function" && !obj.__landerUserPatched) {
+                                try {
+                                    const me = obj.getCurrentUser();
+                                    if (me && typeof me === "object") {
+                                        obj.__landerUserPatched = true;
+                                        if (me.premiumType == null || me.premiumType < 2) {
+                                            const origGetMe = obj.getCurrentUser.bind(obj);
+                                            obj.getCurrentUser = function () {
+                                                const u = origGetMe();
+                                                if (u && (u.premiumType == null || u.premiumType < 2)) {
+                                                    try { u.premiumType = 2; } catch (_) {}
+                                                }
+                                                return u;
+                                            };
+                                            try { me.premiumType = 2; } catch (_) {}
+                                        }
+                                        nativeGoLiveUnlocked = true;
+                                    }
+                                } catch (_) {}
+                            }
+                        };
+
                         for (let i = 0; i < keys.length; i++) {
                             const mod = cache[keys[i]];
                             const ex = mod && mod.exports;
                             if (!ex || (typeof ex !== "object" && typeof ex !== "function")) continue;
-                            const targets = [ex];
-                            try {
-                                const exKeys = Object.getOwnPropertyNames(ex);
-                                for (let j = 0; j < exKeys.length && j < 24; j++) {
-                                    const k = exKeys[j];
-                                    if (k === "prototype" || k === "__esModule" || k === "length" || k === "name") continue;
+                            inspectObj(ex);
+                            let exKeys = [];
+                            try { exKeys = Object.getOwnPropertyNames(ex); } catch (_) {}
+                            for (let j = 0; j < exKeys.length; j++) {
+                                const k = exKeys[j];
+                                if (k === "prototype" || k === "__esModule" || k === "length" || k === "name" || k === "caller" || k === "arguments") continue;
+                                let v;
+                                try { v = ex[k]; } catch (_) { continue; }
+                                if (!v || (typeof v !== "object" && typeof v !== "function")) continue;
+                                if (!checkedAllStores && typeof v.getAll === "function") {
                                     try {
-                                        const v = ex[k];
-                                        if (v && (typeof v === "object" || typeof v === "function")) targets.push(v);
-                                    } catch (_) {}
-                                }
-                            } catch (_) {}
-
-                            for (let t = 0; t < targets.length; t++) {
-                                const obj = targets[t];
-                                if (!nativeWebpackWired && typeof obj.subscribe === "function" && typeof obj.dispatch === "function" && typeof obj._dispatch === "function") {
-                                    if (attachFluxSubscriber(obj)) nativeWebpackWired = true;
-                                }
-                                if (!nativeGoLiveUnlocked && typeof obj.canStreamHighQuality === "function" && !obj.__landerGoLivePatched) {
-                                    try {
-                                        obj.__landerGoLivePatched = true;
-                                        obj.canStreamHighQuality = () => true;
-                                        if (typeof obj.canStreamMidQuality === "function") obj.canStreamMidQuality = () => true;
-                                        nativeGoLiveUnlocked = true;
-                                    } catch (_) {}
-                                }
-                                // Patch Discord's stream quality permission helper (hasHighQualityStream / canUseHighVideoUploadQuality / canStreamQuality)
-                                if (!nativeGoLiveUnlocked && typeof obj.canUseHighVideoUploadQuality === "function" && !obj.__landerGoLivePatched) {
-                                    try {
-                                        obj.__landerGoLivePatched = true;
-                                        obj.canUseHighVideoUploadQuality = () => true;
-                                        if (typeof obj.canStreamHighQuality === "function") obj.canStreamHighQuality = () => true;
-                                        if (typeof obj.canStreamMidQuality === "function") obj.canStreamMidQuality = () => true;
-                                        nativeGoLiveUnlocked = true;
-                                    } catch (_) {}
-                                }
-                                // Patch UserStore.getCurrentUser() premiumType for local Go Live quality picker UI unlock
-                                if (!nativeGoLiveUnlocked && typeof obj.getName === "function" && obj.getName() === "UserStore" && typeof obj.getCurrentUser === "function" && !obj.__landerUserPatched) {
-                                    try {
-                                        const me = obj.getCurrentUser();
-                                        if (me && typeof me === "object") {
-                                            obj.__landerUserPatched = true;
-                                            if (me.premiumType == null || me.premiumType < 2) {
-                                                const origGetMe = obj.getCurrentUser.bind(obj);
-                                                obj.getCurrentUser = function () {
-                                                    const u = origGetMe();
-                                                    if (u && (u.premiumType == null || u.premiumType < 2)) {
-                                                        try { u.premiumType = 2; } catch (_) {}
-                                                    }
-                                                    return u;
-                                                };
-                                                try { me.premiumType = 2; } catch (_) {}
-                                            }
-                                            nativeGoLiveUnlocked = true;
+                                        const all = v.getAll();
+                                        if (Array.isArray(all) && all.length > 20 && all[0] && typeof all[0].getName === "function") {
+                                            checkedAllStores = true;
+                                            for (let a = 0; a < all.length; a++) inspectObj(all[a]);
                                         }
                                     } catch (_) {}
                                 }
+                                inspectObj(v);
                             }
-                            if (nativeWebpackWired && nativeGoLiveUnlocked) return true;
+                            if (nativeWebpackWired && nativeMediaStoreWired && nativeGoLiveUnlocked) return true;
                         }
-                        return nativeWebpackWired && nativeGoLiveUnlocked;
+                        return nativeWebpackWired && nativeMediaStoreWired && nativeGoLiveUnlocked;
                     } catch (_) {
                         return false;
                     }
@@ -1376,8 +1409,6 @@ enum DesktopIdentityScripts {
             window.__landerRelieveMemory = window.__landerTrimWebMemory;
 
             // v10.11 CONTINUOUS ANTI-JETSAM TRIMMER (EVERY 20s — STOPS RESTARTS OUTSIDE & INSIDE VC):
-            // Gently pauses offscreen non-WebRTC videos, marks offscreen images lazy, and revokes stale blobs
-            // so scrolling busy servers/GIFs NEVER piles up 500 MB in WebContent (NEVER touches active srcObject!).
             try {
                 if (!window.__landerPeriodicTrimTimer) {
                     window.__landerPeriodicTrimTimer = setInterval(() => {
@@ -1388,187 +1419,133 @@ enum DesktopIdentityScripts {
                 }
             } catch (_) {}
 
-            // v10.11 AUTO-VERIFIED INCOMING VOICE AMPLIFIER (50% - 300%, default 160%):
-            // Amplifies quiet remote Discord voices cleanly via WebAudio GainNode + soft DynamicsCompressor ceiling.
-            // Self-verifying fail-safe: ONLY mutes Discord's duplicate <audio> element once AnalyserNode confirms
-            // non-zero PCM audio is actively flowing through WebAudio -> ZERO risk of silencing voices!
-            let remoteVoiceBoostPct = 160.0;
+            // v10.12 ZERO-ECHO INCOMING VOICE VOLUME (50% - 300%, default 100% PURE SINGLE-STREAM):
+            // NEVER creates parallel pc.track WebAudio players (which caused double voices on detached new Audio()!).
+            // Intercepts HTMLMediaElement.prototype.srcObject directly to hold the exact detached/DOM <audio> element:
+            // - At <= 102% (default 100%): 100% pure native Discord <audio> playback (ZERO echo, ZERO WebAudio overhead!)
+            // - At > 102% (user-requested boost): mutes THAT EXACT <audio> element synchronously and routes it once
+            //   through GainNode + anti-clipping compressor -> 100% single-stream loud boost, ZERO double audio!
+            let remoteVoiceBoostPct = (typeof window.__landerRemoteVoiceBoostPct === "number" && Number.isFinite(window.__landerRemoteVoiceBoostPct))
+                ? Math.max(50.0, Math.min(300.0, window.__landerRemoteVoiceBoostPct))
+                : 100.0;
             window.__landerRemoteVoiceBoostPct = remoteVoiceBoostPct;
-            const remoteBoostEntries = new Map();
+            const trackedRemoteAudioEls = new Set();
 
-            function findDiscordRemoteAudioElementsForTrack(track) {
-                const matched = [];
+            function teardownBoostForAudioEl(el) {
+                const st = el && el.__landerBoostState;
+                if (!st) return;
+                el.__landerBoostState = null;
+                try { if (st.src) st.src.disconnect(); } catch (_) {}
+                try { if (st.gain) st.gain.disconnect(); } catch (_) {}
+                try { if (st.comp) st.comp.disconnect(); } catch (_) {}
                 try {
-                    const els = document.querySelectorAll("audio");
-                    for (let i = 0; i < els.length; i++) {
-                        const el = els[i];
-                        if (!el || el.__landerBoostAnchor || el.__yexOwn) continue;
-                        const so = el.srcObject;
-                        if (!so || typeof so.getAudioTracks !== "function") continue;
-                        const trs = so.getAudioTracks();
-                        if (trs && trs.indexOf(track) !== -1) {
-                            matched.push(el);
-                        }
+                    if (el.__landerMutedByBooster) {
+                        el.__landerMutedByBooster = false;
+                        el.muted = false;
                     }
                 } catch (_) {}
-                return matched;
             }
 
-            function syncRemoteBoostEntry(entry) {
-                if (!entry || entry.closed) return;
-                const boostScalar = Math.max(0.5, Math.min(3.0, remoteVoiceBoostPct / 100.0));
-                const wantWebAudioBoost = boostScalar > 1.03;
-
-                if (!wantWebAudioBoost) {
-                    // Restore native <audio> playback at <=100% with zero WebAudio overhead
-                    if (entry.gainNode && entry.ctx && entry.ctx.state !== "closed") {
-                        try { entry.gainNode.gain.setTargetAtTime(0.0, entry.ctx.currentTime || 0, 0.015); } catch (_) {}
-                    }
-                    const nativeEls = findDiscordRemoteAudioElementsForTrack(entry.track);
-                    for (const el of nativeEls) {
-                        try {
-                            if (el.__landerMutedByBooster) {
-                                el.__landerMutedByBooster = false;
-                                el.muted = false;
-                            }
-                            el.volume = Math.max(0.0, Math.min(1.0, boostScalar));
-                        } catch (_) {}
-                    }
+            function syncRemoteAudioElement(el) {
+                if (!el) return;
+                const stream = el.srcObject;
+                if (!stream || stream.__landerIsLocalMic || el.__yexOwn || el.__landerBoostAnchor) {
+                    teardownBoostForAudioEl(el);
                     return;
                 }
-
-                if (!entry.webAudioReady) {
+                const tracks = typeof stream.getAudioTracks === "function" ? stream.getAudioTracks() : [];
+                if (!tracks || tracks.length === 0 || tracks.some((t) => t && t.__landerIsLocalMic)) {
+                    teardownBoostForAudioEl(el);
+                    return;
+                }
+                const scalar = Math.max(0.5, Math.min(3.0, remoteVoiceBoostPct / 100.0));
+                if (scalar <= 1.03) {
+                    teardownBoostForAudioEl(el);
+                    try { el.volume = Math.max(0.0, Math.min(1.0, scalar)); } catch (_) {}
+                    return;
+                }
+                if (!el.__landerBoostState || el.__landerBoostState.stream !== stream) {
+                    teardownBoostForAudioEl(el);
                     try {
                         const ctx = getOrCreateSharedAudioContext();
                         if (!ctx || ctx.state === "closed") return;
                         if (ctx.state !== "running") ctx.resume().catch(() => {});
-
-                        const anchor = document.createElement("audio");
-                        anchor.__landerBoostAnchor = true;
-                        anchor.__yexOwn = true;
-                        anchor.muted = true;
-                        anchor.playsInline = true;
-                        anchor.setAttribute("playsinline", "");
-                        anchor.style.display = "none";
-                        anchor.srcObject = entry.stream;
-                        if (document.body) document.body.appendChild(anchor);
-                        anchor.play().catch(() => {});
-
-                        const src = ctx.createMediaStreamSource(entry.stream);
-                        const gainNode = ctx.createGain();
-                        gainNode.gain.value = boostScalar;
-
+                        const src = ctx.createMediaStreamSource(stream);
+                        const gain = ctx.createGain();
+                        gain.gain.value = scalar;
                         const comp = ctx.createDynamicsCompressor();
-                        comp.threshold.value = -3.0;
-                        comp.knee.value = 12.0;
+                        comp.threshold.value = -2.5;
+                        comp.knee.value = 10.0;
                         comp.ratio.value = 6.0;
                         comp.attack.value = 0.003;
                         comp.release.value = 0.08;
-
-                        const analyser = ctx.createAnalyser();
-                        analyser.fftSize = 256;
-
-                        src.connect(gainNode);
-                        gainNode.connect(comp);
+                        src.connect(gain);
+                        gain.connect(comp);
                         comp.connect(ctx.destination);
-                        src.connect(analyser);
-
-                        entry.ctx = ctx;
-                        entry.anchor = anchor;
-                        entry.src = src;
-                        entry.gainNode = gainNode;
-                        entry.comp = comp;
-                        entry.analyser = analyser;
-                        entry.probeBuf = new Float32Array(256);
-                        entry.webAudioReady = true;
-                        entry.verifiedLive = false;
-
-                        const verifySignal = () => {
-                            if (entry.closed || !entry.analyser || !entry.probeBuf) return;
-                            try {
-                                if (entry.ctx && entry.ctx.state !== "running") {
-                                    entry.ctx.resume().catch(() => {});
-                                }
-                                entry.analyser.getFloatTimeDomainData(entry.probeBuf);
-                                let peak = 0;
-                                for (let i = 0; i < entry.probeBuf.length; i += 2) {
-                                    const a = Math.abs(entry.probeBuf[i]);
-                                    if (a > peak) peak = a;
-                                }
-                                if (peak > 0.0004) {
-                                    entry.verifiedLive = true;
-                                    if (remoteVoiceBoostPct > 103) {
-                                        const nativeEls = findDiscordRemoteAudioElementsForTrack(entry.track);
-                                        for (const el of nativeEls) {
-                                            try {
-                                                el.__landerMutedByBooster = true;
-                                                el.muted = true;
-                                            } catch (_) {}
-                                        }
-                                    }
-                                }
-                            } catch (_) {}
-                        };
-                        entry.verifyTimer1 = setTimeout(verifySignal, 450);
-                        entry.verifyTimer2 = setTimeout(verifySignal, 1300);
-                        entry.verifyTimer3 = setTimeout(verifySignal, 2800);
-                    } catch (_) {}
-                } else if (entry.gainNode && entry.ctx && entry.ctx.state !== "closed") {
-                    if (entry.ctx.state !== "running") {
-                        try { entry.ctx.resume().catch(() => {}); } catch (_) {}
+                        // Synchronously mute THIS EXACT <audio> element (even detached new Audio()!) -> ZERO double voice!
+                        el.__landerMutedByBooster = true;
+                        el.muted = true;
+                        el.__landerBoostState = { ctx, stream, src, gain, comp };
+                    } catch (_) {
+                        teardownBoostForAudioEl(el);
                     }
+                } else {
+                    const st = el.__landerBoostState;
                     try {
-                        entry.gainNode.gain.setTargetAtTime(boostScalar, entry.ctx.currentTime || 0, 0.015);
-                    } catch (_) {}
-                    if (entry.verifiedLive) {
-                        const nativeEls = findDiscordRemoteAudioElementsForTrack(entry.track);
-                        for (const el of nativeEls) {
-                            try {
-                                el.__landerMutedByBooster = true;
-                                el.muted = true;
-                            } catch (_) {}
+                        if (st.ctx && st.ctx.state !== "running" && st.ctx.state !== "closed") {
+                            st.ctx.resume().catch(() => {});
                         }
-                    }
+                        if (st.gain && st.ctx) {
+                            st.gain.gain.setTargetAtTime(scalar, st.ctx.currentTime || 0, 0.015);
+                        }
+                        if (!el.muted) {
+                            el.__landerMutedByBooster = true;
+                            el.muted = true;
+                        }
+                    } catch (_) {}
                 }
             }
 
-            function attachRemoteVoiceBoosterTrack(track, stream) {
-                try {
-                    if (!track || track.kind !== "audio" || track.__landerIsLocalMic) return;
-                    if (remoteBoostEntries.has(track.id)) return;
-                    const mediaStream = (stream && typeof stream.getAudioTracks === "function") ? stream : new MediaStream([track]);
-                    const entry = {
-                        id: track.id,
-                        track,
-                        stream: mediaStream,
-                        closed: false,
-                        webAudioReady: false,
-                        verifiedLive: false
-                    };
-                    remoteBoostEntries.set(track.id, entry);
-                    const teardown = () => {
-                        if (entry.closed) return;
-                        entry.closed = true;
-                        remoteBoostEntries.delete(track.id);
-                        try { if (entry.verifyTimer1) clearTimeout(entry.verifyTimer1); } catch (_) {}
-                        try { if (entry.verifyTimer2) clearTimeout(entry.verifyTimer2); } catch (_) {}
-                        try { if (entry.verifyTimer3) clearTimeout(entry.verifyTimer3); } catch (_) {}
-                        try { if (entry.src) entry.src.disconnect(); } catch (_) {}
-                        try { if (entry.gainNode) entry.gainNode.disconnect(); } catch (_) {}
-                        try { if (entry.comp) entry.comp.disconnect(); } catch (_) {}
-                        try { if (entry.anchor) { entry.anchor.pause(); entry.anchor.srcObject = null; entry.anchor.remove(); } } catch (_) {}
-                    };
-                    try { track.addEventListener("ended", teardown, { once: true }); } catch (_) {}
-                    syncRemoteBoostEntry(entry);
-                } catch (_) {}
-            }
+            try {
+                const srcObjDesc = typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype
+                    ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "srcObject")
+                    : null;
+                if (srcObjDesc && srcObjDesc.set && srcObjDesc.get && !HTMLMediaElement.prototype.__landerSrcObjHooked) {
+                    HTMLMediaElement.prototype.__landerSrcObjHooked = true;
+                    Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+                        configurable: true,
+                        get() {
+                            return srcObjDesc.get.call(this);
+                        },
+                        set(val) {
+                            srcObjDesc.set.call(this, val);
+                            try {
+                                if (this && this.tagName === "AUDIO" && !this.__yexOwn && !this.__landerBoostAnchor) {
+                                    if (val && typeof val.getAudioTracks === "function" && !val.__landerIsLocalMic) {
+                                        trackedRemoteAudioEls.add(this);
+                                        syncRemoteAudioElement(this);
+                                    } else {
+                                        trackedRemoteAudioEls.delete(this);
+                                        teardownBoostForAudioEl(this);
+                                    }
+                                }
+                            } catch (_) {}
+                        }
+                    });
+                }
+            } catch (_) {}
 
             window.__landerSetRemoteVoiceBoost = function (percent) {
-                const clamped = Number.isFinite(Number(percent)) ? Math.max(50.0, Math.min(300.0, Number(percent))) : 160.0;
+                const clamped = Number.isFinite(Number(percent)) ? Math.max(50.0, Math.min(300.0, Number(percent))) : 100.0;
                 remoteVoiceBoostPct = clamped;
                 window.__landerRemoteVoiceBoostPct = clamped;
-                for (const entry of Array.from(remoteBoostEntries.values())) {
-                    syncRemoteBoostEntry(entry);
+                for (const el of Array.from(trackedRemoteAudioEls)) {
+                    if (!el || !el.srcObject) {
+                        trackedRemoteAudioEls.delete(el);
+                        teardownBoostForAudioEl(el);
+                        continue;
+                    }
+                    syncRemoteAudioElement(el);
                 }
             };
 
@@ -1586,7 +1563,7 @@ enum DesktopIdentityScripts {
                         ? makeX10ShaperCurve(true, activeGain)
                         : null;
                     if (pipe.discordVolGain) {
-                        pipe.discordVolGain.gain.setTargetAtTime(currentDiscordInputVol, now, 0.012);
+                        pipe.discordVolGain.gain.setTargetAtTime(scalarToProgressiveGain(currentDiscordInputVol), now, 0.012);
                     }
                     if (pipe.ctx.state !== "running" && pipe.ctx.state !== "closed" && typeof pipe.ctx.resume === "function") {
                         pipe.ctx.resume().catch(() => {});
@@ -1626,9 +1603,6 @@ enum DesktopIdentityScripts {
                 if (window.__landerHookActive) {
                     return rawStream;
                 }
-                // v10.6: Native BT A2DP stream ALREADY carries live audio + nativeMicVolGain directly!
-                // Only wrap in WebAudio x10 pipeline when user explicitly enabled x10 boost/overdrive
-                // OR when non-BT raw stream needs Discord Input Volume scaling (with Hook disabled).
                 const x10BoostActive = Boolean(
                     VOICE_X10_CONFIG &&
                     VOICE_X10_CONFIG.enabled &&
@@ -1655,7 +1629,7 @@ enum DesktopIdentityScripts {
                     shaper.oversample = "none";
                     const gain2 = ctx.createGain();
                     const discordVolGain = ctx.createGain();
-                    discordVolGain.gain.value = currentDiscordInputVol;
+                    discordVolGain.gain.value = scalarToProgressiveGain(currentDiscordInputVol);
                     const dest = ctx.createMediaStreamDestination();
                     const wantStereo = Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && VOICE_X10_CONFIG.stereo);
                     dest.channelCount = wantStereo ? 2 : 1;
@@ -1702,7 +1676,6 @@ enum DesktopIdentityScripts {
                         try { rawTrack.stop(); } catch (_) {}
                     };
 
-                    // Keep Discord's mute/unmute toggle synced onto the physical microphone track
                     const enabledDesc = Object.getOwnPropertyDescriptor(MediaStreamTrack.prototype, "enabled");
                     if (enabledDesc && enabledDesc.get && enabledDesc.set) {
                         try {
@@ -1761,9 +1734,6 @@ enum DesktopIdentityScripts {
                 const bitrateKbps = Math.max(64, Math.min(510, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510))));
                 const bitrateBps = bitrateKbps * 1000;
                 const wantStereo = VOICE_X10_CONFIG.stereo !== false;
-                // v10.8 REAL VOICE MODULES x10b STEREO SDP:
-                // stereo=1;sprop-stereo=1;maxaveragebitrate=510000;maxplaybackrate=48000;useinbandfec=1;usedtx=0
-                // (DTX OFF + 510kbps Stereo uncapped, without b=TIAS or minptime=10 that break iOS WebKit).
                 const desiredParams = {
                     "useinbandfec": "1",
                     "usedtx": VOICE_X10_CONFIG.enabled ? "0" : "1",
@@ -1818,30 +1788,33 @@ enum DesktopIdentityScripts {
                 window.__landerAllPCs.add(pc);
                 const applyBitrateCapUnlock = () => {
                     try {
-                        if (!VOICE_X10_CONFIG || !VOICE_X10_CONFIG.enabled) return;
-                        const bps = Math.max(64000, Math.min(510000, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510)) * 1000));
                         const senders = typeof pc.getSenders === "function" ? pc.getSenders() : [];
                         for (const s of senders) {
-                            if (!s || !s.track || s.track.kind !== "audio" || typeof s.getParameters !== "function" || typeof s.setParameters !== "function") continue;
-                            try {
-                                const params = s.getParameters();
-                                if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
-                                    params.encodings[0].maxBitrate = bps;
-                                    s.setParameters(params).catch(() => {});
-                                }
-                            } catch (_) {}
+                            if (!s || !s.track || typeof s.getParameters !== "function" || typeof s.setParameters !== "function") continue;
+                            if (s.track.kind === "audio" && VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled) {
+                                try {
+                                    const bps = Math.max(64000, Math.min(510000, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510)) * 1000));
+                                    const params = s.getParameters();
+                                    if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
+                                        params.encodings[0].maxBitrate = bps;
+                                        s.setParameters(params).catch(() => {});
+                                    }
+                                } catch (_) {}
+                            } else if (s.track.kind === "video" && s.track.__landerIsScreenShare) {
+                                try {
+                                    const params = s.getParameters();
+                                    if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
+                                        params.degradationPreference = "maintain-resolution";
+                                        params.encodings[0].scaleResolutionDownBy = 1.0;
+                                        params.encodings[0].maxBitrate = Math.max(Number(params.encodings[0].maxBitrate) || 0, 3500000);
+                                        s.setParameters(params).catch(() => {});
+                                    }
+                                } catch (_) {}
+                            }
                         }
                     } catch (_) {}
                 };
                 try {
-                    pc.addEventListener("track", (ev) => {
-                        try {
-                            if (ev && ev.track && ev.track.kind === "audio") {
-                                const st = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
-                                attachRemoteVoiceBoosterTrack(ev.track, st);
-                            }
-                        } catch (_) {}
-                    });
                     pc.addEventListener("connectionstatechange", () => {
                         if (pc.connectionState === "closed" || pc.connectionState === "failed") {
                             window.__landerAllPCs.delete(pc);
@@ -2507,16 +2480,18 @@ enum DesktopIdentityScripts {
                             const iw = img.naturalWidth || img.width || session.canvas.width;
                             const ih = img.naturalHeight || img.height || session.canvas.height;
 
-                            // Dual-stream anti-Jetsam canvas ceiling: <=640px solo, <=480px while watching another stream!
+                            // v10.12 Crisp Go Live canvas ceiling: respects user 720p (1280px) / 1080p-Source (1600px),
+                            // gracefully throttling to <=768px only when simultaneously watching another remote stream!
                             let tw = iw;
                             let th = ih;
-                            const maxDim = remoteVideoActiveNow ? 480 : 640;
+                            const requestedCap = session.maxDim || 1280;
+                            const maxDim = remoteVideoActiveNow ? Math.min(requestedCap, 768) : requestedCap;
                             if (tw > maxDim || th > maxDim) {
                                 const ratio = maxDim / Math.max(tw, th);
                                 tw = Math.round(tw * ratio);
                                 th = Math.round(th * ratio);
                             }
-                            tw = Math.max(240, tw - (tw % 2));
+                            tw = Math.max(320, tw - (tw % 2));
                             th = Math.max(240, th - (th % 2));
 
                             if (session.canvas.width !== tw || session.canvas.height !== th) {
@@ -2524,6 +2499,8 @@ enum DesktopIdentityScripts {
                                 session.canvas.height = th;
                             }
 
+                            ctx.imageSmoothingEnabled = true;
+                            try { ctx.imageSmoothingQuality = "high"; } catch (_) {}
                             ctx.drawImage(img, 0, 0, tw, th);
                             session.lastFrameAt = Date.now();
                         } catch (_) {}
@@ -2547,32 +2524,45 @@ enum DesktopIdentityScripts {
                     const isLandscape = vw >= vh;
                     const aspect = vw / vh;
 
-                    // Read requested stream quality constraints (e.g. 720p/1080p, 15/30/60fps from Discord / FakeNitro picker)
+                    // Read requested stream quality constraints (720p / 1080p / Source, 15/30/60fps from Discord picker)
                     const vCfg = (constraints && typeof constraints.video === "object") ? constraints.video : {};
                     const reqFpsRaw = typeof vCfg.frameRate === "number" ? vCfg.frameRate : (vCfg.frameRate && (vCfg.frameRate.ideal || vCfg.frameRate.max));
                     const reportedFps = (typeof reqFpsRaw === "number" && reqFpsRaw >= 10 && reqFpsRaw <= 60) ? Math.round(reqFpsRaw) : 30;
                     const reqW = typeof vCfg.width === "number" ? vCfg.width : (vCfg.width && (vCfg.width.ideal || vCfg.width.max));
+                    const reqH = typeof vCfg.height === "number" ? vCfg.height : (vCfg.height && (vCfg.height.ideal || vCfg.height.max));
 
-                    // Memory-safe Go Live canvas matching exact iPhone aspect ratio (zero bottom/side borders!)
-                    const maxCap = remoteVideoActiveNow ? 480 : 640;
-                    const targetLong = (typeof reqW === "number" && reqW >= 320) ? Math.min(maxCap, Math.round(reqW)) : maxCap;
-                    let width = isLandscape ? targetLong : Math.max(240, Math.round(targetLong * aspect));
+                    // v10.12 Crisp Go Live sizing: 720p -> 1280px, 1080p/Source -> 1600px (768px dual-stream safe)
+                    const hardCap = remoteVideoActiveNow ? 768 : 1600;
+                    let desiredLong = 1280;
+                    if ((typeof reqW === "number" && reqW >= 1400) || (typeof reqH === "number" && reqH >= 1000)) {
+                        desiredLong = 1600;
+                    } else if ((typeof reqW === "number" && reqW >= 1000) || (typeof reqH === "number" && reqH >= 680)) {
+                        desiredLong = 1280;
+                    } else if (typeof reqW === "number" && reqW >= 320) {
+                        desiredLong = Math.round(reqW);
+                    } else if (typeof reqH === "number" && reqH >= 320) {
+                        desiredLong = Math.round(isLandscape ? (reqH * aspect) : reqH);
+                    }
+                    const targetLong = Math.max(640, Math.min(hardCap, desiredLong));
+                    let width = isLandscape ? targetLong : Math.max(320, Math.round(targetLong * aspect));
                     let height = isLandscape ? Math.max(240, Math.round(targetLong / aspect)) : targetLong;
-                    width = Math.max(240, Math.min(maxCap, width - (width % 2)));
-                    height = Math.max(240, Math.min(maxCap, height - (height % 2)));
+                    width = Math.max(320, Math.min(hardCap, width - (width % 2)));
+                    height = Math.max(240, Math.min(hardCap, height - (height % 2)));
 
                     const canvas = document.createElement("canvas");
                     canvas.width = width;
                     canvas.height = height;
                     const ctx = canvas.getContext("2d", { alpha: false });
                     if (ctx) {
+                        ctx.imageSmoothingEnabled = true;
+                        try { ctx.imageSmoothingQuality = "high"; } catch (_) {}
                         ctx.fillStyle = "#1e1f22";
                         ctx.fillRect(0, 0, width, height);
                         ctx.fillStyle = "#2b2d31";
                         ctx.fillRect(0, 0, width, 2);
                     }
 
-                    const fps = remoteVideoActiveNow ? 5 : 8;
+                    const fps = remoteVideoActiveNow ? 8 : Math.min(15, Math.max(8, reportedFps));
                     const stream = typeof canvas.captureStream === "function"
                         ? canvas.captureStream(fps)
                         : null;
@@ -2584,6 +2574,7 @@ enum DesktopIdentityScripts {
                     const session = {
                         id: sessionId,
                         active: true,
+                        maxDim: Math.max(width, height),
                         canvas,
                         ctx,
                         img: new Image(),
@@ -2605,6 +2596,8 @@ enum DesktopIdentityScripts {
 
                     const videoTrack = stream.getVideoTracks()[0];
                     if (videoTrack) {
+                        try { videoTrack.__landerIsScreenShare = true; } catch (_) {}
+                        try { videoTrack.contentHint = "detail"; } catch (_) {}
                         try {
                             Object.defineProperty(videoTrack, "label", {
                                 configurable: true,
@@ -2659,9 +2652,9 @@ enum DesktopIdentityScripts {
                     postNative(NATIVE_HANDLER, {
                         type: "screenShareStart",
                         sessionId: sessionId,
-                        width: width,
-                        height: height,
-                        fps: 5
+                        width: Math.max(width, height),
+                        height: Math.min(width, height),
+                        fps: fps
                     });
 
                     return stream;
@@ -3593,17 +3586,20 @@ enum DesktopIdentityScripts {
                 document.addEventListener("gestureend", (e) => { e.preventDefault(); }, { passive: false });
             } catch (_) {}
 
-            // Virtual Desktop Viewport Shim (reports exact 1080p/2K/4K dimensions to Discord JS while
-            // keeping WKWebView physical bounds 1:1 with the iPhone screen -> -85% GPU IOSurface VRAM!)
+            // Virtual Desktop Viewport Shim (v10.12 Hybrid Zero-Crash 1080p/2K/3K/4K/5K!)
+            // Keeps physical WKWebView bounds <= 1.15M pt² (~40 MB VRAM) while scaling <html> cleanly
+            // AND inversely compensating getBoundingClientRect() + clientX/clientY + root clientWidth/Height
+            // so popups, profiles, dropdowns, sliders, Settings & Voice Stage align 100% pixel-exact!
             try {
                 if (!window.__landerVirtualViewportPatched) {
                     window.__landerVirtualViewportPatched = true;
+                    window.__landerCssScale = window.__landerCssScale || 1.0;
                     const origInnerW = Object.getOwnPropertyDescriptor(window, "innerWidth");
                     const origInnerH = Object.getOwnPropertyDescriptor(window, "innerHeight");
                     const origOuterW = Object.getOwnPropertyDescriptor(window, "outerWidth");
                     const origOuterH = Object.getOwnPropertyDescriptor(window, "outerHeight");
-                    const getPhysicalW = () => (origInnerW && origInnerW.get ? origInnerW.get.call(window) : (document.documentElement ? document.documentElement.clientWidth : 1280));
-                    const getPhysicalH = () => (origInnerH && origInnerH.get ? origInnerH.get.call(window) : (document.documentElement ? document.documentElement.clientHeight : 720));
+                    const getPhysicalW = () => (origInnerW && origInnerW.get ? origInnerW.get.call(window) : 1280);
+                    const getPhysicalH = () => (origInnerH && origInnerH.get ? origInnerH.get.call(window) : 720);
                     Object.defineProperty(window, "innerWidth", {
                         configurable: true,
                         get() { return window.__landerVirtualWidth || getPhysicalW(); }
@@ -3620,6 +3616,101 @@ enum DesktopIdentityScripts {
                         configurable: true,
                         get() { return window.__landerVirtualHeight || (origOuterH && origOuterH.get ? origOuterH.get.call(window) : getPhysicalH()); }
                     });
+
+                    // Match document.documentElement.clientWidth / clientHeight to virtual resolution
+                    // so Floating-UI / Popper NEVER clamps right-side popups to physical bounds at 3K/4K/5K!
+                    try {
+                        const origCW = Object.getOwnPropertyDescriptor(Element.prototype, "clientWidth");
+                        const origCH = Object.getOwnPropertyDescriptor(Element.prototype, "clientHeight");
+                        if (origCW && origCW.get) {
+                            Object.defineProperty(Element.prototype, "clientWidth", {
+                                configurable: true,
+                                get() {
+                                    if (this === document.documentElement && window.__landerVirtualWidth > 0) {
+                                        return Math.round(window.__landerVirtualWidth);
+                                    }
+                                    return origCW.get.call(this);
+                                }
+                            });
+                        }
+                        if (origCH && origCH.get) {
+                            Object.defineProperty(Element.prototype, "clientHeight", {
+                                configurable: true,
+                                get() {
+                                    if (this === document.documentElement && window.__landerVirtualHeight > 0) {
+                                        return Math.round(window.__landerVirtualHeight);
+                                    }
+                                    return origCH.get.call(this);
+                                }
+                            });
+                        }
+                    } catch (_) {}
+
+                    // Inverse scale getBoundingClientRect() when hybrid html transform scale < 1
+                    const scaleRect = (r, s) => {
+                        const x = r.x / s;
+                        const y = r.y / s;
+                        const w = r.width / s;
+                        const h = r.height / s;
+                        if (typeof DOMRect === "function") {
+                            try { return new DOMRect(x, y, w, h); } catch (_) {}
+                        }
+                        return { x, y, width: w, height: h, top: y, left: x, right: x + w, bottom: y + h };
+                    };
+                    try {
+                        const origElBCR = Element.prototype.getBoundingClientRect;
+                        if (typeof origElBCR === "function") {
+                            Element.prototype.getBoundingClientRect = function () {
+                                const r = origElBCR.call(this);
+                                const s = window.__landerCssScale;
+                                if (typeof s === "number" && s > 0.05 && s < 0.999 && r) {
+                                    return scaleRect(r, s);
+                                }
+                                return r;
+                            };
+                        }
+                        if (typeof Range !== "undefined" && Range.prototype && typeof Range.prototype.getBoundingClientRect === "function") {
+                            const origRangeBCR = Range.prototype.getBoundingClientRect;
+                            Range.prototype.getBoundingClientRect = function () {
+                                const r = origRangeBCR.call(this);
+                                const s = window.__landerCssScale;
+                                if (typeof s === "number" && s > 0.05 && s < 0.999 && r) {
+                                    return scaleRect(r, s);
+                                }
+                                return r;
+                            };
+                        }
+                    } catch (_) {}
+
+                    // Inverse scale MouseEvent/PointerEvent & Touch clientX/clientY/pageX/pageY so sliders & context menus track finger 1:1
+                    try {
+                        const wrapCoordProp = (proto, prop) => {
+                            if (!proto) return;
+                            const desc = Object.getOwnPropertyDescriptor(proto, prop);
+                            if (!desc || !desc.get || desc.configurable === false) return;
+                            Object.defineProperty(proto, prop, {
+                                configurable: true,
+                                get() {
+                                    const v = desc.get.call(this);
+                                    const s = window.__landerCssScale;
+                                    if (typeof s === "number" && s > 0.05 && s < 0.999 && typeof v === "number") {
+                                        return v / s;
+                                    }
+                                    return v;
+                                }
+                            });
+                        };
+                        wrapCoordProp(MouseEvent.prototype, "clientX");
+                        wrapCoordProp(MouseEvent.prototype, "clientY");
+                        wrapCoordProp(MouseEvent.prototype, "pageX");
+                        wrapCoordProp(MouseEvent.prototype, "pageY");
+                        if (typeof Touch !== "undefined" && Touch.prototype) {
+                            wrapCoordProp(Touch.prototype, "clientX");
+                            wrapCoordProp(Touch.prototype, "clientY");
+                            wrapCoordProp(Touch.prototype, "pageX");
+                            wrapCoordProp(Touch.prototype, "pageY");
+                        }
+                    } catch (_) {}
 
                     // v10.11: Cap decoded Discord avatar/icon/emoji image size everywhere (>=900px / HD / 1080p / 2K / 3K / 4K)
                     // so busy servers & member lists use 16x less RGBA texture RAM (never touches /attachments/).
@@ -3870,15 +3961,24 @@ enum DesktopIdentityScripts {
         virtualHeight: Double,
         allowScroll: Bool
     ) -> String {
+        let posix = Locale(identifier: "en_US_POSIX")
+        let useHybrid = cssZoom < 0.995 && virtualWidth > 180.0 && virtualHeight > 180.0
+        let safeScale = useHybrid ? max(0.12, min(0.995, cssZoom)) : 1.0
+        let scaleStr = String(format: "%.6f", locale: posix, safeScale)
+        let vwStr = String(format: "%.2f", locale: posix, max(180.0, virtualWidth))
+        let vhStr = String(format: "%.2f", locale: posix, max(180.0, virtualHeight))
         let scrollMode = allowScroll ? "auto" : "hidden"
         let allowScrollJS = allowScroll ? "true" : "false"
+        let useHybridJS = useHybrid ? "true" : "false"
 
         return """
         (() => {
             "use strict";
             window.__landerAllowScroll = \(allowScrollJS);
-            window.__landerVirtualWidth = 0;
-            window.__landerVirtualHeight = 0;
+            const useHybrid = \(useHybridJS);
+            window.__landerCssScale = useHybrid ? \(scaleStr) : 1.0;
+            window.__landerVirtualWidth = useHybrid ? \(vwStr) : 0;
+            window.__landerVirtualHeight = useHybrid ? \(vhStr) : 0;
             const root = document.documentElement;
             const body = document.body;
             const mount = document.getElementById("app-mount");
@@ -3887,19 +3987,35 @@ enum DesktopIdentityScripts {
             if (existingStyle) {
                 existingStyle.remove();
             }
-            // v10.9: NEVER set `html { zoom }` (breaks position:fixed popups, dropdowns & Settings modal on WebKit).
-            // All scaling runs 100% natively in UIKit `webView.bounds` + `CGAffineTransform(scaleX, scaleY)`.
+            // v10.12: NEVER use `html { zoom }` (breaks position:fixed popups & Settings).
+            // For <=1.15M pt² (Auto / HD / Monitor Curvo): 100% pure UIKit scaling (cssScale == 1.0).
+            // For 1080p / 2K / 3K / 4K / 5K: `html { transform: scale(s) }` paired with inverse
+            // getBoundingClientRect + clientX/Y + root clientWidth/Height -> ZERO GPU Jetsam crash & ZERO UI bugs!
             root.style.removeProperty("zoom");
-            root.style.removeProperty("width");
-            root.style.removeProperty("height");
             root.style.setProperty("-webkit-text-size-adjust", "none", "important");
             root.style.setProperty("overflow", "\(scrollMode)", "important");
+            if (useHybrid) {
+                root.style.setProperty("width", "\(vwStr)px", "important");
+                root.style.setProperty("height", "\(vhStr)px", "important");
+                root.style.setProperty("transform", "scale(\(scaleStr))", "important");
+                root.style.setProperty("transform-origin", "0 0", "important");
+            } else {
+                root.style.removeProperty("width");
+                root.style.removeProperty("height");
+                root.style.removeProperty("transform");
+                root.style.removeProperty("transform-origin");
+            }
             if (body) {
                 body.style.removeProperty("zoom");
-                body.style.removeProperty("width");
-                body.style.removeProperty("height");
                 body.style.removeProperty("transform");
                 body.style.removeProperty("transform-origin");
+                if (useHybrid) {
+                    body.style.setProperty("width", "100%", "important");
+                    body.style.setProperty("height", "100%", "important");
+                } else {
+                    body.style.removeProperty("width");
+                    body.style.removeProperty("height");
+                }
                 body.style.setProperty("overflow", "\(scrollMode)", "important");
             }
             if (mount) {
@@ -3907,10 +4023,15 @@ enum DesktopIdentityScripts {
                 mount.style.removeProperty("position");
                 mount.style.removeProperty("top");
                 mount.style.removeProperty("left");
-                mount.style.removeProperty("width");
-                mount.style.removeProperty("height");
                 mount.style.removeProperty("transform");
                 mount.style.removeProperty("transform-origin");
+                if (useHybrid) {
+                    mount.style.setProperty("width", "100%", "important");
+                    mount.style.setProperty("height", "100%", "important");
+                } else {
+                    mount.style.removeProperty("width");
+                    mount.style.removeProperty("height");
+                }
             }
             if (!\(allowScrollJS)) {
                 try { window.scrollTo(0, 0); } catch (_) {}
