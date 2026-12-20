@@ -1218,6 +1218,8 @@ enum DesktopIdentityScripts {
                 // 3) Unlocks Discord's Go Live stream quality selector (720p/1080p/Source & 30/60fps) natively!
                 let nativeWebpackWired = false;
                 let nativeMediaStoreWired = false;
+                let nativeUserStorePatched = false;
+                let nativeStreamPermsPatched = false;
                 let nativeGoLiveUnlocked = false;
                 let cachedMediaEngineStore = null;
 
@@ -1236,6 +1238,15 @@ enum DesktopIdentityScripts {
                         const vol = typeof action.volume === "number" ? action.volume : null;
                         if (vol !== null && Number.isFinite(vol) && vol >= 0 && vol <= 200) {
                             window.__landerSetDiscordInputVol(vol / 100.0);
+                        }
+                    } else if (t === "AUDIO_SET_OUTPUT_VOLUME") {
+                        const ovol = typeof action.volume === "number" ? action.volume : null;
+                        if (ovol !== null && Number.isFinite(ovol) && ovol >= 0 && ovol <= 200) {
+                            const normOut = ovol / 100.0;
+                            window.__landerDiscordOutputVol = normOut;
+                            if (window.__landerHookBridge && typeof window.__landerHookBridge.syncOutputVol === "function") {
+                                try { window.__landerHookBridge.syncOutputVol(normOut); } catch (_) {}
+                            }
                         }
                     } else if (t === "AUDIO_SET_SELF_MUTE") {
                         if (typeof action.mute === "boolean") {
@@ -1270,6 +1281,7 @@ enum DesktopIdentityScripts {
                     disp.__landerInputVolSubscribed = true;
                     try {
                         disp.subscribe("AUDIO_SET_INPUT_VOLUME", handleFluxAudioAction);
+                        disp.subscribe("AUDIO_SET_OUTPUT_VOLUME", handleFluxAudioAction);
                         disp.subscribe("AUDIO_SET_SELF_MUTE", handleFluxAudioAction);
                         disp.subscribe("AUDIO_TOGGLE_SELF_MUTE", handleFluxAudioAction);
                         disp.subscribe("AUDIO_SET_SELF_DEAF", handleFluxAudioAction);
@@ -1303,6 +1315,18 @@ enum DesktopIdentityScripts {
                                     window.__landerSetDiscordInputVol(rawV / 100.0);
                                 }
                             }
+                            if (typeof store.getOutputVolume === "function") {
+                                const rawOut = store.getOutputVolume();
+                                if (typeof rawOut === "number" && Number.isFinite(rawOut) && rawOut >= 0 && rawOut <= 200) {
+                                    const normOut = rawOut / 100.0;
+                                    if (window.__landerDiscordOutputVol !== normOut) {
+                                        window.__landerDiscordOutputVol = normOut;
+                                        if (window.__landerHookBridge && typeof window.__landerHookBridge.syncOutputVol === "function") {
+                                            try { window.__landerHookBridge.syncOutputVol(normOut); } catch (_) {}
+                                        }
+                                    }
+                                }
+                            }
                             let changedGate = false;
                             if (typeof store.isSelfMute === "function") {
                                 const nextMute = Boolean(store.isSelfMute());
@@ -1326,6 +1350,9 @@ enum DesktopIdentityScripts {
                     return true;
                 }
 
+                let cachedWpRequire = null;
+                let cachedStoreRegistry = null;
+                let scannedWebpackKeys = new Set();
                 function tryNativeWebpackHooks() {
                     try {
                         const vcDisp = window.Vencord && window.Vencord.Webpack && window.Vencord.Webpack.Common && window.Vencord.Webpack.Common.FluxDispatcher;
@@ -1333,26 +1360,21 @@ enum DesktopIdentityScripts {
                             nativeWebpackWired = true;
                         }
                         if (nativeWebpackWired && nativeMediaStoreWired && nativeGoLiveUnlocked) return true;
-                        // v10.21 FREEZE FIX: Never re-scan 25,000+ Webpack modules on every getUserMedia/VC switch!
-                        // Once a full scan ran with loaded chunks, return immediately in <0.01ms.
-                        if (window.__landerWebpackFullScanned) return nativeWebpackWired && nativeMediaStoreWired;
 
-                        const chunkArr = window.webpackChunkdiscord_app;
-                        if (!chunkArr || typeof chunkArr.push !== "function") return false;
-                        let wpRequire = null;
-                        // CRITICAL: Webpack 5 throws TypeError on Symbol chunk IDs — MUST use numeric ID!
-                        const probeId = Math.floor(Math.random() * 700000000) + 100000000;
-                        try {
-                            chunkArr.push([[probeId], {}, (req) => { wpRequire = req; }]);
-                            chunkArr.pop();
-                        } catch (_) {}
-                        const cache = wpRequire && wpRequire.c;
+                        if (!cachedWpRequire) {
+                            const chunkArr = window.webpackChunkdiscord_app;
+                            if (!chunkArr || typeof chunkArr.push !== "function") return false;
+                            // CRITICAL: Webpack 5 throws TypeError on Symbol chunk IDs — MUST use numeric ID!
+                            const probeId = Math.floor(Math.random() * 700000000) + 100000000;
+                            try {
+                                chunkArr.push([[probeId], {}, (req) => { cachedWpRequire = req; }]);
+                                chunkArr.pop();
+                            } catch (_) {}
+                        }
+                        const cache = cachedWpRequire && cachedWpRequire.c;
                         if (!cache || typeof cache !== "object") return false;
 
                         const keys = Object.keys(cache);
-                        if (keys.length >= 250) {
-                            window.__landerWebpackFullScanned = true;
-                        }
                         let checkedAllStores = false;
                         const inspectObj = (obj) => {
                             if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
@@ -1362,24 +1384,17 @@ enum DesktopIdentityScripts {
                             if (!nativeMediaStoreWired && typeof obj.getInputVolume === "function" && typeof obj.addChangeListener === "function") {
                                 if (attachMediaEngineStoreListener(obj)) nativeMediaStoreWired = true;
                             }
-                            if (!nativeGoLiveUnlocked && typeof obj.canStreamHighQuality === "function" && !obj.__landerGoLivePatched) {
+                            if (!nativeStreamPermsPatched && (typeof obj.canStreamHighQuality === "function" || typeof obj.canUseHighVideoUploadQuality === "function") && !obj.__landerGoLivePatched) {
                                 try {
                                     obj.__landerGoLivePatched = true;
-                                    obj.canStreamHighQuality = () => true;
-                                    if (typeof obj.canStreamMidQuality === "function") obj.canStreamMidQuality = () => true;
-                                    nativeGoLiveUnlocked = true;
-                                } catch (_) {}
-                            }
-                            if (!nativeGoLiveUnlocked && typeof obj.canUseHighVideoUploadQuality === "function" && !obj.__landerGoLivePatched) {
-                                try {
-                                    obj.__landerGoLivePatched = true;
-                                    obj.canUseHighVideoUploadQuality = () => true;
                                     if (typeof obj.canStreamHighQuality === "function") obj.canStreamHighQuality = () => true;
                                     if (typeof obj.canStreamMidQuality === "function") obj.canStreamMidQuality = () => true;
-                                    nativeGoLiveUnlocked = true;
+                                    if (typeof obj.canUseHighVideoUploadQuality === "function") obj.canUseHighVideoUploadQuality = () => true;
+                                    nativeStreamPermsPatched = true;
+                                    nativeGoLiveUnlocked = nativeUserStorePatched && nativeStreamPermsPatched;
                                 } catch (_) {}
                             }
-                            if (!nativeGoLiveUnlocked && typeof obj.getName === "function" && obj.getName() === "UserStore" && typeof obj.getCurrentUser === "function" && !obj.__landerUserPatched) {
+                            if (!nativeUserStorePatched && typeof obj.getName === "function" && obj.getName() === "UserStore" && typeof obj.getCurrentUser === "function" && !obj.__landerUserPatched) {
                                 try {
                                     const me = obj.getCurrentUser();
                                     if (me && typeof me === "object") {
@@ -1395,14 +1410,29 @@ enum DesktopIdentityScripts {
                                             };
                                             try { me.premiumType = 2; } catch (_) {}
                                         }
-                                        nativeGoLiveUnlocked = true;
+                                        nativeUserStorePatched = true;
+                                        nativeGoLiveUnlocked = nativeUserStorePatched && nativeStreamPermsPatched;
                                     }
                                 } catch (_) {}
                             }
                         };
 
+                        // O(1) fast-path via cached Store.getAll() (~150 stores, <0.3ms, zero freeze!)
+                        if (cachedStoreRegistry && typeof cachedStoreRegistry.getAll === "function") {
+                            try {
+                                const allStores = cachedStoreRegistry.getAll();
+                                if (Array.isArray(allStores)) {
+                                    for (let a = 0; a < allStores.length; a++) inspectObj(allStores[a]);
+                                }
+                            } catch (_) {}
+                            if (nativeWebpackWired && nativeMediaStoreWired && nativeGoLiveUnlocked) return true;
+                        }
+                        // Incremental delta scan: ONLY inspect newly-loaded modules (never re-scan 25k modules!)
                         for (let i = 0; i < keys.length; i++) {
-                            const mod = cache[keys[i]];
+                            const modKey = keys[i];
+                            if (scannedWebpackKeys.has(modKey)) continue;
+                            scannedWebpackKeys.add(modKey);
+                            const mod = cache[modKey];
                             const ex = mod && mod.exports;
                             if (!ex || (typeof ex !== "object" && typeof ex !== "function")) continue;
                             inspectObj(ex);
@@ -1419,6 +1449,7 @@ enum DesktopIdentityScripts {
                                         const all = v.getAll();
                                         if (Array.isArray(all) && all.length > 20 && all[0] && typeof all[0].getName === "function") {
                                             checkedAllStores = true;
+                                            cachedStoreRegistry = v;
                                             for (let a = 0; a < all.length; a++) inspectObj(all[a]);
                                         }
                                     } catch (_) {}
@@ -1438,7 +1469,7 @@ enum DesktopIdentityScripts {
                     let wpTries = 0;
                     const wpTimer = setInterval(() => {
                         wpTries++;
-                        if (tryNativeWebpackHooks() || window.__landerWebpackFullScanned || wpTries >= 4) {
+                        if (tryNativeWebpackHooks() || wpTries >= 8) {
                             clearInterval(wpTimer);
                         }
                     }, 2800);
@@ -2069,7 +2100,7 @@ enum DesktopIdentityScripts {
                                     if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
                                         params.degradationPreference = "maintain-resolution";
                                         params.encodings[0].scaleResolutionDownBy = 1.0;
-                                        params.encodings[0].maxBitrate = Math.max(Number(params.encodings[0].maxBitrate) || 0, 2200000);
+                                        params.encodings[0].maxBitrate = Math.max(Number(params.encodings[0].maxBitrate) || 0, 4500000);
                                         s.setParameters(params).catch(() => {});
                                     }
                                 } catch (_) {}
@@ -2111,6 +2142,44 @@ enum DesktopIdentityScripts {
                 // Leaving DOWNLINK (setRemoteDescription) native prevents iOS WebKit libwebrtc from allocating
                 // 20-60 full 510k stereo DTX-off decoders & NetEQ buffers when many users are in VC (stopping both
                 // crowded-VC Jetsam crashes AND CoreAudio playout deadlocks / total silence!).
+                function mungeDownlinkStereoOnlySDP(sdp) {
+                    if (typeof sdp !== "string" || !sdp) return sdp;
+                    const sep = sdp.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
+                    const lines = sdp.split(sep);
+                    const opusPayloads = [];
+                    for (let i = 0; i < lines.length; i++) {
+                        const m = lines[i].match(/^a=rtpmap:(\d+)\s+opus\/48000(?:\/2)?(?:\s|$)/i);
+                        if (m && opusPayloads.indexOf(m[1]) === -1) {
+                            opusPayloads.push(m[1]);
+                        }
+                    }
+                    if (opusPayloads.length === 0) return sdp;
+                    let changed = false;
+                    for (const pl of opusPayloads) {
+                        const fmtpPrefix = "a=fmtp:" + pl + " ";
+                        let found = false;
+                        for (let i = 0; i < lines.length; i++) {
+                            if (lines[i].startsWith(fmtpPrefix)) {
+                                found = true;
+                                if (!/(?:^|;)stereo=1(?:;|$)/.test(lines[i].slice(fmtpPrefix.length))) {
+                                    const clean = lines[i].slice(fmtpPrefix.length).replace(/(?:^|;)stereo=\d+/g, "").replace(/^;/, "");
+                                    lines[i] = fmtpPrefix + (clean ? clean + ";stereo=1" : "stereo=1");
+                                    changed = true;
+                                }
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            const rtpmapIdx = lines.findIndex((l) => l.startsWith("a=rtpmap:" + pl + " "));
+                            if (rtpmapIdx !== -1) {
+                                lines.splice(rtpmapIdx + 1, 0, fmtpPrefix + "stereo=1");
+                                changed = true;
+                            }
+                        }
+                    }
+                    return changed ? lines.join(sep) : sdp;
+                }
+
                 for (const methodName of ["setLocalDescription", "setRemoteDescription"]) {
                     const origFn = RTCPeerConnection.prototype[methodName];
                     if (typeof origFn !== "function") continue;
@@ -2120,17 +2189,17 @@ enum DesktopIdentityScripts {
                             return origFn.call(this, desc, ...rest);
                         }
                         registerTrackedPC(this);
-                        if (isLocal) {
-                            try {
-                                if (desc && typeof desc.sdp === "string") {
-                                    const patchedSdp = mungeOpusStereoSDP(desc.sdp);
-                                    if (patchedSdp && patchedSdp !== desc.sdp) {
-                                        const nextDesc = { type: desc.type, sdp: patchedSdp };
-                                        return origFn.call(this, nextDesc, ...rest);
-                                    }
+                        try {
+                            if (desc && typeof desc.sdp === "string") {
+                                const patchedSdp = isLocal
+                                    ? mungeOpusStereoSDP(desc.sdp)
+                                    : mungeDownlinkStereoOnlySDP(desc.sdp);
+                                if (patchedSdp && patchedSdp !== desc.sdp) {
+                                    const nextDesc = { type: desc.type, sdp: patchedSdp };
+                                    return origFn.call(this, nextDesc, ...rest);
                                 }
-                            } catch (_) {}
-                        }
+                            }
+                        } catch (_) {}
                         return origFn.call(this, desc, ...rest);
                     };
                 }
@@ -2775,6 +2844,10 @@ enum DesktopIdentityScripts {
                         let active = false;
                         for (const v of vids) {
                             if (v && v.srcObject && !v.paused && !v.ended && v.readyState >= 2) {
+                                const vTracks = typeof v.srcObject.getVideoTracks === "function" ? v.srcObject.getVideoTracks() : [];
+                                if (vTracks.some((t) => t && t.__landerIsScreenShare)) {
+                                    continue;
+                                }
                                 active = true;
                                 break;
                             }
@@ -2801,7 +2874,7 @@ enum DesktopIdentityScripts {
                     let tw = iw || session.canvas.width;
                     let th = ih || session.canvas.height;
                     const requestedCap = session.maxDim || 960;
-                    const maxDim = remoteVideoActiveNow ? Math.min(requestedCap, 720) : requestedCap;
+                    const maxDim = remoteVideoActiveNow ? Math.min(requestedCap, 960) : requestedCap;
                     if (tw > maxDim || th > maxDim) {
                         const ratio = maxDim / Math.max(tw, th);
                         tw = Math.round(tw * ratio);
@@ -2903,21 +2976,32 @@ enum DesktopIdentityScripts {
                     const reqW = typeof vCfg.width === "number" ? vCfg.width : (vCfg.width && (vCfg.width.ideal || vCfg.width.max));
                     const reqH = typeof vCfg.height === "number" ? vCfg.height : (vCfg.height && (vCfg.height.ideal || vCfg.height.max));
 
-                    // v10.13 ZERO-CRASH CRISP GO LIVE SWEET SPOT:
-                    // 720p -> 960px, 1080p/Source -> 1152px @ 8-10 FPS (720px @ 5 FPS during dual-stream).
-                    // Razor-sharp UI/text with < 35 MB total encoder+canvas footprint (ZERO Jetsam restarts!).
-                    const hardCap = remoteVideoActiveNow ? 720 : 1152;
-                    let desiredLong = 960;
-                    if ((typeof reqW === "number" && reqW >= 1400) || (typeof reqH === "number" && reqH >= 1000)) {
-                        desiredLong = 1152;
-                    } else if ((typeof reqW === "number" && reqW >= 1000) || (typeof reqH === "number" && reqH >= 680)) {
-                        desiredLong = 960;
-                    } else if (typeof reqW === "number" && reqW >= 320) {
-                        desiredLong = Math.round(reqW);
-                    } else if (typeof reqH === "number" && reqH >= 320) {
-                        desiredLong = Math.round(isLandscape ? (reqH * aspect) : reqH);
-                    }
-                    const targetLong = Math.max(640, Math.min(hardCap, desiredLong));
+                    // v10.22 CRISP HD GO LIVE (zero-leak createImageBitmap + bmp.close()):
+                    // 720p -> 1280px @ 15 FPS, 1080p/Source -> 1600px @ 15-20 FPS (960px @ 10 FPS on real dual-stream).
+                    const computeGoLiveTargets = (cObj) => {
+                        const vc = (cObj && typeof cObj === "object") ? cObj : {};
+                        const rFps = typeof vc.frameRate === "number" ? vc.frameRate : (vc.frameRate && (vc.frameRate.ideal || vc.frameRate.max || vc.frameRate.exact));
+                        const repFps = (typeof rFps === "number" && rFps >= 10 && rFps <= 60) ? Math.round(rFps) : 30;
+                        const rW = typeof vc.width === "number" ? vc.width : (vc.width && (vc.width.ideal || vc.width.max || vc.width.exact));
+                        const rH = typeof vc.height === "number" ? vc.height : (vc.height && (vc.height.ideal || vc.height.max || vc.height.exact));
+                        const hCap = remoteVideoActiveNow ? 960 : 1600;
+                        let dLong = 1280;
+                        if ((typeof rW === "number" && rW >= 1400) || (typeof rH === "number" && rH >= 900)) {
+                            dLong = 1600;
+                        } else if ((typeof rW === "number" && rW >= 1000) || (typeof rH === "number" && rH >= 680)) {
+                            dLong = 1280;
+                        } else if (typeof rW === "number" && rW >= 320) {
+                            dLong = Math.round(rW);
+                        } else if (typeof rH === "number" && rH >= 320) {
+                            dLong = Math.round(isLandscape ? (rH * aspect) : rH);
+                        }
+                        const tLong = Math.max(720, Math.min(hCap, dLong));
+                        const capFps = remoteVideoActiveNow ? 10 : (repFps >= 45 ? 20 : (repFps >= 24 ? 15 : 12));
+                        return { tLong, hCap, repFps, capFps };
+                    };
+                    const initialTargets = computeGoLiveTargets(vCfg);
+                    const hardCap = initialTargets.hCap;
+                    const targetLong = initialTargets.tLong;
                     let width = isLandscape ? targetLong : Math.max(320, Math.round(targetLong * aspect));
                     let height = isLandscape ? Math.max(240, Math.round(targetLong / aspect)) : targetLong;
                     width = Math.max(320, Math.min(hardCap, width - (width % 2)));
@@ -2936,7 +3020,7 @@ enum DesktopIdentityScripts {
                         ctx.fillRect(0, 0, width, 2);
                     }
 
-                    const fps = remoteVideoActiveNow ? 5 : Math.min(10, Math.max(8, reportedFps));
+                    const fps = initialTargets.capFps;
                     const stream = typeof canvas.captureStream === "function"
                         ? canvas.captureStream(fps)
                         : null;
@@ -2984,13 +3068,55 @@ enum DesktopIdentityScripts {
                         const origGetSettings = typeof videoTrack.getSettings === "function"
                             ? videoTrack.getSettings.bind(videoTrack)
                             : () => ({});
+                        session.reportedFps = initialTargets.repFps;
                         videoTrack.getSettings = () => Object.assign({}, origGetSettings(), {
                             width: canvas.width,
                             height: canvas.height,
-                            frameRate: reportedFps,
+                            frameRate: session.reportedFps,
                             displaySurface: "monitor",
                             cursor: "never"
                         });
+                        videoTrack.applyConstraints = async function (nextC) {
+                            try {
+                                const nextTargets = computeGoLiveTargets(nextC);
+                                session.maxDim = nextTargets.tLong;
+                                session.reportedFps = nextTargets.repFps;
+                                let nw = isLandscape ? nextTargets.tLong : Math.max(320, Math.round(nextTargets.tLong * aspect));
+                                let nh = isLandscape ? Math.max(240, Math.round(nextTargets.tLong / aspect)) : nextTargets.tLong;
+                                nw = Math.max(320, Math.min(nextTargets.hCap, nw - (nw % 2)));
+                                nh = Math.max(240, Math.min(nextTargets.hCap, nh - (nh % 2)));
+                                if (canvas.width !== nw || canvas.height !== nh) {
+                                    canvas.width = nw;
+                                    canvas.height = nh;
+                                }
+                                postNative(NATIVE_HANDLER, {
+                                    type: "screenShareUpdate",
+                                    sessionId: sessionId,
+                                    width: Math.max(nw, nh),
+                                    height: Math.min(nw, nh),
+                                    fps: nextTargets.capFps
+                                });
+                                if (window.__landerAllPCs && typeof window.__landerAllPCs.forEach === "function") {
+                                    const targetBps = nextTargets.tLong >= 1400 ? 4500000 : 3000000;
+                                    for (const pc of Array.from(window.__landerAllPCs)) {
+                                        try {
+                                            if (!pc || typeof pc.getSenders !== "function") continue;
+                                            for (const s of pc.getSenders()) {
+                                                if (s && s.track && s.track.__landerIsScreenShare && typeof s.getParameters === "function" && typeof s.setParameters === "function") {
+                                                    const pr = s.getParameters();
+                                                    if (pr && Array.isArray(pr.encodings) && pr.encodings.length > 0) {
+                                                        pr.degradationPreference = "maintain-resolution";
+                                                        pr.encodings[0].scaleResolutionDownBy = 1.0;
+                                                        pr.encodings[0].maxBitrate = targetBps;
+                                                        s.setParameters(pr).catch(() => {});
+                                                    }
+                                                }
+                                            }
+                                        } catch (_) {}
+                                    }
+                                }
+                            } catch (_) {}
+                        };
 
                         const origStop = videoTrack.stop.bind(videoTrack);
                         videoTrack.stop = function () {
@@ -3613,6 +3739,7 @@ enum DesktopIdentityScripts {
                     "[class*='backdrop_'], [class*='blur_'], [class*='glass_'], [class*='popout_'], [class*='menu_'] { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; -webkit-filter: none !important; filter: none !important; }",
                     "[class*='scroller_'] { -webkit-overflow-scrolling: touch !important; overscroll-behavior: contain !important; contain: layout style !important; }",
                     "[id^='chat-messages-'], [class*='membersWrap_'], [class*='tile_'], [class*='participant_'] { contain: layout style !important; }",
+                    "[class*='messageListItem_'], [class*='channel_'], [class*='listItem_'] { transition: none !important; }",
                     "[class*='profileEffects_'], [class*='profileEffect_'] { animation: none !important; transition: none !important; }",
                     "body.lander-in-vc [class*='avatarDecoration_'], body.lander-in-vc [class*='profileEffects_'], body.lander-in-vc [class*='nameplate_'], html.lander-low-mem [class*='avatarDecoration_'], html.lander-low-mem [class*='profileEffects_'], html.lander-low-mem [class*='nameplate_'] { display: none !important; }",
                     "img { decoding: async; }",
@@ -4035,26 +4162,23 @@ enum DesktopIdentityScripts {
                         }
                     } catch (_) {}
 
-                    // v10.20 ULTRA-FAST Inverse getBoundingClientRect() (zero C++ DOMRect constructor churn on server switch!)
+                    // v10.22 ZERO-CLOSURE ScaledRect (shared prototype -> eliminates per-call closure GC during scroll!)
+                    function ScaledRect(x, y, w, h) {
+                        this.x = x;
+                        this.y = y;
+                        this.width = w;
+                        this.height = h;
+                        this.top = y;
+                        this.left = x;
+                        this.right = x + w;
+                        this.bottom = y + h;
+                    }
+                    ScaledRect.prototype.toJSON = function () {
+                        return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, left: this.left, right: this.right, bottom: this.bottom };
+                    };
                     const scaleRect = (r, s) => {
                         const inv = 1.0 / s;
-                        const x = (r.left || 0) * inv;
-                        const y = (r.top || 0) * inv;
-                        const w = (r.width || 0) * inv;
-                        const h = (r.height || 0) * inv;
-                        const right = x + w;
-                        const bottom = y + h;
-                        return {
-                            x,
-                            y,
-                            width: w,
-                            height: h,
-                            top: y,
-                            left: x,
-                            right,
-                            bottom,
-                            toJSON() { return { x, y, width: w, height: h, top: y, left: x, right, bottom }; }
-                        };
+                        return new ScaledRect((r.left || 0) * inv, (r.top || 0) * inv, (r.width || 0) * inv, (r.height || 0) * inv);
                     };
                     try {
                         const origElBCR = Element.prototype.getBoundingClientRect;

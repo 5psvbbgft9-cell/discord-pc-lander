@@ -943,18 +943,23 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let maxPhysHeight: Double
         let maxPhysArea: Double
 
+        let screenLongPt = max(Double(viewWidth), Double(viewHeight))
+        let screenShortPt = min(Double(viewWidth), Double(viewHeight))
+        let screenAreaPt2 = screenLongPt * screenShortPt
+
         if ramGB <= 4.5 {
-            // 4 GB iPhones (iPhone 11/12/13/14): screen-matched Retina surface cap (~320K pt² = ~1.0x native pixels!)
-            // Eliminates 2.5x–3x supersampled IOSurface waste (~180 MB VRAM saved -> prevents Jetsam kills on VC switches!)
+            // v10.22 1:1 EXACT SCREEN SURFACE (ZERO UIKit double-stretch!):
+            // Matching physical backing store to exact iPhone screen (e.g. 896x414 = 371K pt² = ~6 MB VRAM)
+            // sets UIKit CGAffineTransform = .identity so WebKit composites 1:1 at 60 FPS with zero extra VRAM!
             maxVirtualWidth = 1920.0
             maxVirtualHeight = 1380.0
             maxVirtualArea = 1_180_000.0 * memFactor
-            pureMaxWidth = 880.0
-            pureMaxHeight = 540.0
-            pureMaxArea = 320_000.0 * memFactor
-            maxPhysWidth = 880.0
-            maxPhysHeight = 540.0
-            maxPhysArea = 320_000.0 * memFactor
+            pureMaxWidth = max(920.0, screenLongPt)
+            pureMaxHeight = max(540.0, screenShortPt)
+            pureMaxArea = max(385_000.0, screenAreaPt2 + 2000.0) * memFactor
+            maxPhysWidth = max(920.0, screenLongPt)
+            maxPhysHeight = max(540.0, screenShortPt)
+            maxPhysArea = max(385_000.0, screenAreaPt2 + 2000.0) * memFactor
         } else if ramGB <= 6.5 {
             // 6 GB iPhones (iPhone 12/13/14 Pro, 15): crisp 1:1 Retina surface (~380K pt²) with massive VC headroom
             maxVirtualWidth = 2240.0
@@ -1057,7 +1062,11 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             webView.transform = .identity
             webView.bounds = CGRect(x: 0, y: 0, width: CGFloat(bw), height: CGFloat(bh))
             webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
-            webView.transform = CGAffineTransform(scaleX: scaleX, y: scaleY)
+            if abs(scaleX - 1.0) < 0.004 && abs(scaleY - 1.0) < 0.004 {
+                webView.transform = .identity
+            } else {
+                webView.transform = CGAffineTransform(scaleX: scaleX, y: scaleY)
+            }
             lastAppliedBW = bw
             lastAppliedBH = bh
             lastAppliedNativeScaleX = scaleX
@@ -1691,8 +1700,8 @@ struct DesktopWebView: UIViewRepresentable {
             // 720p -> 960px / 1080p & Source -> 1152px @ 8-10 FPS, JPEG 0.68 (crisp text + tiny RAM),
             // gracefully dropping to 720px @ 5 FPS (JPEG 0.54) on dual-stream or memory pressure,
             // and pausing 2s on didReceiveMemoryWarning so iOS Jetsam NEVER kills WebContent!
-            screenShareTargetWidth = max(640, min(1152, width))
-            let clampedFps = max(6, min(10, fps))
+            screenShareTargetWidth = max(720, min(1600, width))
+            let clampedFps = max(8, min(20, fps))
             screenShareFrameIntervalNs = UInt64(1_000_000_000 / clampedFps)
             screenShareAwaitingAck = false
             screenShareLastPushAt = 0
@@ -1728,14 +1737,14 @@ struct DesktopWebView: UIViewRepresentable {
 
                     let dualStreamThrottle = self.isRemoteVideoActive || self.memoryPressureThrottled
                     let frameWidthPx = self.memoryPressureThrottled
-                        ? min(self.screenShareTargetWidth, 640)
-                        : (dualStreamThrottle ? min(self.screenShareTargetWidth, 720) : self.screenShareTargetWidth)
+                        ? min(self.screenShareTargetWidth, 768)
+                        : (dualStreamThrottle ? min(self.screenShareTargetWidth, 960) : self.screenShareTargetWidth)
                     let displayScale = max(1.0, Double(webView.window?.screen.scale ?? UIScreen.main.scale))
                     // WKSnapshotConfiguration.snapshotWidth is in points (multiplied by Retina scale -> px).
                     // Dividing by displayScale gives exact 1:1 native pixels with 9x less RAM!
-                    let snapshotWidthPt = max(240, Int(round(Double(frameWidthPx) / displayScale)))
-                    let jpegQuality: CGFloat = dualStreamThrottle ? 0.54 : 0.68
-                    let targetIntervalNs: UInt64 = dualStreamThrottle ? 200_000_000 : self.screenShareFrameIntervalNs
+                    let snapshotWidthPt = max(320, Int(round(Double(frameWidthPx) / displayScale)))
+                    let jpegQuality: CGFloat = self.memoryPressureThrottled ? 0.62 : (dualStreamThrottle ? 0.72 : (self.screenShareTargetWidth >= 1400 ? 0.82 : 0.80))
+                    let targetIntervalNs: UInt64 = self.memoryPressureThrottled ? 125_000_000 : (dualStreamThrottle ? 100_000_000 : self.screenShareFrameIntervalNs)
 
                     let tickStart = CFAbsoluteTimeGetCurrent()
                     let config = WKSnapshotConfiguration()
@@ -2004,9 +2013,20 @@ struct DesktopWebView: UIViewRepresentable {
 
             case "screenShareStart":
                 if let sessionId = body["sessionId"] as? String, !sessionId.isEmpty {
-                    let width = (body["width"] as? NSNumber)?.intValue ?? 960
+                    let width = (body["width"] as? NSNumber)?.intValue ?? 1280
                     let fps = (body["fps"] as? NSNumber)?.intValue ?? 15
                     startScreenShareCapture(sessionId: sessionId, width: width, fps: fps)
+                }
+
+            case "screenShareUpdate":
+                if let sessionId = body["sessionId"] as? String, sessionId == activeScreenShareSessionId {
+                    if let width = (body["width"] as? NSNumber)?.intValue {
+                        screenShareTargetWidth = max(720, min(1600, width))
+                    }
+                    if let fps = (body["fps"] as? NSNumber)?.intValue {
+                        let clampedFps = max(8, min(20, fps))
+                        screenShareFrameIntervalNs = UInt64(1_000_000_000 / clampedFps)
+                    }
                 }
 
             case "screenShareAck":

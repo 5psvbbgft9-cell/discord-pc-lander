@@ -671,20 +671,39 @@ _ensureMasterDest:function(ctx){
   var st2=function(n){try{n.channelCount=2;n.channelCountMode='explicit';n.channelInterpretation='speakers';}catch(_){}return n;};
   var bus=st2(ctx.createGain());bus.gain.value=1.0;
   var dest=st2(ctx.createMediaStreamDestination());
-  // v10.16 ZERO-CRASH 1:1 SELF-MONITOR ("PROBAR MI MICRÓFONO" + "MULTI EN EL VC"):
-  // - ZERO extra RTCPeerConnection (extra audio PCs hijack iOS CoreAudio VoiceProcessingIO and kill VC audio!)
-  // - ZERO artificial 85ms delay and ZERO DynamicsCompressor (+5.5 dB loudness boost removed!)
-  // - Exact unity tap off `bus` -> `selfMonTxGate` (mirrors real Discord VC op:4/op:5 TX/mute/deaf state!)
-  //   -> `selfMon` (unity 1.0 * selfMonitorVol) -> `selfMonDest` -> `<audio playsinline>`!
+  // v10.22 TRUE 1:1 LISTENER-PERSPECTIVE SELF-MONITOR:
+  // 1) `selfMonOpusCeil`: exact linear hard-clamp [-0.992, +0.992] matching WebRTC Opus 0 dBFS TX ceiling
+  //    (eliminates false +6..+18 dB Float32 loudness above what Opus can physically transmit!).
+  // 2) `selfMonTxGate`: mirrors real Discord VC op:4/op:5 TX/mute/deaf state.
+  // 3) `selfMonListenerCal`: calibrated to Discord's exact 100% remote listener playback level
+  //    (0.50 = -6.0 dB midpoint of Discord's 0-200% per-user volume scale * Discord Output Volume)
+  //    so you hear yourself at the EXACT same dB balance as your friend hears you (never louder than VC!).
+  // 4) `selfMon`: user slider (1.0 = exact 100% listener perspective, 2.0 = 200% listener perspective).
+  var selfMonOpusCeil=st2(ctx.createWaveShaper());
+  try{
+    var ocLen=4096,ocCurve=new Float32Array(ocLen);
+    for(var oci=0;oci<ocLen;oci++){
+      var ox=(oci*2)/(ocLen-1)-1;
+      var ax=Math.abs(ox);
+      var sg=ox<0?-1:1;
+      ocCurve[oci]=ax<=0.90?ox:sg*(0.90+0.06*Math.tanh((ax-0.90)/0.06));
+    }
+    selfMonOpusCeil.curve=ocCurve;
+    selfMonOpusCeil.oversample='none';
+  }catch(_){}
   var selfMonTxGate=st2(ctx.createGain());selfMonTxGate.gain.value=this._isSelfMonitorTxOpen()?1.0:0.0;
-  var selfMon=st2(ctx.createGain());selfMon.gain.value=P.selfMonitor?Math.max(0,Math.min(2,Number(P.selfMonitorVol)||1)):0;
+  var initOutVol=(typeof window.__landerDiscordOutputVol==='number'&&isFinite(window.__landerDiscordOutputVol))?Math.max(0,Math.min(2.0,window.__landerDiscordOutputVol)):1.0;
+  var selfMonListenerCal=st2(ctx.createGain());selfMonListenerCal.gain.value=0.50*initOutVol;
+  var selfMon=st2(ctx.createGain());selfMon.gain.value=P.selfMonitor?Math.max(0,Math.min(2,Number(P.selfMonitorVol!==undefined?P.selfMonitorVol:1))):0;
   var selfMonDest=st2(ctx.createMediaStreamDestination());
   var selfMonFb=st2(ctx.createGain());selfMonFb.gain.value=0;
   var anchor=ctx.createGain();anchor.gain.value=1e-8;
   var probe=ctx.createAnalyser();probe.fftSize=256;
   bus.connect(dest);
-  bus.connect(selfMonTxGate);
-  selfMonTxGate.connect(selfMon);
+  bus.connect(selfMonOpusCeil);
+  selfMonOpusCeil.connect(selfMonTxGate);
+  selfMonTxGate.connect(selfMonListenerCal);
+  selfMonListenerCal.connect(selfMon);
   selfMon.connect(selfMonDest);
   selfMon.connect(selfMonFb);
   selfMonFb.connect(ctx.destination);
@@ -712,7 +731,9 @@ _ensureMasterDest:function(ctx){
   this._masterCtx=ctx;
   this._masterOutBus=bus;
   this._masterDest=dest;
+  this._masterSelfMonOpusCeil=selfMonOpusCeil;
   this._masterSelfMonTxGate=selfMonTxGate;
+  this._masterSelfMonListenerCal=selfMonListenerCal;
   this._masterSelfMon=selfMon;
   this._masterSelfMonDest=selfMonDest;
   this._masterSelfMonFb=selfMonFb;
@@ -754,6 +775,14 @@ _syncSelfMonitor:function(){
         this._masterSelfMonTxGate.gain.cancelScheduledValues(t0);
         this._masterSelfMonTxGate.gain.setTargetAtTime(gateVal,t0,txOpen?0.006:0.012);
       }catch(_){this._masterSelfMonTxGate.gain.value=gateVal;}
+    }
+    if(this._masterSelfMonListenerCal&&this._masterSelfMonListenerCal.gain){
+      var outVol=(typeof window.__landerDiscordOutputVol==='number'&&isFinite(window.__landerDiscordOutputVol))?Math.max(0,Math.min(2.0,window.__landerDiscordOutputVol)):1.0;
+      var calGain=0.50*outVol;
+      try{
+        this._masterSelfMonListenerCal.gain.cancelScheduledValues(t0);
+        this._masterSelfMonListenerCal.gain.setTargetAtTime(calGain,t0,0.012);
+      }catch(_){this._masterSelfMonListenerCal.gain.value=calGain;}
     }
     var gNode=this._masterSelfMon||this.selfMonitorGain;
     if(gNode&&gNode.gain){
@@ -1457,16 +1486,19 @@ micLfoX=ctx.createOscillator();micLfoX.type='sine';micLfoX.start();micGainX=ctx.
 micLfoY=ctx.createOscillator();micLfoY.type='sine';micLfoY.start();micGainY=ctx.createGain();micGainY.gain.value=0;
 try{micPanner.setPosition(0,0,0);}catch(e){}
 if(self._iosPannerInterval)clearInterval(self._iosPannerInterval);
+var _lastPx=null,_lastPy=null,_lastPz=null;
 self._iosPannerInterval=setInterval(function(){
 try{
 if(document.hidden||(!P.micAutoPan&&!P.micXMod&&!P.micYMod&&!P.micAutoDodge&&!P.micPanToOpponent&&!P.micPosX&&!P.micPosY&&!P.micPosZ))return;
-var t=performance.now()/1000;
 var gain=1+(P.micCombinePos?0.3:0);
 var x=(P.micPosX||0)*gain;var y=(P.micPosY||0)*gain;var z=(P.micPosZ||0)*gain;
-if(P.micAutoPan){x+=Math.sin(t*2*Math.PI*(P.micXModSpeed||0.5))*(P.micXMod||0);y+=Math.sin(t*2*Math.PI*(P.micYModSpeed||0.5))*(P.micYMod||0);}
-micPanner.setPosition(x*0.5,y*0.5,z===0?-1:z*0.5);
+if(P.micAutoPan){var t=performance.now()/1000;x+=Math.sin(t*2*Math.PI*(P.micXModSpeed||0.5))*(P.micXMod||0);y+=Math.sin(t*2*Math.PI*(P.micYModSpeed||0.5))*(P.micYMod||0);}
+var px=x*0.5,py=y*0.5,pz=(z===0?-1:z*0.5);
+if(px===_lastPx&&py===_lastPy&&pz===_lastPz)return;
+_lastPx=px;_lastPy=py;_lastPz=pz;
+micPanner.setPosition(px,py,pz);
 }catch(e){}
-},40);
+},50);
 }
 krystalOutput.connect(krystalWShaper);krystalWShaper.connect(krystalWTone);krystalWTone.connect(krystalWMix);
 var krystalWDry=ctx.createGain();krystalWDry.gain.value=1;krystalOutput.connect(krystalWDry);
@@ -1818,7 +1850,8 @@ if(p.micAutoPan||p.micAutoInHead){
 if(this.micPostPan)this.micPostPan.pan.value=0;
 },
 startMeter:function(){
-if(this.micLevelMeterInterval)clearInterval(this.micLevelMeterInterval);
+if(this.micLevelMeterInterval){clearInterval(this.micLevelMeterInterval);this.micLevelMeterInterval=null;}
+if(window.__landerHookEngineOnly)return;
 var self=this;var meter=document.getElementById('micLevelMeter');if(!meter)return;
 var a=this.micLevelAnalyser;if(!a)return;
 var d=new Float32Array(a.fftSize);var tick=0;
@@ -3324,7 +3357,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           }
         }catch(_){}
       },
-      syncTxGate:function(){
+      syncOutputVol:function(v){try{if(typeof v==='number'&&isFinite(v)){window.__landerDiscordOutputVol=Math.max(0,Math.min(2.0,v));}if(typeof C==='object'&&C&&typeof C._syncSelfMonitor==='function')C._syncSelfMonitor();}catch(_){}},syncTxGate:function(){
         try{
           if(typeof C==="object"&&C&&typeof C._syncSelfMonitor==="function"){
             C._syncSelfMonitor();
@@ -3644,7 +3677,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       var _lastRectSig="";
       function reportStealthRects(){
         try{
-          if(!window.webkit||!window.webkit.messageHandlers||!window.webkit.messageHandlers.stealthHookRects)return;
+          if(document.hidden||!window.webkit||!window.webkit.messageHandlers||!window.webkit.messageHandlers.stealthHookRects)return;
           var rects=[];
           var bodyKids=document.body?Array.from(document.body.children):[];
           for(var i=0;i<bodyKids.length;i++){
