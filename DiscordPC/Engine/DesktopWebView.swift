@@ -1004,7 +1004,6 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             }
         }
 
-        let isLandscape = viewWidth >= viewHeight
         let effectiveMaxPhysW = isLandscape ? maxPhysWidth : maxPhysHeight
         let effectiveMaxPhysH = isLandscape ? maxPhysHeight : maxPhysWidth
         let fitsPureNative = (virtualW <= effectiveMaxPhysW)
