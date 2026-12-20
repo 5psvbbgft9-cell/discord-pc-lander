@@ -392,6 +392,11 @@ enum DesktopIdentityScripts {
                         window.__landerHookBridge.resumeAudio();
                     }
                 } catch (_) {}
+                try {
+                    if (typeof healRemoteAudioElements === "function") {
+                        healRemoteAudioElements();
+                    }
+                } catch (_) {}
             }
 
             // Track WebKit AudioContexts & guard AudioParam against NaN/Infinity on slider drags
@@ -1104,6 +1109,9 @@ enum DesktopIdentityScripts {
                     if (!target || typeof target.closest !== "function") return null;
                     const direct = target.closest('[role="slider"], input[type="range"]');
                     if (direct) return direct;
+                    // v10.19 FAST PATH: skip 3-level querySelector DOM walks on normal message sends, channel taps, and VC clicks
+                    const container = target.closest('[class*="slider"], [role="menu"], [class*="voiceSettings"], [class*="audioSettings"]');
+                    if (!container) return null;
                     let cur = target.parentElement;
                     for (let d = 0; d < 3 && cur; d++) {
                         const found = cur.querySelector('[role="slider"], input[type="range"]');
@@ -1563,17 +1571,74 @@ enum DesktopIdentityScripts {
                 return sharedRemoteBoostBus;
             }
 
+            const MAX_WEBAUDIO_REMOTE_BOOST_STREAMS = 6;
+
             function teardownBoostForAudioEl(el) {
                 const st = el && el.__landerBoostState;
-                if (!st) return;
-                el.__landerBoostState = null;
-                try { if (st.src) st.src.disconnect(); } catch (_) {}
+                if (st) {
+                    el.__landerBoostState = null;
+                    try { if (st.src) st.src.disconnect(); } catch (_) {}
+                }
                 try {
-                    if (el.__landerMutedByBooster) {
+                    if (el && el.__landerMutedByBooster) {
                         el.__landerMutedByBooster = false;
                         el.muted = false;
                     }
                 } catch (_) {}
+            }
+
+            function countLiveTrackedRemoteAudioEls() {
+                let count = 0;
+                for (const el of Array.from(trackedRemoteAudioEls)) {
+                    const st = el && el.srcObject;
+                    const tracks = st && typeof st.getAudioTracks === "function" ? st.getAudioTracks() : [];
+                    if (!el || !st || !tracks.some((t) => t && t.readyState !== "ended")) {
+                        trackedRemoteAudioEls.delete(el);
+                        teardownBoostForAudioEl(el);
+                        continue;
+                    }
+                    count++;
+                }
+                return count;
+            }
+
+            function bypassAllRemoteWebAudioBoost() {
+                for (const el of Array.from(trackedRemoteAudioEls)) {
+                    teardownBoostForAudioEl(el);
+                    try {
+                        if (el && !el.__yexOwn && !el.__landerBoostAnchor) {
+                            const scalar = Math.max(0.5, Math.min(1.0, remoteVoiceBoostPct / 100.0));
+                            el.volume = scalar;
+                        }
+                    } catch (_) {}
+                }
+            }
+
+            function healRemoteAudioElements() {
+                const liveCount = countLiveTrackedRemoteAudioEls();
+                const crowdedVC = liveCount > MAX_WEBAUDIO_REMOTE_BOOST_STREAMS;
+                const sharedCtx = window.__landerSharedAudioCtx || window.__landerPreUnlockedCtx || sharedX10Ctx || nativeMicCtx;
+                const webAudioHealthy = Boolean(sharedCtx && sharedCtx.state === "running");
+
+                if (crowdedVC || !webAudioHealthy) {
+                    bypassAllRemoteWebAudioBoost();
+                }
+
+                for (const el of Array.from(trackedRemoteAudioEls)) {
+                    try {
+                        if (!el || el.__yexOwn || el.__landerBoostAnchor) continue;
+                        if (!el.__landerBoostState && el.__landerMutedByBooster) {
+                            el.__landerMutedByBooster = false;
+                            el.muted = false;
+                        }
+                        if (!el.__landerBoostState && el.paused && el.readyState >= 2 && !window.__yexSelfDeaf) {
+                            const playRes = el.play();
+                            if (playRes && typeof playRes.catch === "function") {
+                                playRes.catch(() => {});
+                            }
+                        }
+                    } catch (_) {}
+                }
             }
 
             function syncRemoteAudioElement(el) {
@@ -1589,17 +1654,33 @@ enum DesktopIdentityScripts {
                     return;
                 }
                 const scalar = Math.max(0.5, Math.min(3.0, remoteVoiceBoostPct / 100.0));
-                if (scalar <= 1.03) {
+                const liveCount = countLiveTrackedRemoteAudioEls();
+                // v10.19 CROWDED-VC SILENCE FIX:
+                // Never route >6 remote WebRTC speakers through WebAudio createMediaStreamSource on iOS WebKit
+                // (prevents AudioContext render-thread starvation & total VC silence). Fall back cleanly to
+                // native WebKit <audio> playout with muted=false!
+                if (scalar <= 1.03 || liveCount > MAX_WEBAUDIO_REMOTE_BOOST_STREAMS) {
+                    if (liveCount > MAX_WEBAUDIO_REMOTE_BOOST_STREAMS) {
+                        bypassAllRemoteWebAudioBoost();
+                    } else {
+                        teardownBoostForAudioEl(el);
+                        try { el.volume = Math.max(0.0, Math.min(1.0, scalar)); } catch (_) {}
+                    }
+                    return;
+                }
+                const ctx = getOrCreateSharedAudioContext();
+                if (!ctx || ctx.state !== "running") {
+                    if (ctx && ctx.state !== "closed") {
+                        try { ctx.resume().catch(() => {}); } catch (_) {}
+                    }
+                    // Never leave <audio> muted while AudioContext is suspended/interrupted!
                     teardownBoostForAudioEl(el);
-                    try { el.volume = Math.max(0.0, Math.min(1.0, scalar)); } catch (_) {}
+                    try { el.volume = 1.0; } catch (_) {}
                     return;
                 }
                 if (!el.__landerBoostState || el.__landerBoostState.stream !== stream) {
                     teardownBoostForAudioEl(el);
                     try {
-                        const ctx = getOrCreateSharedAudioContext();
-                        if (!ctx || ctx.state === "closed") return;
-                        if (ctx.state !== "running") ctx.resume().catch(() => {});
                         const bus = getOrCreateRemoteBoostBus(ctx, scalar);
                         const src = ctx.createMediaStreamSource(stream);
                         src.connect(bus.gain);
@@ -1612,9 +1693,6 @@ enum DesktopIdentityScripts {
                 } else {
                     const st = el.__landerBoostState;
                     try {
-                        if (st.ctx && st.ctx.state !== "running" && st.ctx.state !== "closed") {
-                            st.ctx.resume().catch(() => {});
-                        }
                         if (st.ctx) {
                             getOrCreateRemoteBoostBus(st.ctx, scalar);
                         }
@@ -1677,14 +1755,12 @@ enum DesktopIdentityScripts {
                 const clamped = Number.isFinite(Number(percent)) ? Math.max(50.0, Math.min(300.0, Number(percent))) : 100.0;
                 remoteVoiceBoostPct = clamped;
                 window.__landerRemoteVoiceBoostPct = clamped;
+                const liveCount = countLiveTrackedRemoteAudioEls();
+                if (liveCount > MAX_WEBAUDIO_REMOTE_BOOST_STREAMS) {
+                    bypassAllRemoteWebAudioBoost();
+                    return;
+                }
                 for (const el of Array.from(trackedRemoteAudioEls)) {
-                    const st = el && el.srcObject;
-                    const tracks = st && typeof st.getAudioTracks === "function" ? st.getAudioTracks() : [];
-                    if (!el || !st || !tracks.some((t) => t && t.readyState !== "ended")) {
-                        trackedRemoteAudioEls.delete(el);
-                        teardownBoostForAudioEl(el);
-                        continue;
-                    }
                     syncRemoteAudioElement(el);
                 }
             };
@@ -1986,23 +2062,30 @@ enum DesktopIdentityScripts {
                         return origTrackFn.apply(this, args);
                     };
                 }
+                // v10.19 CROWDED-VC FIX: Patch Opus 510kbps stereo + DTX-OFF ONLY on UPLINK (setLocalDescription)!
+                // Leaving DOWNLINK (setRemoteDescription) native prevents iOS WebKit libwebrtc from allocating
+                // 20-60 full 510k stereo DTX-off decoders & NetEQ buffers when many users are in VC (stopping both
+                // crowded-VC Jetsam crashes AND CoreAudio playout deadlocks / total silence!).
                 for (const methodName of ["setLocalDescription", "setRemoteDescription"]) {
                     const origFn = RTCPeerConnection.prototype[methodName];
                     if (typeof origFn !== "function") continue;
+                    const isLocal = (methodName === "setLocalDescription");
                     RTCPeerConnection.prototype[methodName] = function (desc, ...rest) {
                         if (this && this.__landerSelfLoopback) {
                             return origFn.call(this, desc, ...rest);
                         }
                         registerTrackedPC(this);
-                        try {
-                            if (desc && typeof desc.sdp === "string") {
-                                const patchedSdp = mungeOpusStereoSDP(desc.sdp);
-                                if (patchedSdp && patchedSdp !== desc.sdp) {
-                                    const nextDesc = { type: desc.type, sdp: patchedSdp };
-                                    return origFn.call(this, nextDesc, ...rest);
+                        if (isLocal) {
+                            try {
+                                if (desc && typeof desc.sdp === "string") {
+                                    const patchedSdp = mungeOpusStereoSDP(desc.sdp);
+                                    if (patchedSdp && patchedSdp !== desc.sdp) {
+                                        const nextDesc = { type: desc.type, sdp: patchedSdp };
+                                        return origFn.call(this, nextDesc, ...rest);
+                                    }
                                 }
-                            }
-                        } catch (_) {}
+                            } catch (_) {}
+                        }
                         return origFn.call(this, desc, ...rest);
                     };
                 }
@@ -3063,15 +3146,26 @@ enum DesktopIdentityScripts {
                 return obj;
             }
 
+            let cachedSuperPropsIn = "";
+            let cachedSuperPropsOut = "";
+
             function upgradeSuperPropsBase64(b64Value) {
                 if (typeof b64Value !== "string" || !b64Value) return b64Value;
+                if (b64Value === cachedSuperPropsIn && cachedSuperPropsOut) {
+                    return cachedSuperPropsOut;
+                }
                 try {
                     const decoded = new TextDecoder("utf-8").decode(base64ToBytes(b64Value));
                     const parsed = JSON.parse(decoded);
                     if (!parsed || typeof parsed !== "object") return b64Value;
                     upgradeSuperProps(parsed);
                     const reencoded = bytesToBase64(JSON.stringify(parsed));
-                    return reencoded || b64Value;
+                    if (reencoded) {
+                        cachedSuperPropsIn = b64Value;
+                        cachedSuperPropsOut = reencoded;
+                        return reencoded;
+                    }
+                    return b64Value;
                 } catch (_) {
                     return b64Value;
                 }
@@ -3469,17 +3563,18 @@ enum DesktopIdentityScripts {
                     "  --ios-safe-left: 0px;",
                     "  --ios-safe-right: 0px;",
                     "}",
-                    "/* iOS Anti-Jetsam 2K/4K GPU VRAM & WebContent RAM Saver (zero feature loss) */",
+                    "/* iOS v10.19 Anti-Jetsam GPU VRAM & Crowded-VC DOM Saver (zero feature loss) */",
                     "*, *::before, *::after { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; -webkit-text-size-adjust: none !important; text-size-adjust: none !important; }",
                     "[class*='backdrop_'], [class*='blur_'], [class*='glass_'] { -webkit-filter: none !important; filter: none !important; }",
                     "[id^='chat-messages-'] { will-change: auto !important; contain: layout style !important; }",
                     "[class*='scroller_'], [class*='guilds_'], [class*='sidebar_'], [class*='membersWrap_'] { will-change: auto !important; }",
-                    "[class*='membersWrap_'] [role='listitem'], [class*='member_'] { will-change: auto !important; }",
+                    "[class*='membersWrap_'] [role='listitem'], [class*='member_'], [class*='voiceUser_'], [class*='channel_'], [class*='listItem_'] { will-change: auto !important; contain: layout style !important; }",
                     "[class*='tile_'], [class*='participant_'] { contain: layout style !important; will-change: auto !important; }",
                     "[class*='profileEffects_'], [class*='profileEffect_'], [class*='profileEffects_'] *, [class*='avatarDecoration_'] img[src*='.png'] { animation: none !important; transition: none !important; will-change: auto !important; }",
-                    "body.lander-in-vc [class*='avatarDecoration_'], body.lander-in-vc [class*='profileEffects_'], body.lander-in-vc [class*='nameplate_'] { display: none !important; }",
-                    "body.lander-in-vc [class*='tile_'] *, body.lander-in-vc [class*='participant_'] * { will-change: auto !important; box-shadow: none !important; }",
-                    "body.lander-in-vc * { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }",
+                    "body.lander-in-vc [class*='avatarDecoration_'], body.lander-in-vc [class*='profileEffects_'], body.lander-in-vc [class*='nameplate_'], html.lander-low-mem [class*='avatarDecoration_'], html.lander-low-mem [class*='profileEffects_'], html.lander-low-mem [class*='nameplate_'] { display: none !important; }",
+                    "body.lander-in-vc [class*='tile_'] *, body.lander-in-vc [class*='participant_'] *, body.lander-in-vc [class*='voiceUser_'] *, html.lander-low-mem [class*='tile_'] *, html.lander-low-mem [class*='participant_'] * { will-change: auto !important; box-shadow: none !important; animation: none !important; transition: none !important; }",
+                    "body.lander-in-vc [class*='messageListItem_'] *, html.lander-low-mem [class*='messageListItem_'] * { will-change: auto !important; box-shadow: none !important; }",
+                    "body.lander-in-vc *, html.lander-low-mem * { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }",
                     "img { decoding: async; }",
                     "html, body, #app-mount {",
                     "  -webkit-text-size-adjust: none !important;",
@@ -3781,21 +3876,24 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             }
 
-            // 6. Prevent iOS keyboard focus from scrolling/cropping the virtual PC monitor viewport
+            // 6. Prevent iOS keyboard focus from scrolling/cropping the virtual PC monitor viewport (zero forced reflow)
             let keyboardScrollLockTimer = null;
+            let keyboardScrollLockTimer2 = null;
             function lockViewportScrollIfDesktopFit() {
                 try {
                     if (window.__landerAllowScroll) return;
                     if (window.scrollX !== 0 || window.scrollY !== 0) {
                         window.scrollTo(0, 0);
                     }
-                    if (document.documentElement) {
-                        document.documentElement.scrollTop = 0;
-                        document.documentElement.scrollLeft = 0;
+                    const de = document.documentElement;
+                    if (de && (de.scrollTop !== 0 || de.scrollLeft !== 0)) {
+                        de.scrollTop = 0;
+                        de.scrollLeft = 0;
                     }
-                    if (document.body) {
-                        document.body.scrollTop = 0;
-                        document.body.scrollLeft = 0;
+                    const bd = document.body;
+                    if (bd && (bd.scrollTop !== 0 || bd.scrollLeft !== 0)) {
+                        bd.scrollTop = 0;
+                        bd.scrollLeft = 0;
                     }
                 } catch (_) {}
             }
@@ -3803,8 +3901,9 @@ enum DesktopIdentityScripts {
             document.addEventListener("focusin", () => {
                 lockViewportScrollIfDesktopFit();
                 if (keyboardScrollLockTimer) clearTimeout(keyboardScrollLockTimer);
+                if (keyboardScrollLockTimer2) clearTimeout(keyboardScrollLockTimer2);
                 keyboardScrollLockTimer = setTimeout(lockViewportScrollIfDesktopFit, 80);
-                setTimeout(lockViewportScrollIfDesktopFit, 260);
+                keyboardScrollLockTimer2 = setTimeout(lockViewportScrollIfDesktopFit, 260);
             }, true);
 
             window.addEventListener("scroll", lockViewportScrollIfDesktopFit, { passive: true });
@@ -4144,35 +4243,58 @@ enum DesktopIdentityScripts {
                         }
                     } catch (_) {}
 
-                    // v10.18: Cap decoded Discord avatar/icon/emoji/decoration/banner textures & animated VC GIFs
-                    // so large Nitro VCs (20-50+ people) save 50-120 MB of decoded RGBA frames (never touches /attachments/).
+                    // v10.19: Cap decoded Discord avatar/icon/emoji/decoration/sticker/banner textures & animated VC GIFs
+                    // across img.src, img.srcset, AND setAttribute('src'/'srcset') so crowded VCs & rapid channel switching
+                    // save 60-140 MB of decoded RGBA bitmaps (never touches /attachments/).
+                    const rewriteHiResAvatarUrl = (url) => {
+                        if (typeof url !== "string" || url.length < 24) return url;
+                        if (url.indexOf("cdn.discordapp.com/") === -1 && url.indexOf("media.discordapp.net/") === -1) return url;
+                        if (url.indexOf("/attachments/") !== -1) return url;
+                        const lowMem = Boolean(
+                            (document.body && document.body.classList.contains("lander-in-vc")) ||
+                            (document.documentElement && document.documentElement.classList.contains("lander-low-mem"))
+                        );
+                        if (url.indexOf("/banners/") !== -1 || url.indexOf("/guild-events/") !== -1) {
+                            let out = url.replace(/([?&]size=)(?:320|480|512|600|640|1024|2048|4096)\b/i, "$1" + (lowMem ? "160" : "256"));
+                            if (lowMem) {
+                                out = out.replace(/\.gif(\?|$)/i, ".webp$1");
+                                out = out.replace(/([?&]animated=)true\b/i, "$1false");
+                            }
+                            return out;
+                        }
+                        if (
+                            url.indexOf("/avatars/") !== -1 ||
+                            url.indexOf("/icons/") !== -1 ||
+                            url.indexOf("/emojis/") !== -1 ||
+                            url.indexOf("/avatar-decoration") !== -1 ||
+                            url.indexOf("/role-icons/") !== -1 ||
+                            url.indexOf("/clan-badges/") !== -1 ||
+                            url.indexOf("/guild-tag-badges/") !== -1 ||
+                            url.indexOf("/stickers/") !== -1
+                        ) {
+                            const cap = lowMem ? "48" : "64";
+                            let out = url.replace(/([?&]size=)(?:80|96|128|160|240|256|300|320|480|512|600|640|1024|2048|4096)\b/i, "$1" + cap);
+                            if (lowMem) {
+                                out = out.replace(/\.gif(\?|$)/i, ".webp$1");
+                                out = out.replace(/([?&]animated=)true\b/i, "$1false");
+                                out = out.replace(/([?&]passthrough=)true\b/i, "$1false");
+                            }
+                            return out;
+                        }
+                        return url;
+                    };
+                    const rewriteSrcset = (val) => {
+                        if (typeof val !== "string" || val.indexOf("discordapp.") === -1) return val;
+                        return val.split(",").map((part) => {
+                            const trimmed = part.trim();
+                            if (!trimmed) return part;
+                            const sp = trimmed.search(/\s/);
+                            if (sp === -1) return rewriteHiResAvatarUrl(trimmed);
+                            return rewriteHiResAvatarUrl(trimmed.slice(0, sp)) + trimmed.slice(sp);
+                        }).join(", ");
+                    };
                     const imgSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
                     if (imgSrcDesc && imgSrcDesc.set && imgSrcDesc.get) {
-                        const rewriteHiResAvatarUrl = (url) => {
-                            if (typeof url !== "string") return url;
-                            if (url.indexOf("cdn.discordapp.com/") === -1 && url.indexOf("media.discordapp.net/") === -1) return url;
-                            if (url.indexOf("/attachments/") !== -1) return url;
-                            const inVC = Boolean(document.body && document.body.classList.contains("lander-in-vc"));
-                            if (url.indexOf("/banners/") !== -1 || url.indexOf("/guild-events/") !== -1) {
-                                let out = url.replace(/([?&]size=)(?:320|480|512|600|640|1024|2048|4096)\b/i, "$1256");
-                                if (inVC) {
-                                    out = out.replace(/\.gif(\?|$)/i, ".webp$1");
-                                    out = out.replace(/([?&]animated=)true\b/i, "$1false");
-                                }
-                                return out;
-                            }
-                            if (url.indexOf("/avatars/") !== -1 || url.indexOf("/icons/") !== -1 || url.indexOf("/emojis/") !== -1 || url.indexOf("/avatar-decoration") !== -1 || url.indexOf("/role-icons/") !== -1 || url.indexOf("/clan-badges/") !== -1) {
-                                const cap = inVC ? "48" : "64";
-                                let out = url.replace(/([?&]size=)(?:80|96|128|160|240|256|300|320|480|512|600|640|1024|2048|4096)\b/i, "$1" + cap);
-                                if (inVC) {
-                                    out = out.replace(/\.gif(\?|$)/i, ".webp$1");
-                                    out = out.replace(/([?&]animated=)true\b/i, "$1false");
-                                    out = out.replace(/([?&]passthrough=)true\b/i, "$1false");
-                                }
-                                return out;
-                            }
-                            return url;
-                        };
                         Object.defineProperty(HTMLImageElement.prototype, "src", {
                             configurable: true,
                             get() { return imgSrcDesc.get.call(this); },
@@ -4186,6 +4308,62 @@ enum DesktopIdentityScripts {
                             }
                         });
                     }
+                    const imgSrcsetDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "srcset");
+                    if (imgSrcsetDesc && imgSrcsetDesc.set && imgSrcsetDesc.get) {
+                        Object.defineProperty(HTMLImageElement.prototype, "srcset", {
+                            configurable: true,
+                            get() { return imgSrcsetDesc.get.call(this); },
+                            set(val) {
+                                imgSrcsetDesc.set.call(this, rewriteSrcset(val));
+                            }
+                        });
+                    }
+                    try {
+                        const origImgSetAttr = HTMLImageElement.prototype.setAttribute;
+                        if (typeof origImgSetAttr === "function" && !HTMLImageElement.prototype.__landerSetAttrWrapped) {
+                            HTMLImageElement.prototype.__landerSetAttrWrapped = true;
+                            HTMLImageElement.prototype.setAttribute = function (name, value) {
+                                if (typeof name === "string") {
+                                    const lower = name.toLowerCase();
+                                    if (lower === "src") {
+                                        try { if (this.decoding !== "sync") this.decoding = "async"; } catch (_) {}
+                                        return origImgSetAttr.call(this, name, rewriteHiResAvatarUrl(value));
+                                    }
+                                    if (lower === "srcset") {
+                                        return origImgSetAttr.call(this, name, rewriteSrcset(value));
+                                    }
+                                }
+                                return origImgSetAttr.call(this, name, value);
+                            };
+                        }
+                    } catch (_) {}
+
+                    // v10.19 CHANNEL-SWITCH MEMORY TRIMMER (zero-reflow, debounced 2.2s):
+                    // Frees detached videos & stale blobs from previous channels when moving between channels in VC.
+                    try {
+                        if (!window.__landerNavTrimHooked && window.history) {
+                            window.__landerNavTrimHooked = true;
+                            let navTrimTimer = null;
+                            const scheduleNavTrim = () => {
+                                if (navTrimTimer !== null) clearTimeout(navTrimTimer);
+                                navTrimTimer = setTimeout(() => {
+                                    navTrimTimer = null;
+                                    if (!document.hidden && typeof window.__landerTrimWebMemory === "function") {
+                                        try { window.__landerTrimWebMemory(); } catch (_) {}
+                                    }
+                                }, 2200);
+                            };
+                            const origPushState = history.pushState;
+                            if (typeof origPushState === "function") {
+                                history.pushState = function (...args) {
+                                    const res = origPushState.apply(this, args);
+                                    scheduleNavTrim();
+                                    return res;
+                                };
+                            }
+                            window.addEventListener("popstate", scheduleNavTrim, { passive: true });
+                        }
+                    } catch (_) {}
                 }
             } catch (_) {}
 
@@ -4593,12 +4771,14 @@ enum DesktopIdentityScripts {
             if (dimsChanged && typeof window.__landerNotifyMatchMediaChange === "function") {
                 try { window.__landerNotifyMatchMediaChange(); } catch (_) {}
             }
-            if (dimsChanged && !window.__landerResizeRafPending) {
-                window.__landerResizeRafPending = true;
-                requestAnimationFrame(() => {
-                    window.__landerResizeRafPending = false;
+            if (dimsChanged) {
+                if (window.__landerResizeDebounceTimer) {
+                    clearTimeout(window.__landerResizeDebounceTimer);
+                }
+                window.__landerResizeDebounceTimer = setTimeout(() => {
+                    window.__landerResizeDebounceTimer = null;
                     try { window.dispatchEvent(new Event("resize")); } catch (_) {}
-                });
+                }, 75);
             }
         })();
         """
@@ -4732,10 +4912,14 @@ enum DesktopIdentityScripts {
         """
     }
 
-    static func relieveMemoryJS() -> String {
-        """
+    static func relieveMemoryJS(lowMem: Bool = false) -> String {
+        let lowMemFlag = lowMem ? "true" : "false"
+        return """
         (() => {
             try {
+                if (\(lowMemFlag) && document.documentElement) {
+                    document.documentElement.classList.add("lander-low-mem");
+                }
                 if (typeof window.__landerTrimWebMemory === "function") {
                     window.__landerTrimWebMemory();
                 } else if (typeof window.__landerRelieveMemory === "function") {

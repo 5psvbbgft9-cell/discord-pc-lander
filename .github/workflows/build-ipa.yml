@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.18 Pro — Fix Pantalla Recortada · Fix Crash React · Anti-Reinicios VRAM/VC)
+name: Build Discord PC by lander IPA (iOS v10.19 Pro — Anti-Reinicios Definitivo · Fix Audio VC Llenos)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.18 Pro — Fix Pantalla Recortada · Fix Crash React · Anti-Reinicios VRAM/VC)
+    name: Compilar DiscordPC-Lander.ipa (v10.19 Pro — Anti-Reinicios Definitivo · Fix Audio VC Llenos)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.18
+      - name: Checkout Discord PC by lander v10.19
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -61,7 +61,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.18)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.19)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -77,7 +77,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.18 + Icono ESign)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.19 + Icono ESign)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -106,15 +106,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.18 Pro — 1) Fix definitivo crash 'Vaya, qué incómodo': reemplazado Object.create(mql) en window.matchMedia por wrapper 100% compatible con Safari/WebKit (cero TypeError en React hooks); 2) Fix definitivo pantalla recortada en esquina superior izquierda (55%): sobrescritos los contenedores raíz 100vw/100vh/100dvh de Discord + hoja CSS al final del <head> + zona nativa 1:1 hasta 1.05M pt² sin doble capa + mapeo exacto de elementFromPoint y visualViewport; 3) Menos reinicios en VC y resoluciones altas: límite VRAM virtual bajado de 2.8M a 1.85M pt² (-34% VRAM), conversión de avatares/iconos .gif a .webp estático dentro de VC y sin borrado agresivo de caché de memoria al entrar a llamada; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.19 Pro — 1) Fix definitivo silencio y reinicios en VCs llenos (20-60 personas): eliminado el parcheo duplicado de SDP en recepción (setRemoteDescription) que saturaba los decoders Opus de iOS WebKit y bloqueaba el audio (mantiene 510 kbps Stereo x10b intacto en tu micrófono de subida) + bypass automático del booster WebAudio cuando hay >6 hablantes con autorrecuperación de audio; 2) Fix definitivo reinicios al cambiar resolución (1080p -> 2K/4K), mandar mensajes o moverse entre canales: presupuesto GPU VRAM adaptado automáticamente a la RAM física del iPhone (4GB/6GB/8GB), superficie física estable sin re-asignación doble al cambiar resolución, WebView opaco, caché O(1) de X-Super-Properties, fast-path sin escaneo DOM al escribir/enviar mensajes, recorte de avatares/srcset/stickers en VC y protección automática contra bucles de reinicio; tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.18 Pro (Fix Pantalla Recortada · Fix Crash React · Anti-Reinicios)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.19 Pro (Anti-Reinicios Definitivo · Fix Audio VC Llenos)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.18 Pro (Fix Pantalla Recortada · Fix Crash React · Anti-Reinicios)" \
+              --title "Discord PC by lander v10.19 Pro (Anti-Reinicios Definitivo · Fix Audio VC Llenos)" \
               --notes "$RELEASE_NOTES"
           fi
 

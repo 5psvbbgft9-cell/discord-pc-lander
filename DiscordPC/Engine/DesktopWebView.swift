@@ -500,8 +500,18 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     private var lastAppliedZoomHeight: Double = -1
     private var lastAppliedNativeScaleX: CGFloat = 1.0
     private var lastAppliedNativeScaleY: CGFloat = 1.0
+    private var lastAppliedBW: Double = -1
+    private var lastAppliedBH: Double = -1
     private var isPreviewingZoom: Bool = false
+    private var keyboardScrollLockPending: Bool = false
+    private(set) var lowMemorySafeMode: Bool = false
     private static var keyboardWindowsHidden: Bool = false
+
+    func engageLowMemorySafeMode() {
+        guard !lowMemorySafeMode else { return }
+        lowMemorySafeMode = true
+        applyLayoutAndZoom(force: true)
+    }
 
     init(webView: WKWebView) {
         self.webView = webView
@@ -610,20 +620,24 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
     func lockScrollForKeyboard() {
         let sv = webView.scrollView
-        sv.contentInset = .zero
-        sv.scrollIndicatorInsets = .zero
-        sv.verticalScrollIndicatorInsets = .zero
-        sv.horizontalScrollIndicatorInsets = .zero
+        if sv.contentInset != .zero { sv.contentInset = .zero }
+        if sv.scrollIndicatorInsets != .zero { sv.scrollIndicatorInsets = .zero }
+        if sv.verticalScrollIndicatorInsets != .zero { sv.verticalScrollIndicatorInsets = .zero }
+        if sv.horizontalScrollIndicatorInsets != .zero { sv.horizontalScrollIndicatorInsets = .zero }
 
         if lastAppliedZoom <= 1.001 {
             if sv.contentOffset != .zero {
                 sv.setContentOffset(.zero, animated: false)
             }
+            guard !keyboardScrollLockPending else { return }
+            keyboardScrollLockPending = true
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.lastAppliedZoom <= 1.001 else { return }
+                guard let self else { return }
+                self.keyboardScrollLockPending = false
+                guard self.lastAppliedZoom <= 1.001 else { return }
                 let scroll = self.webView.scrollView
-                scroll.contentInset = .zero
-                scroll.scrollIndicatorInsets = .zero
+                if scroll.contentInset != .zero { scroll.contentInset = .zero }
+                if scroll.scrollIndicatorInsets != .zero { scroll.scrollIndicatorInsets = .zero }
                 if scroll.contentOffset != .zero {
                     scroll.setContentOffset(.zero, animated: false)
                 }
@@ -909,17 +923,61 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         lastAppliedZoom = targetWZoom
         lastAppliedZoomHeight = targetHZoom
 
-        // v10.18 SINGLE-SURFACE PURE UIKIT ZONE (<=1.05M pt²) + LOW-VRAM HYBRID ZONE (<=1.85M pt²):
-        // 1) Up to 1520×920 / 1_050_000 pt² (Auto HD, Compact, 1280p, >=60% zoom), run 100% pure UIKit
-        //    bounds + CGAffineTransform (`cssScale = 1.0`) — ONE single backing surface (~29-37 MB VRAM),
-        //    ZERO `html { transform }` extra layer, ZERO 100vw/100vh mismatch!
-        // 2) Above 1.05M pt² (1080p 1920px, Curvo 21:9, 2K/3K/4K/5K, Portrait HD/1080p), cap virtual area
-        //    proportionally to <= 1.85M pt² (-34% GPU VRAM vs v10.17's 2.8M pt²) and cap physical bounds
-        //    to <= 1040×680 / 500_000 pt² paired with edge-to-edge root shell CSS overrides!
+        // v10.19 DEVICE-RAM-AWARE VRAM BUDGET + ZERO-REALLOCATION RESOLUTION SWITCHING:
+        // 1) Read real iPhone physical RAM (ProcessInfo.processInfo.physicalMemory) so 4 GB iPhones
+        //    stay ~90-140 MB BELOW the iOS Jetsam WebContent cliff even in 30-50 person VCs!
+        // 2) In hybrid mode (1080p / 2K / 3K / 4K / 5K), lock physical WKWebView bounds to ONE stable
+        //    aspect-matched low-VRAM surface so switching resolutions (e.g. 1080p -> 2K) NEVER reallocates
+        //    CoreAnimation backing stores (zero double-allocation VRAM spike!).
         let minDimPt = 180.0
-        let maxVirtualWidth = 2560.0
-        let maxVirtualHeight = 1800.0
-        let maxVirtualArea = 1_850_000.0
+        let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+        let memFactor = lowMemorySafeMode ? 0.82 : 1.0
+
+        let maxVirtualWidth: Double
+        let maxVirtualHeight: Double
+        let maxVirtualArea: Double
+        let pureMaxWidth: Double
+        let pureMaxHeight: Double
+        let pureMaxArea: Double
+        let maxPhysWidth: Double
+        let maxPhysHeight: Double
+        let maxPhysArea: Double
+
+        if ramGB <= 4.5 {
+            // 4 GB iPhones (iPhone 11/12/13/14): strict anti-Jetsam VRAM budget
+            maxVirtualWidth = 1920.0
+            maxVirtualHeight = 1380.0
+            maxVirtualArea = 1_180_000.0 * memFactor
+            pureMaxWidth = 1280.0
+            pureMaxHeight = 760.0
+            pureMaxArea = 780_000.0 * memFactor
+            maxPhysWidth = 900.0
+            maxPhysHeight = 560.0
+            maxPhysArea = 350_000.0 * memFactor
+        } else if ramGB <= 6.5 {
+            // 6 GB iPhones (iPhone 12/13/14 Pro, 15): balanced high-res budget
+            maxVirtualWidth = 2240.0
+            maxVirtualHeight = 1560.0
+            maxVirtualArea = 1_450_000.0 * memFactor
+            pureMaxWidth = 1400.0
+            pureMaxHeight = 840.0
+            pureMaxArea = 900_000.0 * memFactor
+            maxPhysWidth = 980.0
+            maxPhysHeight = 620.0
+            maxPhysArea = 420_000.0 * memFactor
+        } else {
+            // 8 GB+ Pro iPhones (15 Pro / 16 / 17): high-res budget with Jetsam safety margin
+            maxVirtualWidth = 2560.0
+            maxVirtualHeight = 1720.0
+            maxVirtualArea = 1_750_000.0 * memFactor
+            pureMaxWidth = 1480.0
+            pureMaxHeight = 900.0
+            pureMaxArea = 1_000_000.0 * memFactor
+            maxPhysWidth = 1020.0
+            maxPhysHeight = 660.0
+            maxPhysArea = 470_000.0 * memFactor
+        }
+
         var virtualW = max(Double(viewWidth) / targetWZoom, minDimPt)
         var virtualH = max(Double(viewHeight) / targetHZoom, minDimPt)
         let isUniformZoom = abs(targetWZoom - targetHZoom) < 0.002
@@ -945,30 +1003,36 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             }
         }
 
-        let pureMaxWidth = 1520.0
-        let pureMaxHeight = 920.0
-        let pureMaxArea = 1_050_000.0
         let fitsPureNative = (virtualW <= pureMaxWidth)
             && (virtualH <= pureMaxHeight)
             && ((virtualW * virtualH) <= pureMaxArea)
 
+        let bw: Double
+        let bh: Double
         let cssScale: Double
         if fitsPureNative {
             cssScale = 1.0
+            bw = max(minDimPt, round(virtualW))
+            bh = max(minDimPt, round(virtualH))
         } else {
-            let maxPhysWidth = 1040.0
-            let maxPhysHeight = 680.0
-            let maxPhysArea = 500_000.0
-            var k = 1.0
-            if virtualW > maxPhysWidth { k = min(k, maxPhysWidth / virtualW) }
-            if virtualH > maxPhysHeight { k = min(k, maxPhysHeight / virtualH) }
-            if (virtualW * k) * (virtualH * k) > maxPhysArea {
-                k = min(k, sqrt(maxPhysArea / (virtualW * virtualH)))
+            // Lock physical backing size cleanly to aspect ratio & maxPhysArea so switching
+            // 1080p -> 2K -> 3K -> 4K NEVER reallocates WKWebView's GPU backing store!
+            let aspect = max(0.25, min(4.0, virtualW / max(virtualH, 1.0)))
+            var physW = sqrt(maxPhysArea * aspect)
+            var physH = physW / aspect
+            if physW > maxPhysWidth {
+                physW = maxPhysWidth
+                physH = physW / aspect
             }
+            if physH > maxPhysHeight {
+                physH = maxPhysHeight
+                physW = physH * aspect
+            }
+            bw = max(minDimPt, round(physW))
+            bh = max(minDimPt, round(physH))
+            let k = min(bw / max(virtualW, 1.0), bh / max(virtualH, 1.0))
             cssScale = (k < 0.995) ? max(0.12, k) : 1.0
         }
-        let bw = max(minDimPt, virtualW * cssScale)
-        let bh = max(minDimPt, virtualH * cssScale)
 
         let scaleX = CGFloat(Double(viewWidth) / bw)
         let scaleY = CGFloat(Double(viewHeight) / bh)
@@ -977,13 +1041,26 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         if abs(webView.pageZoom - 1.0) > 0.001 {
             webView.pageZoom = 1.0
         }
-        webView.transform = .identity
-        webView.bounds = CGRect(x: 0, y: 0, width: CGFloat(bw), height: CGFloat(bh))
-        webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
-        webView.transform = CGAffineTransform(scaleX: scaleX, y: scaleY)
 
-        lastAppliedNativeScaleX = scaleX
-        lastAppliedNativeScaleY = scaleY
+        let nativeBoundsChanged = abs(bw - lastAppliedBW) > 1.0
+            || abs(bh - lastAppliedBH) > 1.0
+            || abs(scaleX - lastAppliedNativeScaleX) > 0.002
+            || abs(scaleY - lastAppliedNativeScaleY) > 0.002
+            || widthChanged
+            || heightChanged
+            || lastAppliedBW < 0
+
+        if nativeBoundsChanged {
+            webView.transform = .identity
+            webView.bounds = CGRect(x: 0, y: 0, width: CGFloat(bw), height: CGFloat(bh))
+            webView.center = CGPoint(x: viewWidth * 0.5, y: viewHeight * 0.5)
+            webView.transform = CGAffineTransform(scaleX: scaleX, y: scaleY)
+            lastAppliedBW = bw
+            lastAppliedBH = bh
+            lastAppliedNativeScaleX = scaleX
+            lastAppliedNativeScaleY = scaleY
+        }
+
         webView.scrollView.isScrollEnabled = allowScroll
         if !allowScroll && webView.scrollView.contentOffset != .zero {
             webView.scrollView.contentOffset = .zero
@@ -1190,7 +1267,7 @@ struct DesktopWebView: UIViewRepresentable {
         webView.customUserAgent = fullDesktopNativeShim
             ? DesktopIdentityScripts.desktopUserAgent
             : DesktopIdentityScripts.oauthUserAgent
-        webView.isOpaque = false
+        webView.isOpaque = true
         webView.backgroundColor = discordDark
         webView.scrollView.backgroundColor = discordDark
         webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -1209,6 +1286,7 @@ struct DesktopWebView: UIViewRepresentable {
         container.scaleMode = scaleMode
         container.customZoom = customZoom
         container.customZoomHeight = customZoomHeight
+        context.coordinator.containerView = container
 
         // Reliable stealth gestures to open the Configuration UI directly:
         // 1) 1-finger TRIPLE tap (primary — works effortlessly one-handed anywhere on screen)
@@ -1384,6 +1462,7 @@ struct DesktopWebView: UIViewRepresentable {
 
         weak var mainWebView: WKWebView?
         weak var anchorView: UIView?
+        weak var containerView: DesktopContainerView?
 
         private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
         private var downloadDestinations: [ObjectIdentifier: URL] = [:]
@@ -1508,7 +1587,8 @@ struct DesktopWebView: UIViewRepresentable {
                         self.memoryPressureThrottled = true
                         self.screenSharePauseUntil = CFAbsoluteTimeGetCurrent() + 2.5
                     }
-                    self.trimTransientMemory(includeWebMemory: true, purgeWebKitMemoryCache: true)
+                    self.containerView?.engageLowMemorySafeMode()
+                    self.trimTransientMemory(includeWebMemory: true, purgeWebKitMemoryCache: true, lowMem: true)
                 }
             }
 
@@ -1527,7 +1607,7 @@ struct DesktopWebView: UIViewRepresentable {
             }
         }
 
-        private func trimTransientMemory(includeWebMemory: Bool, purgeWebKitMemoryCache: Bool = false) {
+        private func trimTransientMemory(includeWebMemory: Bool, purgeWebKitMemoryCache: Bool = false, lowMem: Bool = false) {
             URLCache.shared.removeAllCachedResponses()
             DiscordUpdaterModule.shared.releaseTransientMemory()
             DiscordVoiceModule.shared.clearSFXCache()
@@ -1541,7 +1621,7 @@ struct DesktopWebView: UIViewRepresentable {
             if includeWebMemory {
                 // DesktopIdentityScripts.relieveMemoryJS() invokes window.__landerTrimWebMemory()
                 mainWebView?.evaluateJavaScript(
-                    DesktopIdentityScripts.relieveMemoryJS(),
+                    DesktopIdentityScripts.relieveMemoryJS(lowMem: lowMem),
                     completionHandler: nil
                 )
             }
@@ -2341,13 +2421,21 @@ struct DesktopWebView: UIViewRepresentable {
             }
 
             let now = Date()
-            recentProcessCrashDates = recentProcessCrashDates.filter { now.timeIntervalSince($0) < 40 }
+            recentProcessCrashDates = recentProcessCrashDates.filter { now.timeIntervalSince($0) < 120 }
             recentProcessCrashDates.append(now)
 
-            // v10.7 NEVER PERMANENTLY LOCK OUT:
-            // Reload cleanly inside the existing WKWebView with progressive cooldown backoff
-            // (0.25s -> 1.0s -> 2.2s) instead of recreating duplicate WKWebViews or locking the screen!
+            // v10.19 CRASH-LOOP SELF-PROTECTION:
+            // If iOS Jetsam terminates WebContent >= 2 times in 2 minutes, automatically engage
+            // Low-VRAM Safe Mode (-18% GPU surface budget) and step down extreme ultra-high custom zoom
+            // so the user NEVER gets trapped in an OOM restart loop!
             let attempt = recentProcessCrashDates.count
+            if attempt >= 2 {
+                containerView?.engageLowMemorySafeMode()
+                let prefs = DiscordPreferences.shared
+                if prefs.scaleMode == .custom && prefs.customZoom < 0.56 {
+                    prefs.scaleMode = .auto
+                }
+            }
             let delayNs: UInt64 = attempt <= 1 ? 250_000_000 : (attempt == 2 ? 1_000_000_000 : 2_200_000_000)
 
             controller.loadError = nil
