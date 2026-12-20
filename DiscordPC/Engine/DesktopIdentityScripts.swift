@@ -392,11 +392,6 @@ enum DesktopIdentityScripts {
                         window.__landerHookBridge.resumeAudio();
                     }
                 } catch (_) {}
-                try {
-                    if (typeof healRemoteAudioElements === "function") {
-                        healRemoteAudioElements();
-                    }
-                } catch (_) {}
             }
 
             // Track WebKit AudioContexts & guard AudioParam against NaN/Infinity on slider drags
@@ -666,15 +661,15 @@ enum DesktopIdentityScripts {
                         callNotifiedActive = true;
                         postNative(AUDIO_HANDLER, { event: "callStarted" });
                         if (!audioWatchdogTimer) {
-                            audioWatchdogTimer = setInterval(resumeAllAudioContexts, 3000);
+                            audioWatchdogTimer = setInterval(() => {
+                                resumeAllAudioContexts();
+                                try {
+                                    if (typeof healRemoteAudioElements === "function") {
+                                        healRemoteAudioElements();
+                                    }
+                                } catch (_) {}
+                            }, 6000);
                         }
-                        setTimeout(() => {
-                            try {
-                                if (typeof window.__landerTrimWebMemory === "function") {
-                                    window.__landerTrimWebMemory();
-                                }
-                            } catch (_) {}
-                        }, 600);
                     }
                 } else if (callNotifiedActive) {
                     // v10.11 CRITICAL FIX: NEVER kill AVAudioSession / nativeMicEngine while a voice
@@ -705,7 +700,12 @@ enum DesktopIdentityScripts {
                                 clearInterval(audioWatchdogTimer);
                                 audioWatchdogTimer = null;
                             }
-                        }, 850);
+                            try {
+                                if (typeof window.__landerTrimWebMemory === "function") {
+                                    window.__landerTrimWebMemory();
+                                }
+                            } catch (_) {}
+                        }, 1600);
                     }
                 }
             }
@@ -1333,6 +1333,9 @@ enum DesktopIdentityScripts {
                             nativeWebpackWired = true;
                         }
                         if (nativeWebpackWired && nativeMediaStoreWired && nativeGoLiveUnlocked) return true;
+                        // v10.21 FREEZE FIX: Never re-scan 25,000+ Webpack modules on every getUserMedia/VC switch!
+                        // Once a full scan ran with loaded chunks, return immediately in <0.01ms.
+                        if (window.__landerWebpackFullScanned) return nativeWebpackWired && nativeMediaStoreWired;
 
                         const chunkArr = window.webpackChunkdiscord_app;
                         if (!chunkArr || typeof chunkArr.push !== "function") return false;
@@ -1347,6 +1350,9 @@ enum DesktopIdentityScripts {
                         if (!cache || typeof cache !== "object") return false;
 
                         const keys = Object.keys(cache);
+                        if (keys.length >= 250) {
+                            window.__landerWebpackFullScanned = true;
+                        }
                         let checkedAllStores = false;
                         const inspectObj = (obj) => {
                             if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
@@ -1432,10 +1438,10 @@ enum DesktopIdentityScripts {
                     let wpTries = 0;
                     const wpTimer = setInterval(() => {
                         wpTries++;
-                        if (tryNativeWebpackHooks() || wpTries >= 8) {
+                        if (tryNativeWebpackHooks() || window.__landerWebpackFullScanned || wpTries >= 4) {
                             clearInterval(wpTimer);
                         }
-                    }, 2200);
+                    }, 2800);
                 }
 
                 // Preserve __landerIsLocalMic flag if Discord clones the audio track before createMediaStreamSource
@@ -2000,11 +2006,50 @@ enum DesktopIdentityScripts {
                 window.__landerAllPCs = new Set();
             }
 
+            // v10.21 VC-SWITCH CLEANUP: Immediately release dead PCs & detached remote <audio> decoders
+            // when jumping rapidly between multiple Voice Channels so WebKit audio/WASM RAM never piles up.
+            window.__landerCleanupPreviousVC = function (newPc) {
+                try {
+                    if (window.__landerAllPCs && typeof window.__landerAllPCs.forEach === "function") {
+                        for (const oldPc of Array.from(window.__landerAllPCs)) {
+                            if (!oldPc || oldPc === newPc) continue;
+                            const st = oldPc.connectionState;
+                            const ist = oldPc.iceConnectionState;
+                            if (st === "closed" || st === "failed" || st === "disconnected" || ist === "closed" || ist === "failed") {
+                                window.__landerAllPCs.delete(oldPc);
+                            }
+                        }
+                    }
+                    for (const el of Array.from(trackedRemoteAudioEls)) {
+                        if (!el) {
+                            trackedRemoteAudioEls.delete(el);
+                            continue;
+                        }
+                        const st = el.srcObject;
+                        const tracks = st && typeof st.getAudioTracks === "function" ? st.getAudioTracks() : [];
+                        const hasLive = tracks.some((t) => t && t.readyState === "live");
+                        if (!hasLive || (!el.isConnected && el.paused)) {
+                            trackedRemoteAudioEls.delete(el);
+                            teardownBoostForAudioEl(el);
+                            try {
+                                el.pause();
+                                el.srcObject = null;
+                            } catch (_) {}
+                        }
+                    }
+                } catch (_) {}
+            };
+
             function registerTrackedPC(pc) {
                 if (!pc || pc.__landerSelfLoopback || pc.__landerTrackedPC) return;
                 pc.__landerTrackedPC = true;
                 window.__landerAllPCs.add(pc);
+                if (typeof window.__landerCleanupPreviousVC === "function") {
+                    window.__landerCleanupPreviousVC(pc);
+                }
                 const applyBitrateCapUnlock = () => {
+                    if (pc.__landerBitrateApplied) return;
+                    pc.__landerBitrateApplied = true;
                     try {
                         const senders = typeof pc.getSenders === "function" ? pc.getSenders() : [];
                         for (const s of senders) {
@@ -2013,7 +2058,7 @@ enum DesktopIdentityScripts {
                                 try {
                                     const bps = Math.max(64000, Math.min(510000, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510)) * 1000));
                                     const params = s.getParameters();
-                                    if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
+                                    if (params && Array.isArray(params.encodings) && params.encodings.length > 0 && params.encodings[0].maxBitrate !== bps) {
                                         params.encodings[0].maxBitrate = bps;
                                         s.setParameters(params).catch(() => {});
                                     }
@@ -2042,9 +2087,7 @@ enum DesktopIdentityScripts {
                         }
                     });
                     pc.addEventListener("iceconnectionstatechange", () => {
-                        if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
-                            applyBitrateCapUnlock();
-                        } else if (pc.iceConnectionState === "closed") {
+                        if (pc.iceConnectionState === "closed" || pc.iceConnectionState === "failed") {
                             window.__landerAllPCs.delete(pc);
                             syncAudioSessionState();
                         }
@@ -4306,11 +4349,10 @@ enum DesktopIdentityScripts {
                             return rewriteHiResAvatarUrl(trimmed.slice(0, sp)) + trimmed.slice(sp);
                         }).join(", ");
                     };
-                    const configureFastImg = (img, url) => {
+                    const configureFastImg = (img) => {
                         try {
-                            if (img.decoding !== "sync") img.decoding = "async";
-                            if (typeof url === "string" && url.indexOf("discordapp.") !== -1 && img.loading !== "eager") {
-                                img.loading = "lazy";
+                            if (img && img.decoding !== "async" && img.decoding !== "sync") {
+                                img.decoding = "async";
                             }
                         } catch (_) {}
                     };

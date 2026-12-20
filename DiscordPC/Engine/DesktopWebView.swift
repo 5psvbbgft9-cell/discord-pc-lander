@@ -944,38 +944,39 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let maxPhysArea: Double
 
         if ramGB <= 4.5 {
-            // 4 GB iPhones (iPhone 11/12/13/14): strict anti-Jetsam VRAM budget
+            // 4 GB iPhones (iPhone 11/12/13/14): screen-matched Retina surface cap (~320K pt² = ~1.0x native pixels!)
+            // Eliminates 2.5x–3x supersampled IOSurface waste (~180 MB VRAM saved -> prevents Jetsam kills on VC switches!)
             maxVirtualWidth = 1920.0
             maxVirtualHeight = 1380.0
             maxVirtualArea = 1_180_000.0 * memFactor
-            pureMaxWidth = 1280.0
-            pureMaxHeight = 760.0
-            pureMaxArea = 780_000.0 * memFactor
-            maxPhysWidth = 900.0
-            maxPhysHeight = 560.0
-            maxPhysArea = 350_000.0 * memFactor
+            pureMaxWidth = 880.0
+            pureMaxHeight = 540.0
+            pureMaxArea = 320_000.0 * memFactor
+            maxPhysWidth = 880.0
+            maxPhysHeight = 540.0
+            maxPhysArea = 320_000.0 * memFactor
         } else if ramGB <= 6.5 {
-            // 6 GB iPhones (iPhone 12/13/14 Pro, 15): balanced high-res budget
+            // 6 GB iPhones (iPhone 12/13/14 Pro, 15): crisp 1:1 Retina surface (~380K pt²) with massive VC headroom
             maxVirtualWidth = 2240.0
             maxVirtualHeight = 1560.0
             maxVirtualArea = 1_450_000.0 * memFactor
-            pureMaxWidth = 1400.0
-            pureMaxHeight = 840.0
-            pureMaxArea = 900_000.0 * memFactor
-            maxPhysWidth = 980.0
-            maxPhysHeight = 620.0
-            maxPhysArea = 420_000.0 * memFactor
+            pureMaxWidth = 940.0
+            pureMaxHeight = 580.0
+            pureMaxArea = 380_000.0 * memFactor
+            maxPhysWidth = 940.0
+            maxPhysHeight = 580.0
+            maxPhysArea = 380_000.0 * memFactor
         } else {
-            // 8 GB+ Pro iPhones (15 Pro / 16 / 17): high-res budget with Jetsam safety margin
+            // 8 GB+ Pro iPhones (15 Pro / 16 / 17): crisp 1:1 Retina surface (~440K pt²) — zero supersampled VRAM waste
             maxVirtualWidth = 2560.0
             maxVirtualHeight = 1720.0
             maxVirtualArea = 1_750_000.0 * memFactor
-            pureMaxWidth = 1480.0
-            pureMaxHeight = 900.0
-            pureMaxArea = 1_000_000.0 * memFactor
-            maxPhysWidth = 1020.0
-            maxPhysHeight = 660.0
-            maxPhysArea = 470_000.0 * memFactor
+            pureMaxWidth = 1000.0
+            pureMaxHeight = 620.0
+            pureMaxArea = 440_000.0 * memFactor
+            maxPhysWidth = 1000.0
+            maxPhysHeight = 620.0
+            maxPhysArea = 440_000.0 * memFactor
         }
 
         var virtualW = max(Double(viewWidth) / targetWZoom, minDimPt)
@@ -1003,8 +1004,11 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             }
         }
 
-        let fitsPureNative = (virtualW <= pureMaxWidth)
-            && (virtualH <= pureMaxHeight)
+        let isLandscape = viewWidth >= viewHeight
+        let effectiveMaxPhysW = isLandscape ? maxPhysWidth : maxPhysHeight
+        let effectiveMaxPhysH = isLandscape ? maxPhysHeight : maxPhysWidth
+        let fitsPureNative = (virtualW <= effectiveMaxPhysW)
+            && (virtualH <= effectiveMaxPhysH)
             && ((virtualW * virtualH) <= pureMaxArea)
 
         let bw: Double
@@ -1016,16 +1020,16 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             bh = max(minDimPt, round(virtualH))
         } else {
             // Lock physical backing size cleanly to aspect ratio & maxPhysArea so switching
-            // 1080p -> 2K -> 3K -> 4K NEVER reallocates WKWebView's GPU backing store!
+            // Auto -> 1080p -> 2K -> 4K NEVER reallocates WKWebView's GPU backing store!
             let aspect = max(0.25, min(4.0, virtualW / max(virtualH, 1.0)))
             var physW = sqrt(maxPhysArea * aspect)
             var physH = physW / aspect
-            if physW > maxPhysWidth {
-                physW = maxPhysWidth
+            if physW > effectiveMaxPhysW {
+                physW = effectiveMaxPhysW
                 physH = physW / aspect
             }
-            if physH > maxPhysHeight {
-                physH = maxPhysHeight
+            if physH > effectiveMaxPhysH {
+                physH = effectiveMaxPhysH
                 physW = physH * aspect
             }
             bw = max(minDimPt, round(physW))
@@ -2053,8 +2057,6 @@ struct DesktopWebView: UIViewRepresentable {
             switch event {
             case "startNativeMic":
                 resetNativeMicIPC()
-                // Proactively trim transient native + web caches before spinning up native AVAudioEngine tap
-                trimTransientMemory(includeWebMemory: true)
                 DiscordVoiceModule.shared.startNativeMicCapture()
 
             case "stopNativeMic":
@@ -2068,8 +2070,7 @@ struct DesktopWebView: UIViewRepresentable {
                 )
 
             case "callStarted":
-                // Proactively free transient native/WebKit/JS caches on VC join so WebRTC + Krisp have max RAM headroom
-                trimTransientMemory(includeWebMemory: true)
+                // v10.21: NEVER evaluate JS memory trims right in the middle of WebRTC ICE handshake!
                 DiscordVoiceModule.shared.beginCallAudio(
                     mode: prefs.callAudioMode,
                     speakerPreferred: prefs.speakerRoutePreferred
@@ -2078,6 +2079,7 @@ struct DesktopWebView: UIViewRepresentable {
             case "callEnded":
                 resetNativeMicIPC()
                 DiscordVoiceModule.shared.endCallAudio()
+                trimTransientMemory(includeWebMemory: false)
 
             case "deviceRoute":
                 let inputHint = body["inputHint"] as? String

@@ -73,6 +73,7 @@ final class DiscordVoiceModule: ObservableObject {
     private var isApplyingSession: Bool = false
     private var lastRouteReassertAt: CFAbsoluteTime = 0
     private var postStartReassertTask: Task<Void, Never>?
+    private var pendingEndCallTask: Task<Void, Never>?
     private var nativeMicEngine: AVAudioEngine?
     private var nativeMicConfigObserver: NSObjectProtocol?
     private var nativeMicHealthTask: Task<Void, Never>?
@@ -170,6 +171,8 @@ final class DiscordVoiceModule: ObservableObject {
     /// Called synchronously BEFORE WebKit grants getUserMedia so AVAudioSession is already in
     /// `.playAndRecord` BEFORE GPUProcess opens VoiceIO — zero category collision or mic silence!
     func prepareAndBeginCallAudio(mode: CallAudioMode, speakerPreferred: Bool) {
+        pendingEndCallTask?.cancel()
+        pendingEndCallTask = nil
         if isMicTestActive {
             stopMicLevelTest()
         }
@@ -203,6 +206,8 @@ final class DiscordVoiceModule: ObservableObject {
     /// Ensures Bluetooth HFP (`.allowBluetooth`) is available whenever Bluetooth is connected
     /// so WebKit GPUProcess NEVER rejects `getUserMedia` with `NotFoundError` ("Micrófono no encontrado").
     func prepareAndBeginCallAudioForWebKit(mode: CallAudioMode, speakerPreferred: Bool) {
+        pendingEndCallTask?.cancel()
+        pendingEndCallTask = nil
         if isMicTestActive {
             stopMicLevelTest()
         }
@@ -251,6 +256,8 @@ final class DiscordVoiceModule: ObservableObject {
     }
 
     func beginCallAudio(mode: CallAudioMode, speakerPreferred: Bool) {
+        pendingEndCallTask?.cancel()
+        pendingEndCallTask = nil
         if isMicTestActive {
             stopMicLevelTest()
         }
@@ -318,6 +325,19 @@ final class DiscordVoiceModule: ObservableObject {
     }
 
     func endCallAudio() {
+        // v10.21 VC-SWITCH GRACE WINDOW (2.2s):
+        // Rapidly switching across multiple VCs fires callEnded -> callStarted back-to-back.
+        // Coalescing teardown prevents tearing down & rebuilding CoreAudio / AVAudioSession 4x in 5s!
+        pendingEndCallTask?.cancel()
+        pendingEndCallTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingEndCallTask = nil
+            self.performImmediateEndCallAudio()
+        }
+    }
+
+    private func performImmediateEndCallAudio() {
         stopNativeMicCapture()
         isCallActive = false
         postStartReassertTask?.cancel()
