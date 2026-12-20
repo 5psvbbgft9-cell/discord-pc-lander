@@ -1270,6 +1270,7 @@ struct DesktopWebView: UIViewRepresentable {
         webView.isOpaque = true
         webView.backgroundColor = discordDark
         webView.scrollView.backgroundColor = discordDark
+        webView.scrollView.decelerationRate = .normal
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.bounces = false
         webView.scrollView.bouncesZoom = false
