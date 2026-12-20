@@ -4782,6 +4782,10 @@ enum DesktopIdentityScripts {
         let posix = Locale(identifier: "en_US_POSIX")
         let useHybrid = cssZoom < 0.995 && virtualWidth > 180.0 && virtualHeight > 180.0
         let safeScale = useHybrid ? max(0.12, min(0.995, cssZoom)) : 1.0
+        let isHiRes = useHybrid && (virtualWidth >= 1800.0 || virtualHeight >= 1050.0)
+        let isUltraHiRes = useHybrid && (virtualWidth >= 2300.0 || virtualHeight >= 1350.0)
+        let hiResJS = isHiRes ? "true" : "false"
+        let ultraHiResJS = isUltraHiRes ? "true" : "false"
         let scaleStr = String(format: "%.6f", locale: posix, safeScale)
         let vwStr = String(format: "%.2f", locale: posix, max(180.0, virtualWidth))
         let vhStr = String(format: "%.2f", locale: posix, max(180.0, virtualHeight))
@@ -4830,6 +4834,8 @@ enum DesktopIdentityScripts {
             if (headOrRoot && sheet.parentNode !== headOrRoot || (headOrRoot && headOrRoot.lastElementChild !== sheet)) {
                 headOrRoot.appendChild(sheet);
             }
+            root.classList.toggle("lander-hi-res", \(hiResJS));
+            root.classList.toggle("lander-ultra-hi-res", \(ultraHiResJS));
             if (useHybrid) {
                 root.style.setProperty("--lander-vw", "\(vwStr)px");
                 root.style.setProperty("--lander-vh", "\(vhStr)px");
@@ -4881,6 +4887,30 @@ enum DesktopIdentityScripts {
                     "  min-height: 100% !important;",
                     "  max-width: none !important;",
                     "  max-height: none !important;",
+                    "}",
+                    "html.lander-hi-res #app-mount [class*='layers_'],",
+                    "html.lander-hi-res #app-mount [class*='layer_'],",
+                    "html.lander-hi-res #app-mount [class*='app_'],",
+                    "html.lander-hi-res #app-mount [class*='chat_'],",
+                    "html.lander-hi-res #app-mount [class*='scroller_'],",
+                    "html.lander-hi-res #app-mount [class*='membersWrap_'],",
+                    "html.lander-hi-res #app-mount [class*='sidebar_'],",
+                    "html.lander-hi-res #app-mount [class*='content_'] {",
+                    "  will-change: auto !important;",
+                    "  -webkit-backdrop-filter: none !important;",
+                    "  backdrop-filter: none !important;",
+                    "}",
+                    "html.lander-hi-res #app-mount [class*='modal_'],",
+                    "html.lander-hi-res #app-mount [class*='popout_'],",
+                    "html.lander-hi-res #app-mount [class*='menu_'] {",
+                    "  box-shadow: none !important;",
+                    "  -webkit-backdrop-filter: none !important;",
+                    "  backdrop-filter: none !important;",
+                    "}",
+                    "html.lander-ultra-hi-res [class*='avatarDecoration_'],",
+                    "html.lander-ultra-hi-res [class*='profileEffects_'],",
+                    "html.lander-ultra-hi-res [class*='nameplate_'] {",
+                    "  display: none !important;",
                     "}"
                 ].join("\\n");
             } else {

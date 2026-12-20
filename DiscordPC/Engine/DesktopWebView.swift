@@ -947,13 +947,17 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let screenShortPt = min(Double(viewWidth), Double(viewHeight))
         let screenAreaPt2 = screenLongPt * screenShortPt
 
+        // v10.23 TRUE HIGH RESOLUTIONS (1080p / 2K / 3K / 4K ALWAYS APPLY!) + ULTRA-LOW VRAM SURFACE:
+        // Previously maxVirtualArea = 1_180_000 clamped 1080p, 2K, 3K, AND 4K all to ~1598px so pressing
+        // those buttons appeared to do NOTHING! Now virtual resolution ALWAYS honors up to 4K (3840px)
+        // while VRAM safety is enforced via the compact physical backing store + CSS layer-flattening!
+        maxVirtualWidth = 3840.0
+        maxVirtualHeight = 2400.0
+        maxVirtualArea = 7_500_000.0
+
         if ramGB <= 4.5 {
-            // v10.22 1:1 EXACT SCREEN SURFACE (ZERO UIKit double-stretch!):
-            // Matching physical backing store to exact iPhone screen (e.g. 896x414 = 371K pt² = ~6 MB VRAM)
-            // sets UIKit CGAffineTransform = .identity so WebKit composites 1:1 at 60 FPS with zero extra VRAM!
-            maxVirtualWidth = 1920.0
-            maxVirtualHeight = 1380.0
-            maxVirtualArea = 1_180_000.0 * memFactor
+            // 4 GB iPhones (iPhone 11/XR/12/SE): 1:1 screen surface (~371K pt² = ~6 MB), stepping down
+            // smoothly on 2K-4K or lowMemorySafeMode so GPU backing store NEVER hits iOS Jetsam!
             pureMaxWidth = max(920.0, screenLongPt)
             pureMaxHeight = max(540.0, screenShortPt)
             pureMaxArea = max(385_000.0, screenAreaPt2 + 2000.0) * memFactor
@@ -961,10 +965,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             maxPhysHeight = max(540.0, screenShortPt)
             maxPhysArea = max(385_000.0, screenAreaPt2 + 2000.0) * memFactor
         } else if ramGB <= 6.5 {
-            // 6 GB iPhones (iPhone 12/13/14 Pro, 15): crisp 1:1 Retina surface (~380K pt²) with massive VC headroom
-            maxVirtualWidth = 2240.0
-            maxVirtualHeight = 1560.0
-            maxVirtualArea = 1_450_000.0 * memFactor
+            // 6 GB iPhones (iPhone 12/13/14 Pro, 15): crisp 1:1 Retina surface (~380K pt²)
             pureMaxWidth = 940.0
             pureMaxHeight = 580.0
             pureMaxArea = 380_000.0 * memFactor
@@ -972,10 +973,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             maxPhysHeight = 580.0
             maxPhysArea = 380_000.0 * memFactor
         } else {
-            // 8 GB+ Pro iPhones (15 Pro / 16 / 17): crisp 1:1 Retina surface (~440K pt²) — zero supersampled VRAM waste
-            maxVirtualWidth = 2560.0
-            maxVirtualHeight = 1720.0
-            maxVirtualArea = 1_750_000.0 * memFactor
+            // 8 GB+ Pro iPhones (15 Pro / 16 / 17): crisp 1:1 Retina surface (~440K pt²)
             pureMaxWidth = 1000.0
             pureMaxHeight = 620.0
             pureMaxArea = 440_000.0 * memFactor
@@ -1023,10 +1021,20 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             bw = max(minDimPt, round(virtualW))
             bh = max(minDimPt, round(virtualH))
         } else {
-            // Lock physical backing size cleanly to aspect ratio & maxPhysArea so switching
-            // Auto -> 1080p -> 2K -> 4K NEVER reallocates WKWebView's GPU backing store!
+            // Lock physical backing size cleanly to aspect ratio & VRAM-safe maxPhysArea.
+            // On 4 GB iPhones at 2K/3K/4K, tighten physical backing area slightly (~0.76x-0.86x)
+            // so GPU tile VRAM stays well below iOS Jetsam even at full 3840px desktop width!
+            let hiResPhysFactor: Double
+            if ramGB <= 4.5 && virtualW >= 2400.0 {
+                hiResPhysFactor = 0.76
+            } else if ramGB <= 4.5 && virtualW >= 1800.0 {
+                hiResPhysFactor = 0.88
+            } else {
+                hiResPhysFactor = 1.0
+            }
+            let effectivePhysArea = max(180_000.0, maxPhysArea * hiResPhysFactor)
             let aspect = max(0.25, min(4.0, virtualW / max(virtualH, 1.0)))
-            var physW = sqrt(maxPhysArea * aspect)
+            var physW = sqrt(effectivePhysArea * aspect)
             var physH = physW / aspect
             if physW > effectiveMaxPhysW {
                 physW = effectiveMaxPhysW
@@ -1907,6 +1915,13 @@ struct DesktopWebView: UIViewRepresentable {
                 }
                 replyHandler(["ok": true], nil)
 
+            case "rawFile":
+                DiscordNativeAudioStreamer.shared.readRawFileForWebFallback(slot: slot) { payload in
+                    DispatchQueue.main.async {
+                        replyHandler(payload, nil)
+                    }
+                }
+
             default:
                 let loop = (body["loop"] as? NSNumber)?.boolValue ?? true
                 DiscordNativeAudioStreamer.shared.pullNextPCMChunk(slot: slot, loop: loop) { payload in
@@ -2454,7 +2469,8 @@ struct DesktopWebView: UIViewRepresentable {
             if attempt >= 2 {
                 containerView?.engageLowMemorySafeMode()
                 let prefs = DiscordPreferences.shared
-                if prefs.scaleMode == .custom && prefs.customZoom < 0.56 {
+                // Only revert extreme >3200px zooms after 3 crashes; never silently break 1080p/2K!
+                if attempt >= 3 && prefs.scaleMode == .custom && prefs.customZoom < 0.27 {
                     prefs.scaleMode = .auto
                 }
             }

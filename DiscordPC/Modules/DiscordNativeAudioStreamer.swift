@@ -22,12 +22,17 @@ final class DiscordNativeAudioStreamer: NSObject {
         let fileName: String
         let fileSizeBytes: Int64
         let durationSeconds: Double
+        let isWebFallback: Bool
+        let mimeType: String
     }
 
     private final class SlotReaderSession {
         let url: URL
         var reader: AVAssetReader?
         var output: AVAssetReaderTrackOutput?
+        var audioFile: AVAudioFile?
+        var audioConverter: AVAudioConverter?
+        var targetFormat: AVAudioFormat?
         var leftover = Data()
         var leftoverOffset: Int = 0
         var everProducedAudio: Bool = false
@@ -43,6 +48,9 @@ final class DiscordNativeAudioStreamer: NSObject {
             }
             reader = nil
             output = nil
+            audioFile = nil
+            audioConverter = nil
+            targetFormat = nil
         }
 
         func resetAll() {
@@ -108,12 +116,15 @@ final class DiscordNativeAudioStreamer: NSObject {
             return
         }
 
-        var contentTypes: [UTType] = [.audio, .mp3, .wav, .mpeg4Audio, .aiff, .movie, .mpeg4Movie, .quickTimeMovie]
-        if let flac = UTType(filenameExtension: "flac") { contentTypes.append(flac) }
-        if let ogg = UTType(filenameExtension: "ogg") { contentTypes.append(ogg) }
-        if let opus = UTType(filenameExtension: "opus") { contentTypes.append(opus) }
-        if let m4a = UTType(filenameExtension: "m4a") { contentTypes.append(m4a) }
-        contentTypes.append(.item)
+        // v10.23 UNIVERSAL AUDIO PICKER: place .item/.data FIRST so iOS Files/WhatsApp/Telegram/Downloads
+        // NEVER grey out ANY audio/video format (MP3, WAV, M4A, AAC, FLAC, OGG, OPUS, WEBM, CAF, AIFF, AMR, MP4, MOV)
+        // of ANY size (from 1 KB sound effects to 2 GB+ tracks, streamed from disk with ZERO RAM crash!).
+        var contentTypes: [UTType] = [.item, .data, .audio, .movie, .mp3, .wav, .mpeg4Audio, .aiff, .mpeg4Movie, .quickTimeMovie]
+        for ext in ["flac", "ogg", "opus", "m4a", "aac", "caf", "webm", "amr", "m4r", "wma", "mkv"] {
+            if let ut = UTType(filenameExtension: ext), !contentTypes.contains(ut) {
+                contentTypes.append(ut)
+            }
+        }
 
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: true)
         picker.delegate = self
@@ -182,6 +193,41 @@ final class DiscordNativeAudioStreamer: NSObject {
         }
     }
 
+    /// Serves raw base64 ONLY for <= 25 MB WebKit-only containers (.ogg/.opus/.webm) that Apple's AVFoundation cannot parse.
+    func readRawFileForWebFallback(
+        slot: Int,
+        completion: @escaping @Sendable ([String: Any]) -> Void
+    ) {
+        let safeSlot = (slot == 2) ? 2 : 1
+        ioQueue.async { [weak self] in
+            guard let self else {
+                completion(["ok": false])
+                return
+            }
+            self.stateLock.lock()
+            let info = self.slotInfo[safeSlot]
+            self.stateLock.unlock()
+            guard let info, info.isWebFallback,
+                  info.fileSizeBytes > 0,
+                  info.fileSizeBytes <= 25 * 1024 * 1024 else {
+                completion(["ok": false])
+                return
+            }
+            let payload: [String: Any] = autoreleasepool {
+                guard let data = try? Data(contentsOf: info.fileURL, options: [.mappedIfSafe]) else {
+                    return ["ok": false]
+                }
+                return [
+                    "ok": true,
+                    "b64": data.base64EncodedString(),
+                    "mime": info.mimeType,
+                    "name": info.fileName
+                ]
+            }
+            completion(payload)
+        }
+    }
+
     private func openReader(for session: SlotReaderSession) -> Bool {
         session.closeReader()
         let pcmSettings: [String: Any] = [
@@ -193,19 +239,36 @@ final class DiscordNativeAudioStreamer: NSObject {
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false
         ]
+        // Tier 1: AVAssetReader (MP3, M4A, AAC, MP4, MOV, WAV, AIFF, CAF, FLAC, ALAC, AMR, 3GP)
         let asset = AVURLAsset(url: session.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-        guard let track = asset.tracks(withMediaType: .audio).first,
-              let reader = try? AVAssetReader(asset: asset) else {
-            return false
+        if let track = asset.tracks(withMediaType: .audio).first,
+           let reader = try? AVAssetReader(asset: asset) {
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: pcmSettings)
+            output.alwaysCopiesSampleData = false
+            if reader.canAdd(output) {
+                reader.add(output)
+                if reader.startReading() {
+                    session.reader = reader
+                    session.output = output
+                    return true
+                }
+            }
         }
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: pcmSettings)
-        output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else { return false }
-        reader.add(output)
-        guard reader.startReading() else { return false }
-        session.reader = reader
-        session.output = output
-        return true
+        // Tier 2: CoreAudio AVAudioFile + AVAudioConverter fallback (24/32-bit float WAV, ADPCM, CAF, exotic FLAC/MP3 headers)
+        if let file = try? AVAudioFile(forReading: session.url),
+           let outFmt = AVAudioFormat(
+               commonFormat: .pcmFormatInt16,
+               sampleRate: Double(targetSampleRate),
+               channels: AVAudioChannelCount(targetChannels),
+               interleaved: true
+           ),
+           let converter = AVAudioConverter(from: file.processingFormat, to: outFmt) {
+            session.audioFile = file
+            session.audioConverter = converter
+            session.targetFormat = outFmt
+            return true
+        }
+        return false
     }
 
     private func readNextChunkOnIOQueue(slot: Int, loop: Bool) -> [String: Any] {
@@ -251,12 +314,71 @@ final class DiscordNativeAudioStreamer: NSObject {
                 }
             }
 
-            if session.reader == nil || session.output == nil {
+            if (session.reader == nil || session.output == nil) && session.audioFile == nil {
                 if reopenAttempts >= 2 || !openReader(for: session) {
                     hitTerminalEOF = true
                     break
                 }
                 reopenAttempts += 1
+            }
+
+            // Tier 2 streaming read path via AVAudioFile + AVAudioConverter (zero RAM spike!)
+            if session.output == nil,
+               let file = session.audioFile,
+               let converter = session.audioConverter,
+               let outFmt = session.targetFormat {
+                var gotConverted = false
+                autoreleasepool {
+                    let framesWanted = AVAudioFrameCount(max(1024, (chunkByteTarget - outData.count) / frameBytes))
+                    guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: framesWanted) else { return }
+                    var hitEOF = false
+                    var convErr: NSError?
+                    let inFmt = file.processingFormat
+                    let status = converter.convert(to: outBuf, error: &convErr) { inPacketCount, outStatus in
+                        if hitEOF {
+                            outStatus.pointee = .endOfStream
+                            return nil
+                        }
+                        let cap = max(AVAudioFrameCount(4096), inPacketCount)
+                        guard let inBuf = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: cap) else {
+                            outStatus.pointee = .endOfStream
+                            hitEOF = true
+                            return nil
+                        }
+                        do {
+                            try file.read(into: inBuf, frameCount: cap)
+                            if inBuf.frameLength == 0 {
+                                hitEOF = true
+                                outStatus.pointee = .endOfStream
+                                return nil
+                            }
+                            outStatus.pointee = .haveData
+                            return inBuf
+                        } catch {
+                            hitEOF = true
+                            outStatus.pointee = .endOfStream
+                            return nil
+                        }
+                    }
+                    if (status == .haveData || status == .inputRanDry || status == .endOfStream),
+                       outBuf.frameLength > 0,
+                       let int16Ptr = outBuf.int16ChannelData?[0] {
+                        let byteCount = Int(outBuf.frameLength) * frameBytes
+                        outData.append(UnsafeBufferPointer(start: UnsafeRawPointer(int16Ptr).assumingMemoryBound(to: UInt8.self), count: byteCount))
+                        session.everProducedAudio = true
+                        gotConverted = true
+                    }
+                }
+                if !gotConverted {
+                    session.closeReader()
+                    if loop && session.everProducedAudio && reopenAttempts < 2 {
+                        continue
+                    } else {
+                        hitTerminalEOF = true
+                        break
+                    }
+                }
+                continue
             }
 
             guard let output = session.output else {
@@ -383,7 +505,7 @@ final class DiscordNativeAudioStreamer: NSObject {
                 }
             }
 
-            let destURL = destDir.appendingPathComponent("slot_\(safeSlot)_\(Int(Date().timeIntervalSince1970)).\(ext)")
+            var destURL = destDir.appendingPathComponent("slot_\(safeSlot)_\(Int(Date().timeIntervalSince1970)).\(ext)")
             do {
                 if fm.fileExists(atPath: destURL.path) {
                     try fm.removeItem(at: destURL)
@@ -411,25 +533,62 @@ final class DiscordNativeAudioStreamer: NSObject {
                     }
                 }
 
+                // v10.23 MAGIC-BYTE CONTAINER SNIFFING:
+                // Many YouTube/TikTok/Telegram audios saved as ".mp3" are actually M4A/MP4/WAV/FLAC/OGG/WebM!
+                // Rename in O(1) on APFS to the true extension so AVAssetReader / AVAudioFile opens them cleanly.
+                let sniffed = Self.sniffAudioContainer(at: destURL, fallbackExt: ext)
+                if sniffed.ext != ext {
+                    let correctedURL = destDir.appendingPathComponent("slot_\(safeSlot)_\(Int(Date().timeIntervalSince1970)).\(sniffed.ext)")
+                    if fm.fileExists(atPath: correctedURL.path) {
+                        try? fm.removeItem(at: correctedURL)
+                    }
+                    if (try? fm.moveItem(at: destURL, to: correctedURL)) != nil {
+                        destURL = correctedURL
+                    }
+                }
+
                 let attrs = try? fm.attributesOfItem(atPath: destURL.path)
                 let sizeBytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
 
-                // Fast non-precise async inspection: avoids scanning 200 MB VBR MP3 frame tables!
+                // Tier 1: Fast non-precise AVURLAsset inspection (0 RAM, works from 1 KB to 2 GB+)
                 let asset = AVURLAsset(url: destURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
                 let audioTracks = (try? await asset.load(.tracks))?.filter { $0.mediaType == .audio } ?? []
-                guard !audioTracks.isEmpty else {
-                    try? fm.removeItem(at: destURL)
-                    await MainActor.run {
-                        self.onPickerStatus?(safeSlot, "El archivo no contiene pista de audio compatible")
+                var cleanDuration = 0.0
+                var nativeSupported = !audioTracks.isEmpty
+                if nativeSupported {
+                    if let cmDur = try? await asset.load(.duration) {
+                        let sec = CMTimeGetSeconds(cmDur)
+                        if sec.isFinite && sec > 0 {
+                            cleanDuration = sec
+                        }
                     }
-                    return
+                } else if let af = try? AVAudioFile(forReading: destURL) {
+                    // Tier 2: CoreAudio AVAudioFile fallback (24/32-bit float WAV, ADPCM, CAF, exotic headers)
+                    nativeSupported = true
+                    let sr = af.fileFormat.sampleRate
+                    if sr > 0 && af.length > 0 {
+                        cleanDuration = Double(af.length) / sr
+                    }
                 }
 
-                var cleanDuration = 0.0
-                if let cmDur = try? await asset.load(.duration) {
-                    let sec = CMTimeGetSeconds(cmDur)
-                    if sec.isFinite && sec > 0 {
-                        cleanDuration = sec
+                var isWebFallback = false
+                if !nativeSupported {
+                    // Tier 3: OGG / Opus / WebM containers (played natively by iOS WebKit, safely capped <= 25 MB!)
+                    let isWebAudioExt = ["ogg", "opus", "webm", "oga", "mka"].contains(sniffed.ext)
+                    if isWebAudioExt && sizeBytes > 0 && sizeBytes <= 25 * 1024 * 1024 {
+                        isWebFallback = true
+                    } else if isWebAudioExt && sizeBytes > 25 * 1024 * 1024 {
+                        try? fm.removeItem(at: destURL)
+                        await MainActor.run {
+                            self.onPickerStatus?(safeSlot, "OGG/WebM >25 MB: usa MP3/M4A/WAV/FLAC para sin límite")
+                        }
+                        return
+                    } else {
+                        try? fm.removeItem(at: destURL)
+                        await MainActor.run {
+                            self.onPickerStatus?(safeSlot, "El archivo no contiene pista de audio compatible")
+                        }
+                        return
                     }
                 }
 
@@ -438,7 +597,9 @@ final class DiscordNativeAudioStreamer: NSObject {
                     fileURL: destURL,
                     fileName: originalName,
                     fileSizeBytes: sizeBytes,
-                    durationSeconds: cleanDuration
+                    durationSeconds: cleanDuration,
+                    isWebFallback: isWebFallback,
+                    mimeType: sniffed.mime
                 )
                 self.stateLock.lock()
                 self.slotURLs[safeSlot] = destURL
@@ -455,6 +616,67 @@ final class DiscordNativeAudioStreamer: NSObject {
                 }
             }
         }
+    }
+
+    private static func sniffAudioContainer(at url: URL, fallbackExt: String) -> (ext: String, mime: String) {
+        var header = Data()
+        if let fh = try? FileHandle(forReadingFrom: url) {
+            defer { try? fh.close() }
+            if let chunk = try? fh.read(upToCount: 32) {
+                header = chunk
+            }
+        }
+        let b = [UInt8](header)
+        if b.count >= 12 {
+            // RIFF....WAVE
+            if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
+               b[8] == 0x57 && b[9] == 0x41 && b[10] == 0x56 && b[11] == 0x45 {
+                return ("wav", "audio/wav")
+            }
+            // FORM....AIFF / AIFC
+            if b[0] == 0x46 && b[1] == 0x4F && b[2] == 0x52 && b[3] == 0x4D {
+                return ("aiff", "audio/aiff")
+            }
+            // ....ftyp (MP4 / M4A / MOV / 3GP)
+            if b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 {
+                let keepExt = ["m4a", "mp4", "mov", "m4r", "m4b", "3gp"].contains(fallbackExt) ? fallbackExt : "m4a"
+                return (keepExt, keepExt == "mp4" ? "video/mp4" : "audio/mp4")
+            }
+        }
+        if b.count >= 4 {
+            // fLaC
+            if b[0] == 0x66 && b[1] == 0x4C && b[2] == 0x61 && b[3] == 0x43 {
+                return ("flac", "audio/flac")
+            }
+            // OggS
+            if b[0] == 0x4F && b[1] == 0x67 && b[2] == 0x67 && b[3] == 0x53 {
+                return ("ogg", "audio/ogg")
+            }
+            // EBML (WebM / Matroska)
+            if b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3 {
+                return ("webm", "audio/webm")
+            }
+            // caff
+            if b[0] == 0x63 && b[1] == 0x61 && b[2] == 0x66 && b[3] == 0x66 {
+                return ("caf", "audio/x-caf")
+            }
+            // #!AMR
+            if b[0] == 0x23 && b[1] == 0x21 && b[2] == 0x41 && b[3] == 0x4D {
+                return ("amr", "audio/amr")
+            }
+            // ID3 or MPEG sync
+            if (b[0] == 0x49 && b[1] == 0x44 && b[2] == 0x33) ||
+               (b[0] == 0xFF && (b[1] & 0xE0) == 0xE0) {
+                return ("mp3", "audio/mpeg")
+            }
+        }
+        let cleanExt = fallbackExt.isEmpty ? "mp3" : fallbackExt
+        let mimeMap: [String: String] = [
+            "mp3": "audio/mpeg", "wav": "audio/wav", "m4a": "audio/mp4", "aac": "audio/aac",
+            "flac": "audio/flac", "ogg": "audio/ogg", "opus": "audio/ogg", "webm": "audio/webm",
+            "aiff": "audio/aiff", "caf": "audio/x-caf", "mp4": "video/mp4", "mov": "video/quicktime"
+        ]
+        return (cleanExt, mimeMap[cleanExt] ?? "audio/mpeg")
     }
 
     @MainActor

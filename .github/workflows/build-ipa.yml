@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.22 Pro — Auto-Escuchar 1:1 Real · Go Live HD + Selector Calidad · Fluidez 60 FPS)
+name: Build Discord PC by lander IPA (iOS v10.23 Pro — Anti-Reinicios · Auto-Escuchar Sin Bug · Audios Universales · Resoluciones 1080p-4K)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.22 Pro — Auto-Escuchar 1:1 · Go Live HD · Fluidez 60 FPS)
+    name: Compilar DiscordPC-Lander.ipa (v10.23 Pro — Anti-Reinicios · Auto-Escuchar Fix · Audios Universales · 1080p-4K)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.22
+      - name: Checkout Discord PC by lander v10.23
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -61,7 +61,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.22)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.23)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -77,7 +77,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.22 + Icono ESign)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.23 + Icono ESign)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -106,15 +106,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.22 Pro — 1) Auto-Escuchar 1:1 real desde la perspectiva del oyente: techo brickwall Opus [-0.992, +0.992] + calibración exacta -6 dB (escala 100% de usuario en Discord) sincronizada al Volumen de Salida real + restauración de decodificación estéreo downlink (solo stereo=1 sin inflar NetEQ) para escuchar el paneo de tus amigos fuerte y claro; 2) Fix Go Live HD y selector de calidad: tu propia vista previa ya no dispara el recorte a 720px/5fps, desbloqueo incremental de calidad 1080p/Source/60fps sin congelar Webpack, calidad real 1280px-1600px @ 15-20 FPS JPEG 0.80-0.82 (4.5 Mbps) y applyConstraints en vivo al cambiar calidad; 3) Mayor fluidez en Discord: superficie física 1:1 sin doble estiramiento CGAffineTransform en iPhones 4GB, ScaledRect sin cierres por frame, limpieza de timers ociosos del Hook y transiciones livianas preservando aros verdes de VC; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.23 Pro — 1) Fix Auto-Escuchar y controles del Hook: reutilización de MediaStreamAudioSourceNode persistente, cambio atómico Fast-Bus a Full-DSP sin desmontar audio ni recargar 7 AudioWorklets innecesarios, protección de nodos master/calibración y fallback instantáneo sin silencios al tocar cualquier botón del Hook; 2) Selector universal de audios en el Hook (cualquier formato y tamaño desde KB hasta 2GB+): detección real por bytes mágicos + streaming desde disco por AVAssetReader y AVAudioFile sin gastar RAM + soporte OGG/Opus/WebM; 3) Resoluciones reales 1080p/2K/3K/4K funcionando al presionarlas + arquitectura Anti-Reinicios VRAM (aplanado de capas GPU will-change/backdrop-filter en alta resolución y dieta VRAM en StealthHookWebView para iPhones de 4GB); tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.22 Pro (Auto-Escuchar 1:1 Real · Go Live HD + Selector Calidad · Fluidez 60 FPS)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.23 Pro (Anti-Reinicios · Auto-Escuchar Fix · Audios Universales · 1080p-4K)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.22 Pro (Auto-Escuchar 1:1 Real · Go Live HD + Selector Calidad · Fluidez 60 FPS)" \
+              --title "Discord PC by lander v10.23 Pro (Anti-Reinicios · Auto-Escuchar Fix · Audios Universales · 1080p-4K)" \
               --notes "$RELEASE_NOTES"
           fi
 

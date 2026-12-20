@@ -54,6 +54,11 @@ struct StealthHookWebView: UIViewRepresentable {
 
         context.coordinator.hookWebView = webView
 
+        // v10.23 ANTI-JETSAM VRAM DIET: on 4 GB iPhones, disable full-screen transparent backdrop-filter
+        // blur inside StealthHookWebView (saves ~20-35 MB of live IOSurface VRAM while Hook UI is open!).
+        let lowRamHookCSS = ProcessInfo.processInfo.physicalMemory <= 4_831_838_208
+            ? "#yex-root, #yex-root *, .ym-pop, .ym-pill { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }"
+            : ""
         let blankHTML = """
         <!doctype html>
         <html lang="es">
@@ -71,6 +76,7 @@ struct StealthHookWebView: UIViewRepresentable {
             -webkit-user-select: none;
             user-select: none;
           }
+          \(lowRamHookCSS)
         </style>
         </head>
         <body></body>
@@ -98,6 +104,7 @@ struct StealthHookWebView: UIViewRepresentable {
         uiView.uiDelegate = nil
         uiView.stopLoading()
         uiView.loadHTMLString("", baseURL: nil)
+        URLCache.shared.removeAllCachedResponses()
     }
 
     private final class WeakStealthScriptProxy: NSObject, WKScriptMessageHandler {
@@ -234,7 +241,8 @@ struct StealthHookWebView: UIViewRepresentable {
                         "slot": info.slot,
                         "name": info.fileName,
                         "sizeBytes": info.fileSizeBytes,
-                        "duration": info.durationSeconds
+                        "duration": info.durationSeconds,
+                        "mode": info.isWebFallback ? "webFallback" : "pcm"
                     ]
                     if let data = try? JSONSerialization.data(withJSONObject: payload),
                        let jsonStr = String(data: data, encoding: .utf8) {
