@@ -339,6 +339,15 @@ pub fn stats_json() -> String {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_global_opus_for_test() {
+        if let Ok(mut guard) = ENCODER.lock() {
+            *guard = None;
+        }
+        assert_eq!(init_encoder(510_000), 1);
+    }
+
     fn make_sine_frame(frame_idx: usize, amp: f32) -> Vec<u8> {
         let mut raw_bytes = Vec::with_capacity(INTERLEAVED_LEN * 4);
         for i in 0..FRAME_SAMPLES {
@@ -352,7 +361,8 @@ mod tests {
 
     #[test]
     fn test_shakaz_unclipped_float32_above_zero_dbfs() {
-        assert_eq!(init_encoder(510_000), 1);
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_global_opus_for_test();
         let mut max_decoded_peak_db: f32 = -80.0;
         let mut last_dec_pcm_peak: f32 = 0.0;
         for frame_idx in 0..5 {
@@ -395,7 +405,8 @@ mod tests {
 
     #[test]
     fn test_opus_verify_is_100_percent_honest_below_zero_dbfs() {
-        assert_eq!(init_encoder(510_000), 1);
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_global_opus_for_test();
         let mut max_quiet_db: f32 = -80.0;
         for frame_idx in 10..15 {
             // Normal voice level (-12 dBFS, 0.25 amplitude) with 1.0x gain: MUST NEVER report > 0 dBFS!
