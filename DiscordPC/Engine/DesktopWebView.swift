@@ -1920,10 +1920,12 @@ struct DesktopWebView: UIViewRepresentable {
                         return
                     }
                     let gain = (body["gain"] as? NSNumber)?.floatValue ?? 1.0
+                    let wantLoopback = (body["loopback"] as? NSNumber)?.boolValue ?? false
                     DiscordRustBridge.shared.encodeShakazOpusFrameAsync(
                         pcmBase64: pcmB64,
                         txGain: gain,
-                        bitrateBps: br
+                        bitrateBps: br,
+                        wantLoopbackPCM: wantLoopback
                     ) { payload in
                         DispatchQueue.main.async {
                             replyHandler(payload, nil)

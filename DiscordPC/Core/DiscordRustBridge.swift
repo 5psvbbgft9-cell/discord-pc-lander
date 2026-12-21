@@ -213,20 +213,26 @@ final class DiscordRustBridge: @unchecked Sendable {
     }
 
     /// Encodes one 20ms stereo 48kHz unclipped Float32 PCM frame (base64) into an RFC 6716 Opus packet
-    /// using native floating-point libopus (`opus_encode_float`) WITHOUT ±1.0 clamping.
+    /// using native floating-point libopus (`opus_encode_float`) WITHOUT ±1.0 clamping, then runs the
+    /// exact packet through `opus_decode_float` for 100% honest decoded dBFS + optional headphone loopback PCM.
     func encodeShakazOpusFrameAsync(
         pcmBase64: String,
         txGain: Float,
         bitrateBps: Int32 = 510_000,
+        wantLoopbackPCM: Bool = false,
         completion: @escaping ([String: Any]) -> Void
     ) {
         opusQueue.async {
-            var peakDb: Float = -80.0
-            let pktB64: String? = pcmBase64.withCString { cStr in
-                self.takeRustString(discord_rs_opus_encode_f32_b64(cStr, txGain, bitrateBps, &peakDb))
+            let jsonStr: String? = pcmBase64.withCString { cStr in
+                self.takeRustString(
+                    discord_rs_opus_encode_verify_json(cStr, txGain, bitrateBps, wantLoopbackPCM)
+                )
             }
-            if let pktB64, !pktB64.isEmpty {
-                completion(["ok": true, "pkt": pktB64, "peakDb": Double(peakDb)])
+            if let jsonStr,
+               let data = jsonStr.data(using: .utf8),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               (obj["ok"] as? Bool) == true {
+                completion(obj)
             } else {
                 completion(["ok": false])
             }

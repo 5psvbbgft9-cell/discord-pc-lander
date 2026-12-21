@@ -331,7 +331,7 @@ struct StealthHookWebView: UIViewRepresentable {
             meterTask = Task { @MainActor [weak self] in
                 var lastPayload = ""
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    try? await Task.sleep(nanoseconds: 250_000_000)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
                     // Save CPU/IPC/RAM while Hook UI is hidden or Go Live screen sharing is active
                     if hookWV.isHidden || !DiscordPreferences.shared.hookVisible || self.controller.isScreenSharing {

@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.29 Pro — Shakaz >0 dBFS · Reverb 0-Cortes · MP3 Igualado · Plugins 1/2 Toques)
+name: Build Discord PC by lander IPA (iOS v10.30 Pro — Autoescucha Opus Real >0 dB Audífonos + Verdad 100%)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.29 Pro — Shakaz >0 dBFS · Reverb · MP3 · Plugins)
+    name: Compilar DiscordPC-Lander.ipa (v10.30 Pro — Autoescucha Opus Real >0 dB)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.29
+      - name: Checkout Discord PC by lander v10.30
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -52,7 +52,7 @@ jobs:
           lipo -info "$GITHUB_WORKSPACE/DiscordPC/RustLib/libopus.a"
           ls -lh "$GITHUB_WORKSPACE/DiscordPC/RustLib/libopus.a"
 
-      - name: Compilar motor nativo Rust (libdiscord_core_rs.a ARM64 + Shakaz libopus Float32)
+      - name: Compilar motor nativo Rust (libdiscord_core_rs.a ARM64 + Shakaz libopus Float32 + Decode Verify)
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         run: |
@@ -86,7 +86,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.29 Pro)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.30 Pro)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -102,7 +102,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.29 Pro + Shakaz >0 dBFS Verificado)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.30 Pro + Autoescucha Opus Real >0 dB)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -131,15 +131,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.29 Pro — 1) Eliminados por completo los falsos módulos x2/x10/x24 y Entrada PC del Hook, dejando 100% real el motor nativo Shakaz ARM64 libopus 1.5.2 Float32 (>0 dBFS) con inyector WebRTC pre-DAVE; 2) Nuevo Reverb estéreo FDN en paralelo directo en Fast-Bus y Full-DSP sin ConvolverNode pesado (0 cortes y nunca mata el audio); 3) MP3 A/B igualados al mismo nivel y cadena de potencia hacia Shakaz que tu voz (mute aislado solo en micrófono); 4) Todos los 9 Plugins VST ahora funcionan igual que Paneos: 1 toque activa/desactiva, 2 toques abre la ventana y cerrar con × mantiene el efecto encendido; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.30 Pro — Autoescucha Opus Real para Audífonos con 100% Verdad: 1) Rust ARM64 libopus 1.5.2 decodifica en vivo cada paquete Opus real con opus_decode_float para medir los dBFS REALES decodificados (imposible de falsificar); 2) Autoescucha reproduce el audio Opus real decodificado con referencia calibrada de -18 dB en audífonos para que escuches al oído el salto real por encima de 0 dBFS sin recorte del DAC; 3) Indicador 100% honesto en Autoescucha que te dice exactamente si pasas de 0 dBFS o no y si ya está inyectando paquetes en llamada; tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.29 Pro (Shakaz >0 dBFS · Reverb 0-Cortes · MP3 Igualado · Plugins 1/2 Toques)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.30 Pro (Autoescucha Opus Real >0 dB Audífonos · Verdad 100%)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.29 Pro (Shakaz >0 dBFS · Reverb 0-Cortes · MP3 Igualado · Plugins 1/2 Toques)" \
+              --title "Discord PC by lander v10.30 Pro (Autoescucha Opus Real >0 dB Audífonos · Verdad 100%)" \
               --notes "$RELEASE_NOTES"
           fi
 

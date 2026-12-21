@@ -77,6 +77,14 @@ char *discord_rs_opus_encode_f32_b64(
     int32_t bitrate_bps,
     float *out_peak_db);
 
+/// Encodes one 20ms stereo 48kHz unclipped Float32 PCM frame AND immediately decodes the exact
+/// encoded Opus packet with opus_decode_float() to return 100% honest decoded dBFS + optional Float32 loopback PCM JSON.
+char *discord_rs_opus_encode_verify_json(
+    const char *pcm_f32_b64,
+    float tx_gain,
+    int32_t bitrate_bps,
+    bool want_loopback_pcm);
+
 /// Returns native Shakaz libopus TX telemetry JSON (caller frees via discord_rs_free_string).
 char *discord_rs_opus_stats_json(void);
 

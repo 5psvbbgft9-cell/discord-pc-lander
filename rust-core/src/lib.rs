@@ -28,7 +28,7 @@ unsafe fn from_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 
 #[no_mangle]
 pub extern "C" fn discord_rs_version() -> *mut c_char {
-    into_c_string("discord-core-rs 10.29.0 (Equibop iOS ARM64 · Shakaz 510k)".to_string())
+    into_c_string("discord-core-rs 10.30.0 (Equibop iOS ARM64 · Shakaz 510k)".to_string())
 }
 
 #[no_mangle]
@@ -178,7 +178,7 @@ pub extern "C" fn discord_rs_engine_stats_json() -> *mut c_char {
     let (entries, bytes) = cache::stats();
     let rpc = arrpc::status();
     let stats = EngineStats {
-        version: "10.29.0",
+        version: "10.30.0",
         arch: std::env::consts::ARCH,
         cache_entries: entries,
         cache_bytes: bytes,
@@ -213,6 +213,22 @@ pub unsafe extern "C" fn discord_rs_opus_encode_f32_b64(
             }
             into_c_string(pkt_b64)
         }
+        None => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_opus_encode_verify_json(
+    pcm_f32_b64: *const c_char,
+    tx_gain: f32,
+    bitrate_bps: i32,
+    want_loopback_pcm: bool,
+) -> *mut c_char {
+    let Some(b64) = from_c_str(pcm_f32_b64) else {
+        return ptr::null_mut();
+    };
+    match opus_tx::encode_verify_f32_json(b64, tx_gain, bitrate_bps, want_loopback_pcm) {
+        Some(json) => into_c_string(json),
         None => ptr::null_mut(),
     }
 }
