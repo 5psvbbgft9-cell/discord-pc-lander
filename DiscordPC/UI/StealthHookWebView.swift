@@ -134,6 +134,47 @@ struct StealthHookWebView: UIViewRepresentable {
             super.init()
         }
 
+        private func topViewControllerForAlert() -> UIViewController? {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let keyWin = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow }) ?? scenes.first?.windows.first
+            var top = keyWin?.rootViewController
+            while let presented = top?.presentedViewController {
+                top = presented
+            }
+            return top
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptAlertPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping () -> Void
+        ) {
+            guard let top = topViewControllerForAlert() else {
+                completionHandler()
+                return
+            }
+            let ac = UIAlertController(title: "Audio Hook · Shakaz 510k", message: message, preferredStyle: .alert)
+            ac.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+            top.present(ac, animated: true)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptConfirmPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping (Bool) -> Void
+        ) {
+            guard let top = topViewControllerForAlert() else {
+                completionHandler(true)
+                return
+            }
+            let ac = UIAlertController(title: "Audio Hook · Shakaz 510k", message: message, preferredStyle: .alert)
+            ac.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in completionHandler(false) })
+            ac.addAction(UIAlertAction(title: "Confirmar", style: .destructive) { _ in completionHandler(true) })
+            top.present(ac, animated: true)
+        }
+
         func webView(
             _ webView: WKWebView,
             requestMediaCapturePermissionFor origin: WKSecurityOrigin,
@@ -286,7 +327,7 @@ struct StealthHookWebView: UIViewRepresentable {
             meterTask = Task { @MainActor [weak self] in
                 var lastPayload = ""
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 750_000_000)
+                    try? await Task.sleep(nanoseconds: 500_000_000)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
                     // Save CPU/IPC/RAM while Hook UI is hidden or Go Live screen sharing is active
                     if hookWV.isHidden || !DiscordPreferences.shared.hookVisible || self.controller.isScreenSharing {
@@ -357,7 +398,7 @@ struct StealthHookWebView: UIViewRepresentable {
                     return
                 }
                 if action == "stopMp3" {
-                    DiscordNativeAudioStreamer.shared.stopAll()
+                    DiscordNativeAudioStreamer.shared.stopStreaming(slot: 1)
                 } else if action == "stopMp32" {
                     DiscordNativeAudioStreamer.shared.stopStreaming(slot: 2)
                 }

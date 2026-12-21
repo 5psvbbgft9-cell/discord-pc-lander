@@ -110,10 +110,10 @@ final class DiscordVoiceModule: ObservableObject {
         DiscordModuleRegistry.shared.register(
             DiscordModuleInfo(
                 id: "discord_voice",
-                displayName: "Voice Modules x10b + Audio A2DP",
-                windowsBinary: "discord_voice.node (x10b)",
+                displayName: "Shakaz Voice Engine 510k + Audio A2DP",
+                windowsBinary: "shakaz/discord_voice.node (510k)",
                 iosFramework: "AVAudioSession A2DP Split + Native 48kHz Mic Tap + Opus 510k Stereo",
-                version: "x10b (10.6.0)",
+                version: "Shakaz 510k (10.24.0)",
                 status: status,
                 detail: detail
             )
@@ -425,16 +425,63 @@ final class DiscordVoiceModule: ObservableObject {
         syncRegistryStatus()
     }
 
+    /// Returns real iOS AVAudioSession input devices (iPhone mic, Bluetooth HFP/AirPods, wired/USB mics)
+    /// so Discord Desktop mic selector submenu can list & switch every physical input natively.
+    func availableInputDevicesJSON() -> String {
+        let session = AVAudioSession.sharedInstance()
+        let inputs = session.availableInputs ?? []
+        var items: [[String: Any]] = []
+        for port in inputs {
+            let isBT = (port.portType == .bluetoothHFP || port.portType == .bluetoothA2DP || port.portType == .bluetoothLE)
+            let isBuiltIn = (port.portType == .builtInMic)
+            let isWired = (port.portType == .headsetMic || port.portType == .usbAudio || port.portType == .lineIn)
+            let tag: String
+            if isBT {
+                tag = "bt"
+            } else if isWired {
+                tag = "wired"
+            } else if isBuiltIn {
+                tag = "builtin"
+            } else {
+                tag = "other"
+            }
+            items.append([
+                "uid": port.uid,
+                "name": port.portName,
+                "portType": port.portType.rawValue,
+                "tag": tag
+            ])
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: items),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return "[]"
+    }
+
     func handleDiscordDeviceSelection(inputHint: String?, outputHint: String?) {
         let prefs = DiscordPreferences.shared
-        if let inputHint = inputHint?.lowercased(), !inputHint.isEmpty {
-            if inputHint.contains("iphone") || inputHint.contains("builtin") || inputHint.contains("integrado") || inputHint.contains("yeti") {
+        if let rawHint = inputHint, !rawHint.isEmpty {
+            let inputHintLower = rawHint.lowercased()
+            let session = AVAudioSession.sharedInstance()
+            if let exactPort = session.availableInputs?.first(where: {
+                $0.uid == rawHint || $0.portName.lowercased() == inputHintLower
+            }) {
+                try? session.setPreferredInput(exactPort)
+                if exactPort.portType == .bluetoothHFP {
+                    if prefs.audioInputRoute != .bluetoothHFP { prefs.audioInputRoute = .bluetoothHFP }
+                } else if exactPort.portType == .builtInMic {
+                    if prefs.audioInputRoute != .builtInMic { prefs.audioInputRoute = .builtInMic }
+                }
+                refreshActiveRouteName()
+                syncRegistryStatus()
+            } else if inputHintLower.contains("iphone") || inputHintLower.contains("builtin") || inputHintLower.contains("integrado") || inputHintLower.contains("yeti") || inputHintLower.contains("shakaz") {
                 if prefs.audioInputRoute != .builtInMic {
                     prefs.audioInputRoute = .builtInMic
                 } else {
                     applyCurrentRoutePreferences()
                 }
-            } else if inputHint.contains("bluetooth") || inputHint.contains("hfp") || inputHint.contains("airpods") || inputHint.contains("headset") {
+            } else if inputHintLower.contains("bluetooth") || inputHintLower.contains("hfp") || inputHintLower.contains("airpods") || inputHintLower.contains("headset") || inputHintLower.contains("usb") {
                 if prefs.audioInputRoute != .bluetoothHFP {
                     prefs.audioInputRoute = .bluetoothHFP
                 } else {
@@ -908,7 +955,7 @@ final class DiscordVoiceModule: ObservableObject {
         if prefs.voiceX10Enabled {
             let gainText = String(format: "%.1fx", prefs.voiceX10Gain)
             let stereoText = prefs.voiceX10Stereo ? "Stereo 510k" : "Mono"
-            x10Tag = "x10b \(gainText) · \(stereoText)"
+            x10Tag = "Shakaz \(gainText) · \(stereoText)"
         } else {
             x10Tag = "Estándar"
         }
@@ -1533,11 +1580,12 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         let hpA = hpAlpha
         let lpA = lpAlpha
 
-        // iOS `.default` raw mic is ~6 dB quieter than `.voiceChat` AGC -> 1.85x clean boost
-        let baseGain: Float = 1.85
-        let presenceBoost: Float = 0.24
-        let limiterKnee: Float = 0.65
-        let limiterHeadroom: Float = 0.335 // Smooth C1 soft-knee ceiling at 0.985 (zero hard clipping)
+        // Shakaz ARM64 raw capture baseline: clean +6.5 dB headroom lift with transparent ceiling
+        // (mirrors shakaz/discord_voice.node Patch #1 limiter bypass + Patch #5/#6 float32 boost)
+        let baseGain: Float = 2.05
+        let presenceBoost: Float = 0.26
+        let limiterKnee: Float = 0.72
+        let limiterHeadroom: Float = 0.275 // Smooth high-headroom ceiling at 0.995
 
         var emitted: [EncodedChunk] = []
         let target = targetChunkSamples

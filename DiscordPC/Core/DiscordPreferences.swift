@@ -794,7 +794,7 @@ final class DiscordPreferences: ObservableObject {
         self.rpcEnabled = defaults.object(forKey: Keys.rpcEnabled) as? Bool ?? false
         self.rpcAppName = defaults.string(forKey: Keys.rpcAppName) ?? "Discord PC"
         self.rpcDetails = defaults.string(forKey: Keys.rpcDetails) ?? "Equibop iOS Port · Windows Client"
-        self.rpcState = defaults.string(forKey: Keys.rpcState) ?? "En línea · Rust + Voice x10b"
+        self.rpcState = defaults.string(forKey: Keys.rpcState) ?? "En línea · Rust + Shakaz 510k"
 
         let savedActivityRaw = defaults.object(forKey: Keys.rpcActivityType) as? Int ?? RPCActivityType.playing.rawValue
         self.rpcActivityType = RPCActivityType(rawValue: savedActivityRaw) ?? .playing
@@ -808,11 +808,13 @@ final class DiscordPreferences: ObservableObject {
             "bypassProcessing": voiceX10BypassProcessing,
             "overdrive": voiceX10Overdrive,
             "bitrateKbps": 510,
-            "moduleName": "あくびしたモジュール x10b"
+            "baseBitratePerChKbps": 192,
+            "engineProfile": "shakaz",
+            "moduleName": "Shakaz Voice Engine 510k"
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8) else {
-            return "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":false,\"bitrateKbps\":510}"
+            return "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":false,\"bitrateKbps\":510,\"baseBitratePerChKbps\":192,\"engineProfile\":\"shakaz\",\"moduleName\":\"Shakaz Voice Engine 510k\"}"
         }
         return json
     }
@@ -873,7 +875,7 @@ final class DiscordPreferences: ObservableObject {
         rpcEnabled = false
         rpcAppName = "Discord PC"
         rpcDetails = "Equibop iOS Port · Windows Client"
-        rpcState = "En línea · Rust + Voice x10b"
+        rpcState = "En línea · Rust + Shakaz 510k"
         rpcActivityType = .playing
     }
 }

@@ -114,7 +114,7 @@ struct ControlCenterSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                // MARK: Header v10.23 Pro + Anti-Crash VC Switch
+                // MARK: Header v10.24 Pro + Anti-Crash VC Switch
                 Section {
                     HStack(spacing: 12) {
                         ZStack {
@@ -131,7 +131,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.23 Pro")
+                                Text("v10.24 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -156,7 +156,7 @@ struct ControlCenterSheet: View {
                     .padding(.vertical, 2)
 
                     HStack {
-                        Text("Motor ARM64 Rust + Voice x10b")
+                        Text("Motor ARM64 Rust + Shakaz 510k")
                             .font(.caption)
                             .foregroundColor(.white.opacity(0.8))
                         Spacer()
@@ -623,7 +623,7 @@ struct ControlCenterSheet: View {
                 }
                 .listRowBackground(discordSurface)
 
-                // MARK: Voice Modules x10b (Sin Límites) & Audio Hook DSP
+                // MARK: Shakaz Voice Engine 510k (Sin Límites) & Audio Hook DSP
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -701,7 +701,7 @@ struct ControlCenterSheet: View {
                     Toggle(isOn: $preferences.voiceX10Enabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text("Voice Modules x10b")
+                                Text("Shakaz Voice Engine 510k")
                                     .fontWeight(.semibold)
                                 Text("SIN LÍMITES")
                                     .font(.system(size: 9, weight: .heavy, design: .monospaced))
@@ -712,7 +712,7 @@ struct ControlCenterSheet: View {
                                         Capsule().fill(preferences.voiceX10Enabled ? discordGreen : Color.gray.opacity(0.5))
                                     )
                             }
-                            Text("Opus 510 kbps CBR Stereo + DTX OFF + captura raw (no prende módulos del Hook)")
+                            Text("Shakaz ARM64: Opus 192k/ch → 510 kbps Stereo fijo + bypass limitador/AGC")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -722,7 +722,7 @@ struct ControlCenterSheet: View {
                     if preferences.voiceX10Enabled {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Text("Ganancia x10b (1x – 10x)")
+                                Text("Ganancia Shakaz (1x – 10x)")
                                     .font(.subheadline)
                                     .fontWeight(.semibold)
                                 Spacer()
@@ -763,7 +763,7 @@ struct ControlCenterSheet: View {
                         Toggle("Sin AGC / Sin Limitador (Bypass AEC / NS / AGC)", isOn: $preferences.voiceX10BypassProcessing)
                             .tint(discordBlurple)
 
-                        Toggle("Overdrive x10b", isOn: $preferences.voiceX10Overdrive)
+                        Toggle("Overdrive Shakaz", isOn: $preferences.voiceX10Overdrive)
                             .tint(discordBlurple)
                     }
 
@@ -947,9 +947,9 @@ struct ControlCenterSheet: View {
                     }
                     .padding(.vertical, 2)
                 } header: {
-                    Text("Voice Modules x10b & Audio Bluetooth Hi-Fi")
+                    Text("Shakaz 510k & Audio Bluetooth Hi-Fi")
                 } footer: {
-                    Text("Voice Modules x10b real (Opus 510 kbps CBR Stereo, DTX OFF, captura raw) sin activar botones del Hook + enrutamiento A2DP Stereo para escuchar por audífonos Bluetooth usando el micrófono del iPhone.")
+                    Text("Shakaz 510k nativo ARM64 (6 parches de shakaz/discord_voice.node + VideoToolbox/AVFoundation) + enrutamiento A2DP Stereo para escuchar por audífonos Bluetooth usando el micrófono del iPhone.")
                 }
                 .listRowBackground(discordSurface)
 
@@ -1200,7 +1200,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v10.23 Pro")
+                    Text("Discord PC by lander v10.24 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

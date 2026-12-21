@@ -86,7 +86,7 @@ enum DesktopIdentityScripts {
                 bypassProcessing: true,
                 overdrive: false,
                 bitrateKbps: 510,
-                moduleName: "あくびしたモジュール x10b"
+                moduleName: "Shakaz Voice Engine 510k"
             }, \##(safeVoiceX10));
             window.__landerVoiceX10Config = VOICE_X10_CONFIG;
 
@@ -579,7 +579,8 @@ enum DesktopIdentityScripts {
                                 }
                             };
                         });
-                        // Guarantee Discord always sees "Micrófono (Yeti X)" even when WebKit hides devices before origGetUserMedia
+                        // Guarantee Discord always sees "Micrófono (Yeti X)" + ALL real iOS physical microphones
+                        // (iPhone built-in, AirPods/Bluetooth HFP, USB/Wired mics, & Shakaz Virtual Stereo)
                         if (!hasAudioInput) {
                             mapped.unshift({
                                 deviceId: "default",
@@ -596,6 +597,41 @@ enum DesktopIdentityScripts {
                                 }
                             });
                         }
+                        try {
+                            const existingIds = new Set(mapped.filter((d) => d && d.kind === "audioinput").map((d) => String(d.deviceId || "")));
+                            const existingLabels = new Set(mapped.filter((d) => d && d.kind === "audioinput").map((d) => String(d.label || "").toLowerCase()));
+                            const nativeInputs = Array.isArray(window.__landerNativeInputs) ? window.__landerNativeInputs : [];
+                            for (const ni of nativeInputs) {
+                                if (!ni || !ni.name) continue;
+                                const uid = "lander-ios-" + String(ni.uid || ni.name);
+                                const lbl = ni.tag === "bt"
+                                    ? (ni.name + " (Bluetooth HFP)")
+                                    : (ni.tag === "builtin" ? (ni.name + " (iPhone)") : String(ni.name));
+                                if (existingIds.has(uid) || existingLabels.has(lbl.toLowerCase())) continue;
+                                existingIds.add(uid);
+                                existingLabels.add(lbl.toLowerCase());
+                                mapped.push({
+                                    deviceId: uid,
+                                    groupId: "lander-ios-inputs",
+                                    kind: "audioinput",
+                                    label: lbl,
+                                    toJSON() {
+                                        return { deviceId: this.deviceId, groupId: this.groupId, kind: this.kind, label: this.label };
+                                    }
+                                });
+                            }
+                            if (!existingIds.has("lander-shakaz-stereo")) {
+                                mapped.push({
+                                    deviceId: "lander-shakaz-stereo",
+                                    groupId: "lander-yeti-x",
+                                    kind: "audioinput",
+                                    label: "Shakaz 510k Stereo (Hook DSP)",
+                                    toJSON() {
+                                        return { deviceId: this.deviceId, groupId: this.groupId, kind: this.kind, label: this.label };
+                                    }
+                                });
+                            }
+                        } catch (_) {}
                         return mapped;
                     };
                 }
@@ -1251,6 +1287,10 @@ enum DesktopIdentityScripts {
                     } else if (t === "AUDIO_SET_SELF_MUTE") {
                         if (typeof action.mute === "boolean") {
                             window.__yexSelfMuted = action.mute;
+                            window.__landerDiscordSelfMuted = action.mute;
+                            if (typeof window.__landerOnDiscordSelfMute === "function") {
+                                try { window.__landerOnDiscordSelfMute(action.mute); } catch (_) {}
+                            }
                             notifyHookTxGate();
                         }
                     } else if (t === "AUDIO_SET_SELF_DEAF") {
@@ -1263,7 +1303,12 @@ enum DesktopIdentityScripts {
                             setTimeout(() => {
                                 try {
                                     if (typeof cachedMediaEngineStore.isSelfMute === "function") {
-                                        window.__yexSelfMuted = Boolean(cachedMediaEngineStore.isSelfMute());
+                                        const sm = Boolean(cachedMediaEngineStore.isSelfMute());
+                                        window.__yexSelfMuted = sm;
+                                        window.__landerDiscordSelfMuted = sm;
+                                        if (typeof window.__landerOnDiscordSelfMute === "function") {
+                                            try { window.__landerOnDiscordSelfMute(sm); } catch (_) {}
+                                        }
                                     }
                                     if (typeof cachedMediaEngineStore.isSelfDeaf === "function") {
                                         window.__yexSelfDeaf = Boolean(cachedMediaEngineStore.isSelfDeaf());
@@ -1384,14 +1429,27 @@ enum DesktopIdentityScripts {
                             if (!nativeMediaStoreWired && typeof obj.getInputVolume === "function" && typeof obj.addChangeListener === "function") {
                                 if (attachMediaEngineStoreListener(obj)) nativeMediaStoreWired = true;
                             }
-                            if (!nativeStreamPermsPatched && (typeof obj.canStreamHighQuality === "function" || typeof obj.canUseHighVideoUploadQuality === "function") && !obj.__landerGoLivePatched) {
+                            if ((typeof obj.canStreamHighQuality === "function" || typeof obj.canUseHighVideoUploadQuality === "function" || typeof obj.canStreamMidQuality === "function") && !obj.__landerGoLivePatched) {
                                 try {
                                     obj.__landerGoLivePatched = true;
                                     if (typeof obj.canStreamHighQuality === "function") obj.canStreamHighQuality = () => true;
                                     if (typeof obj.canStreamMidQuality === "function") obj.canStreamMidQuality = () => true;
                                     if (typeof obj.canUseHighVideoUploadQuality === "function") obj.canUseHighVideoUploadQuality = () => true;
+                                    if (typeof obj.canStreamSource === "function") obj.canStreamSource = () => true;
                                     nativeStreamPermsPatched = true;
                                     nativeGoLiveUnlocked = nativeUserStorePatched && nativeStreamPermsPatched;
+                                } catch (_) {}
+                            }
+                            // Unlock Discord Go Live stream quality presets (1080p60 / 1440p60 / Source 60fps) on WebKit!
+                            if (Array.isArray(obj.ApplicationStreamSettingRequirements) && !obj.__landerStreamReqPatched) {
+                                try {
+                                    obj.__landerStreamReqPatched = true;
+                                    for (const req of obj.ApplicationStreamSettingRequirements) {
+                                        if (req && typeof req === "object") {
+                                            delete req.userPremiumType;
+                                            delete req.guildPremiumTier;
+                                        }
+                                    }
                                 } catch (_) {}
                             }
                             if (!nativeUserStorePatched && typeof obj.getName === "function" && obj.getName() === "UserStore" && typeof obj.getCurrentUser === "function" && !obj.__landerUserPatched) {
@@ -1989,9 +2047,11 @@ enum DesktopIdentityScripts {
                 const bitrateKbps = Math.max(64, Math.min(510, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510))));
                 const bitrateBps = bitrateKbps * 1000;
                 const wantStereo = VOICE_X10_CONFIG.stereo !== false;
+                // Shakaz Patch #3 (192k/ch base) + Patch #4 (locked 510,000 bps TX ceiling, no drop)
                 const desiredParams = {
                     "useinbandfec": "1",
                     "usedtx": VOICE_X10_CONFIG.enabled ? "0" : "1",
+                    "cbr": VOICE_X10_CONFIG.enabled ? "1" : "0",
                     "stereo": wantStereo ? "1" : "0",
                     "sprop-stereo": wantStereo ? "1" : "0",
                     "maxaveragebitrate": String(bitrateBps),
@@ -2984,10 +3044,12 @@ enum DesktopIdentityScripts {
                         const repFps = (typeof rFps === "number" && rFps >= 10 && rFps <= 60) ? Math.round(rFps) : 30;
                         const rW = typeof vc.width === "number" ? vc.width : (vc.width && (vc.width.ideal || vc.width.max || vc.width.exact));
                         const rH = typeof vc.height === "number" ? vc.height : (vc.height && (vc.height.ideal || vc.height.max || vc.height.exact));
-                        const hCap = remoteVideoActiveNow ? 960 : 1600;
-                        let dLong = 1280;
-                        if ((typeof rW === "number" && rW >= 1400) || (typeof rH === "number" && rH >= 900)) {
-                            dLong = 1600;
+                        const hCap = remoteVideoActiveNow ? 1280 : 2560;
+                        let dLong = 1920;
+                        if ((typeof rW === "number" && rW >= 2000) || (typeof rH === "number" && rH >= 1200)) {
+                            dLong = 2560;
+                        } else if ((typeof rW === "number" && rW >= 1400) || (typeof rH === "number" && rH >= 900)) {
+                            dLong = 1920;
                         } else if ((typeof rW === "number" && rW >= 1000) || (typeof rH === "number" && rH >= 680)) {
                             dLong = 1280;
                         } else if (typeof rW === "number" && rW >= 320) {
@@ -2996,7 +3058,7 @@ enum DesktopIdentityScripts {
                             dLong = Math.round(isLandscape ? (rH * aspect) : rH);
                         }
                         const tLong = Math.max(720, Math.min(hCap, dLong));
-                        const capFps = remoteVideoActiveNow ? 10 : (repFps >= 45 ? 20 : (repFps >= 24 ? 15 : 12));
+                        const capFps = remoteVideoActiveNow ? 15 : (repFps >= 45 ? 30 : (repFps >= 24 ? 24 : 15));
                         return { tLong, hCap, repFps, capFps };
                     };
                     const initialTargets = computeGoLiveTargets(vCfg);
@@ -3076,6 +3138,12 @@ enum DesktopIdentityScripts {
                             displaySurface: "monitor",
                             cursor: "never"
                         });
+                        videoTrack.getCapabilities = () => ({
+                            width: { min: 320, max: 2560 },
+                            height: { min: 240, max: 1440 },
+                            frameRate: { min: 5, max: 60 },
+                            displaySurface: "monitor"
+                        });
                         videoTrack.applyConstraints = async function (nextC) {
                             try {
                                 const nextTargets = computeGoLiveTargets(nextC);
@@ -3097,7 +3165,7 @@ enum DesktopIdentityScripts {
                                     fps: nextTargets.capFps
                                 });
                                 if (window.__landerAllPCs && typeof window.__landerAllPCs.forEach === "function") {
-                                    const targetBps = nextTargets.tLong >= 1400 ? 4500000 : 3000000;
+                                    const targetBps = nextTargets.tLong >= 1800 ? 8000000 : (nextTargets.tLong >= 1400 ? 6000000 : 4000000);
                                     for (const pc of Array.from(window.__landerAllPCs)) {
                                         try {
                                             if (!pc || typeof pc.getSenders !== "function") continue;
@@ -3590,14 +3658,14 @@ enum DesktopIdentityScripts {
                 }
 
                 const moduleVersionsReport = () => Object.assign({}, MODULE_VERSIONS, {
-                    discord_voice: "x10b (1.0.9001)"
+                    discord_voice: "Shakaz 510k (1.0.9024)"
                 });
 
                 const vesktopBridge = wrapSafe({
                     app: wrapSafe({
                         relaunch: () => postNative(NATIVE_HANDLER, { type: "relaunch" }),
                         getVersion: () => "9.6.0",
-                        getGitHash: () => "equibop-ios-v9.6-x10b",
+                        getGitHash: () => "equibop-ios-v10.24-shakaz",
                         getModuleVersions: moduleVersionsReport,
                         isDevBuild: () => false,
                         setBadgeCount: (count) => sendBadge(Number(count || 0)),
@@ -3636,8 +3704,8 @@ enum DesktopIdentityScripts {
                         hasDAVE: () => true,
                         hasVoiceX10: () => Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled),
                         getVoiceX10Config: () => Object.assign({}, VOICE_X10_CONFIG),
-                        getModuleVersion: () => "x10b (1.0.9001)",
-                        engine: "Voice Modules x10b (あくびしたモジュール x10b) + Opus Stereo 510k + DAVE E2EE + Rust DSP"
+                        getModuleVersion: () => "Shakaz 510k (1.0.9024)",
+                        engine: "Shakaz Voice Engine 510k (shakaz/discord_voice.node ARM64) + Opus 192k/ch->510k Stereo + DAVE E2EE + VideoToolbox"
                     }),
                     screenShare: wrapSafe({
                         supported: () => true,
@@ -3950,6 +4018,83 @@ enum DesktopIdentityScripts {
                 if (suppressNextClick) return;
                 const target = e.target;
                 if (!target || !(target instanceof Element)) return;
+                // v10.24 TOUCH-TO-OPEN SUBMENU FIX:
+                // Discord desktop menus like "Dispositivo de entrada >" & "Perfil de entrada >" open their
+                // nested submenu on mouseenter/mouseover. On iOS touch, synthesize hover events on tap!
+                const menuItemEl = target.closest("[role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox']");
+                if (menuItemEl && menuItemEl.closest("[role='menu']")) {
+                    const hasSubmenu = menuItemEl.getAttribute("aria-haspopup") === "menu"
+                        || menuItemEl.hasAttribute("aria-expanded")
+                        || Boolean(menuItemEl.querySelector("[class*='caret_'], [class*='submenu'], svg path[d*='10.7'], svg[class*='icon_']"))
+                        || /dispositivo de entrada|dispositivo de salida|perfil de entrada|input device|output device|input profile/i.test(menuItemEl.textContent || "");
+                    if (hasSubmenu) {
+                        const touch = (e.changedTouches && e.changedTouches[0]) || null;
+                        const init = {
+                            bubbles: true,
+                            cancelable: true,
+                            view: window,
+                            clientX: touch ? touch.clientX : 0,
+                            clientY: touch ? touch.clientY : 0
+                        };
+                        try {
+                            menuItemEl.dispatchEvent(new PointerEvent("pointerover", { ...init, pointerType: "mouse" }));
+                            menuItemEl.dispatchEvent(new PointerEvent("pointerenter", { ...init, bubbles: false, pointerType: "mouse" }));
+                            menuItemEl.dispatchEvent(new MouseEvent("mouseover", init));
+                            menuItemEl.dispatchEvent(new MouseEvent("mouseenter", { ...init, bubbles: false }));
+                            menuItemEl.dispatchEvent(new MouseEvent("mousemove", init));
+                        } catch (_) {}
+                    }
+                    // Also handle selecting a microphone item inside the opened submenu!
+                    const txt = (menuItemEl.textContent || "").trim();
+                    if (txt && menuItemEl.getAttribute("role") === "menuitemradio") {
+                        const menuEl = menuItemEl.closest("[role='menu']");
+                        const menuId = (menuEl && (menuEl.id || menuEl.getAttribute("aria-label") || "")) || "";
+                        if (/input|entrada|mic|audio/i.test(menuId) || /yeti|iphone|bluetooth|hfp|airpods|shakaz|micrófono|microphone/i.test(txt)) {
+                            try {
+                                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.discordNative) {
+                                    window.webkit.messageHandlers.discordNative.postMessage({ type: "audioDeviceSelect", inputHint: txt });
+                                }
+                            } catch (_) {}
+                        }
+                    }
+                    return;
+                }
+                // v10.24 POPOUT VIEWPORT CLAMP: after tapping profile/menu trigger, ensure popout stays fully on-screen!
+                setTimeout(() => {
+                    try {
+                        const vh = (window.__landerVirtualHeight > 180) ? window.__landerVirtualHeight : (window.innerHeight || 600);
+                        const vw = (window.__landerVirtualWidth > 180) ? window.__landerVirtualWidth : (window.innerWidth || 1000);
+                        const layers = document.querySelectorAll("#app-mount [class*='layerContainer_'] > [class*='layer_']");
+                        for (const ly of layers) {
+                            const pop = ly.querySelector("[class*='accountProfilePopoutWrapper_'], [class*='userProfileOuter_'], [class*='userPopoutOuter_'], [role='menu'], [role='dialog']");
+                            if (!pop) continue;
+                            const r = ly.getBoundingClientRect();
+                            if (!r || r.height < 40) continue;
+                            if (r.height > vh - 16) {
+                                pop.style.maxHeight = Math.max(200, Math.floor(vh - 16)) + "px";
+                                pop.style.overflowY = "auto";
+                                pop.style.webkitOverflowScrolling = "touch";
+                                ly.style.top = "8px";
+                                ly.style.bottom = "auto";
+                            } else if (r.bottom > vh - 8) {
+                                const curTop = parseFloat(getComputedStyle(ly).top);
+                                const shift = r.bottom - (vh - 8);
+                                if (Number.isFinite(curTop)) {
+                                    ly.style.top = Math.max(8, Math.round(curTop - shift)) + "px";
+                                    ly.style.bottom = "auto";
+                                } else {
+                                    ly.style.bottom = "8px";
+                                }
+                            }
+                            if (r.right > vw - 8) {
+                                const curLeft = parseFloat(getComputedStyle(ly).left);
+                                if (Number.isFinite(curLeft)) {
+                                    ly.style.left = Math.max(8, Math.round(curLeft - (r.right - (vw - 8)))) + "px";
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                }, 80);
                 if (target.closest("[class*='buttonContainer_'], [class*='buttons_'], [role='menu'], [role='dialog']")) {
                     return;
                 }
@@ -4875,7 +5020,6 @@ enum DesktopIdentityScripts {
                     "#app-mount [class*='notAppAsidePanel_'] > [class*='app_'],",
                     "#app-mount [class*='layers_'],",
                     "#app-mount [class*='layers_'] > [class*='layer_'],",
-                    "#app-mount [class*='layers_'] > [class*='layer_'] > div,",
                     "#app-mount [class*='bg_'],",
                     "#app-mount [class*='errorPage_'],",
                     "#app-mount [class*='splashBackground_'],",
@@ -4887,6 +5031,22 @@ enum DesktopIdentityScripts {
                     "  min-height: 100% !important;",
                     "  max-width: none !important;",
                     "  max-height: none !important;",
+                    "}",
+                    "/* v10.24 Profile Popout & User Settings Zoom/Scroll Fix (never clip on landscape iPhone!) */",
+                    "#app-mount [class*='accountProfilePopoutWrapper_'],",
+                    "#app-mount [class*='userProfileOuter_'],",
+                    "#app-mount [class*='userPopoutOuter_'],",
+                    "#app-mount [class*='layerContainer_'] [role='menu'],",
+                    "#app-mount [class*='layerContainer_'] [role='dialog'] {",
+                    "  max-height: calc(var(--lander-vh, 100vh) - 16px) !important;",
+                    "  overflow-y: auto !important;",
+                    "  -webkit-overflow-scrolling: touch !important;",
+                    "}",
+                    "#app-mount [class*='standardSidebarView_'] [class*='sidebarRegionScroller_'],",
+                    "#app-mount [class*='standardSidebarView_'] [class*='contentRegionScroller_'] {",
+                    "  max-height: var(--lander-vh, 100vh) !important;",
+                    "  overflow-y: auto !important;",
+                    "  -webkit-overflow-scrolling: touch !important;",
                     "}",
                     "html.lander-hi-res #app-mount [class*='layers_'],",
                     "html.lander-hi-res #app-mount [class*='layer_'],",

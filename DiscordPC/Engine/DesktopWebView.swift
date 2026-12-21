@@ -947,13 +947,13 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let screenShortPt = min(Double(viewWidth), Double(viewHeight))
         let screenAreaPt2 = screenLongPt * screenShortPt
 
-        // v10.23 TRUE HIGH RESOLUTIONS (1080p / 2K / 3K / 4K ALWAYS APPLY!) + ULTRA-LOW VRAM SURFACE:
-        // Previously maxVirtualArea = 1_180_000 clamped 1080p, 2K, 3K, AND 4K all to ~1598px so pressing
-        // those buttons appeared to do NOTHING! Now virtual resolution ALWAYS honors up to 4K (3840px)
-        // while VRAM safety is enforced via the compact physical backing store + CSS layer-flattening!
-        maxVirtualWidth = 3840.0
-        maxVirtualHeight = 2400.0
-        maxVirtualArea = 7_500_000.0
+        // v10.24 TRUE UNCAPPED 1080p / 2K / 3K / 4K / 5K + ZERO-RESTART CONSTANT GPU SURFACE:
+        // Virtual monitor width ALWAYS honors the user's full chosen resolution up to 5K (5120px)
+        // while keeping WKWebView physical bounds CONSTANT so switching 1080p->3K or 4K->5K NEVER
+        // triggers double GPU tile allocation or iOS Jetsam restarts on 4 GB iPhones!
+        maxVirtualWidth = 5120.0
+        maxVirtualHeight = 3200.0
+        maxVirtualArea = 14_500_000.0
 
         if ramGB <= 4.5 {
             // 4 GB iPhones (iPhone 11/XR/12/SE): 1:1 screen surface (~371K pt² = ~6 MB), stepping down
@@ -1021,19 +1021,15 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             bw = max(minDimPt, round(virtualW))
             bh = max(minDimPt, round(virtualH))
         } else {
-            // Lock physical backing size cleanly to aspect ratio & VRAM-safe maxPhysArea.
-            // On 4 GB iPhones at 2K/3K/4K, tighten physical backing area slightly (~0.76x-0.86x)
-            // so GPU tile VRAM stays well below iOS Jetsam even at full 3840px desktop width!
-            let hiResPhysFactor: Double
-            if ramGB <= 4.5 && virtualW >= 2400.0 {
-                hiResPhysFactor = 0.76
-            } else if ramGB <= 4.5 && virtualW >= 1800.0 {
-                hiResPhysFactor = 0.88
-            } else {
-                hiResPhysFactor = 1.0
-            }
-            let effectivePhysArea = max(180_000.0, maxPhysArea * hiResPhysFactor)
-            let aspect = max(0.25, min(4.0, virtualW / max(virtualH, 1.0)))
+            // v10.24 ZERO-RESTART CONSTANT PHYSICAL SURFACE:
+            // Keep WKWebView backing bounds FIXED to the physical screen aspect surface across ALL
+            // high resolutions (1080p / 2K / 3K / 4K / 5K). Switching 1080p->3K or 4K->5K changes
+            // ONLY cssScale & virtualW/virtualH in-place — ZERO WKWebView.bounds reallocation,
+            // ZERO GPU double-buffering VRAM spike, ZERO Jetsam restarts on 4 GB iPhone 11!
+            let fixedFactor: Double = (ramGB <= 4.5) ? 0.84 : 1.0
+            let effectivePhysArea = max(180_000.0, maxPhysArea * fixedFactor)
+            let screenAspect = max(0.25, min(4.0, Double(viewWidth) / max(Double(viewHeight), 1.0)))
+            let aspect = isUniformZoom ? screenAspect : max(0.25, min(4.0, virtualW / max(virtualH, 1.0)))
             var physW = sqrt(effectivePhysArea * aspect)
             var physH = physW / aspect
             if physW > effectiveMaxPhysW {
@@ -1047,7 +1043,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             bw = max(minDimPt, round(physW))
             bh = max(minDimPt, round(physH))
             let k = min(bw / max(virtualW, 1.0), bh / max(virtualH, 1.0))
-            cssScale = (k < 0.995) ? max(0.12, k) : 1.0
+            cssScale = (k < 0.995) ? max(0.08, k) : 1.0
         }
 
         let scaleX = CGFloat(Double(viewWidth) / bw)
@@ -1087,6 +1083,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
 
         if force || zoomChanged || widthChanged || heightChanged {
+            if zoomChanged && virtualW >= 2500.0 {
+                webView.evaluateJavaScript("try{if(window.__landerHookBridge&&window.__landerHookBridge.relieveMemory)window.__landerHookBridge.relieveMemory();}catch(_){}", completionHandler: nil)
+            }
             let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
                 cssZoom: cssScale,
                 virtualWidth: virtualW,
@@ -1708,8 +1707,8 @@ struct DesktopWebView: UIViewRepresentable {
             // 720p -> 960px / 1080p & Source -> 1152px @ 8-10 FPS, JPEG 0.68 (crisp text + tiny RAM),
             // gracefully dropping to 720px @ 5 FPS (JPEG 0.54) on dual-stream or memory pressure,
             // and pausing 2s on didReceiveMemoryWarning so iOS Jetsam NEVER kills WebContent!
-            screenShareTargetWidth = max(720, min(1600, width))
-            let clampedFps = max(8, min(20, fps))
+            screenShareTargetWidth = max(720, min(2560, width))
+            let clampedFps = max(8, min(30, fps))
             screenShareFrameIntervalNs = UInt64(1_000_000_000 / clampedFps)
             screenShareAwaitingAck = false
             screenShareLastPushAt = 0
@@ -2036,10 +2035,10 @@ struct DesktopWebView: UIViewRepresentable {
             case "screenShareUpdate":
                 if let sessionId = body["sessionId"] as? String, sessionId == activeScreenShareSessionId {
                     if let width = (body["width"] as? NSNumber)?.intValue {
-                        screenShareTargetWidth = max(720, min(1600, width))
+                        screenShareTargetWidth = max(720, min(2560, width))
                     }
                     if let fps = (body["fps"] as? NSNumber)?.intValue {
-                        let clampedFps = max(8, min(20, fps))
+                        let clampedFps = max(8, min(30, fps))
                         screenShareFrameIntervalNs = UInt64(1_000_000_000 / clampedFps)
                     }
                 }
@@ -2397,6 +2396,8 @@ struct DesktopWebView: UIViewRepresentable {
             controller.isLoading = false
             controller.applyZoom()
             controller.pushAudioRouteUpdate(switchLiveMic: false)
+            let nativeInputsJSON = DiscordVoiceModule.shared.availableInputDevicesJSON()
+            webView.evaluateJavaScript("try{window.__landerNativeInputs=" + nativeInputsJSON + ";if(window.__landerRefreshNativeInputs)window.__landerRefreshNativeInputs();}catch(_){}", completionHandler: nil)
             controller.pushVoiceX10Update()
             controller.pushRemoteVoiceBoostUpdate()
             controller.pushHookVisibilityUpdate()
