@@ -3541,6 +3541,7 @@ var wS={amt:0,mono:0};
 var wPct=document.getElementById('w-pct'),wIn=document.getElementById('w-in'),wFr=document.getElementById('w-fr');
 var wBars=eW.querySelectorAll('.pvb');
 function updW(skipSync){
+if(window.__landerHookUIMode==='stealth-ui')return;
 wS.amt=Math.max(0,Math.min(100,wS.amt));var p=wS.amt/100;
 wPct.textContent=Math.round(wS.amt)+'%';
 wIn.style.transform='translateX(-50%) rotate('+(-135+p*270)+'deg)';
@@ -3577,6 +3578,7 @@ updW(true);
 var qS={ms:0,route:'L+R'};
 var qVl=document.getElementById('qh-vl'),qIn=document.getElementById('qh-in');
 function applyQH(skipSync){
+if(window.__landerHookUIMode==='stealth-ui')return;
 if(typeof P!=='undefined'){P.micQuickHaas=Math.round((Number(qS.ms)||0)*100)/100;P._qhRoute=String(qS.route||'L+R');}
 if(!skipSync&&window.__landerScheduleStealthSync)window.__landerScheduleStealthSync();
 var fx=window.BienNodes&&window.BienNodes.micStereoFX;if(!fx)return;
@@ -3612,9 +3614,9 @@ updQ(true);
 var pS={iL:0,iR:0,sw:0,m:0,cL:1,cCR:0,cR:1,oL:1,oCR:0,oR:1,panLaw:-6,lofi:0,link:1,dirty:0};
 function pnpSet(id,on){var el=document.getElementById(id);if(!el)return;if(on){el.classList.remove('off');el.classList.add('on');}else{el.classList.remove('on');el.classList.add('off');}}
 function pnpRefresh(){pnpSet('pnp-iL',!!pS.iL);pnpSet('pnp-iR',!!pS.iR);pnpSet('pnp-sw',!!pS.sw);pnpSet('pnp-cL',!!pS.cL);pnpSet('pnp-cLR',!!pS.cCR);pnpSet('pnp-cR',!!pS.cR);pnpSet('pnp-m',!!pS.m);pnpSet('pnp-lofi',!!pS.lofi);pnpSet('pnp-link',!!pS.link);pnpSet('pnp-oL',!!pS.oL);pnpSet('pnp-oLR',!!pS.oCR);pnpSet('pnp-oR',!!pS.oR);pnpSet('pnp-6',pS.panLaw===-6);pnpSet('pnp-3',pS.panLaw===-3);pnpSet('pnp-0',pS.panLaw===0);}
-function updPnp(skipSync){if(typeof P!=='undefined'){P._pnpJson=pS.dirty?JSON.stringify(pS):'';}if(!skipSync&&window.__landerScheduleStealthSync)window.__landerScheduleStealthSync();var n=window.PaniNodes;if(!n||!n.router)return;var r=n.router,pl=pS.panLaw===-6?0.5:(pS.panLaw===-3?0.7071:1),inL=!!(pS.cL||pS.cCR),inR=!!(pS.cR||pS.cCR);if(!inL&&!inR){inL=true;inR=true;}var outL=!!(pS.oL||pS.oCR),outR=!!(pS.oR||pS.oCR);if(!outL&&!outR){outL=true;outR=true;}var aL=inL?(pS.iL?-1:1):0,aR=inR?(pS.iR?-1:1):0,mLL=0,mRL=0,mLR=0,mRR=0,forceM=!!(pS.m||window.__yexWiderMono||(typeof P!=='undefined'&&P.outputRouting==='Mono'));if(pS.cCR||forceM){var s1=inL?1:0,s2=inR?1:0,ns=(s1&&s2)?pl:1;mLL=s1*ns;mRL=s2*ns;mLR=s1*ns;mRR=s2*ns;if(pS.iL){mLL=-mLL;mRL=-mRL;}if(pS.iR){mLR=-mLR;mRR=-mRR;}if(pS.sw){var w1=mLL,w2=mRL;mLL=mLR;mRL=mRR;mLR=w1;mRR=w2;}}else{if(inL&&!inR){if(outL&&!outR){mLL=aL;}else if(!outL&&outR){mLR=aL;}else{mLL=aL;mLR=aL;}}else if(!inL&&inR){if(outL&&!outR){mRL=aR;}else if(!outL&&outR){mRR=aR;}else{mRL=aR;mRR=aR;}}else{mLL=aL;mRL=0;mLR=0;mRR=aR;if(pS.sw){var t1=mLL,t2=mRL;mLL=mLR;mRL=mRR;mLR=t1;mRR=t2;}}}if(pS.oCR&&!forceM){if(Math.abs((mLL+mRL)+(mLR+mRR))<0.01){mLL=pl;mRL=pl;mLR=pl;mRR=pl;}else{var sL=(mLL+mLR)*pl,sR=(mRL+mRR)*pl;mLL=sL;mRL=sR;mLR=sL;mRR=sR;}}else if(!pS.oCR){if(!outL){mLL=0;mRL=0;}if(!outR){mLR=0;mRR=0;}}if(Math.abs(mLL+mRL)<0.01&&Math.abs(mLR+mRR)<0.01){mLL=outL?1:0;mRR=outR?1:0;}window.__yexPnpSolo=(Math.abs(mLL)+Math.abs(mRL)<0.01)!==(Math.abs(mLR)+Math.abs(mRR)<0.01);var t0=(typeof C!=='undefined'&&C.engineCtx)?C.engineCtx.currentTime:0,sg=function(gn,v){try{gn.gain.cancelScheduledValues(t0);}catch(_){}gn.gain.value=v;};sg(r.gLL,mLL);sg(r.gRL,mRL);sg(r.gLR,mLR);sg(r.gRR,mRR);if(n.lofiFilter)n.lofiFilter.frequency.value=pS.lofi?2800:20000;if(window.__yexSyncAO)window.__yexSyncAO();}function pnpTog(id,key){var el=document.getElementById(id);if(!el)return;var busy=0;function h(e){if(e&&e.cancelable)e.preventDefault();if(busy)return;busy=1;setTimeout(function(){busy=0;},180);if(window.__yexSetCounter&&typeof P!=='undefined'&&P.counterMode!=='OFF')window.__yexSetCounter('OFF',true);pS[key]=pS[key]?0:1;pS.dirty=1;pnpRefresh();updPnp();}el.addEventListener('click',h);el.addEventListener('touchend',h,{passive:false});}function pnpRad(id,key,val){var el=document.getElementById(id);if(!el)return;var busy=0;function h(e){if(e&&e.cancelable)e.preventDefault();if(busy)return;busy=1;setTimeout(function(){busy=0;},180);if(window.__yexSetCounter&&typeof P!=='undefined'&&P.counterMode!=='OFF')window.__yexSetCounter('OFF',true);pS[key]=val;pS.dirty=1;pnpRefresh();updPnp();}el.addEventListener('click',h);el.addEventListener('touchend',h,{passive:false});}pnpTog('pnp-iL','iL');pnpTog('pnp-iR','iR');pnpTog('pnp-sw','sw');pnpTog('pnp-cL','cL');pnpTog('pnp-cLR','cCR');pnpTog('pnp-cR','cR');pnpTog('pnp-m','m');pnpTog('pnp-lofi','lofi');pnpTog('pnp-link','link');pnpTog('pnp-oL','oL');pnpTog('pnp-oLR','oCR');pnpTog('pnp-oR','oR');pnpRad('pnp-6','panLaw',-6);pnpRad('pnp-3','panLaw',-3);pnpRad('pnp-0','panLaw',0);document.getElementById('pnp-cls').onclick=function(){eP.classList.remove('on');setWinState('pnp',false);};pnpRefresh();var polS={mode:'off'};function updPol(skipSync){var m=polS.mode;if(typeof P!=='undefined'){P._polMode=String(m||'off');}if((m==='l'||m==='r')&&(typeof P!=='undefined'&&P.outputRouting==='Mono')){P.outputRouting='Stereo';var os=document.getElementById('outputRouting');if(os)os.value='Stereo';if(typeof C!=='undefined'&&window.BienNodes&&window.BienNodes.outRouter)C.applyOutputRouting('Stereo',window.BienNodes.outRouter);}if(!skipSync&&window.__landerScheduleStealthSync)window.__landerScheduleStealthSync();var gl=1,gr=1;if(m==='l'){gl=-1;}else if(m==='r'){gr=-1;}else if(m==='lr'){gl=-1;gr=-1;}var pn=window.PaniNodes&&window.PaniNodes.polarityNode;if(pn&&pn.port)pn.port.postMessage({gL:gl,gR:gr});ePol.querySelectorAll('.pbtn').forEach(function(b){var em=b.getAttribute('data-mode');if(em===m)b.classList.add('sel');else b.classList.remove('sel');});ePol.querySelectorAll('.pled').forEach(function(l){var el=l.getAttribute('data-led');if(el===m)l.classList.add('on');else l.classList.remove('on');});}ePol.querySelectorAll('.pbtn').forEach(function(b){var busy=0;function h(e){if(e&&e.cancelable)e.preventDefault();if(busy)return;busy=1;setTimeout(function(){busy=0;},180);if(window.__yexSetCounter&&typeof P!=='undefined'&&P.counterMode!=='OFF')window.__yexSetCounter('OFF',true);polS.mode=b.getAttribute('data-mode');updPol();}b.addEventListener('click',h);b.addEventListener('touchend',h,{passive:false});});document.getElementById('pol-cls').onclick=function(){ePol.classList.remove('on');setWinState('polarity',false);};updPol(true);
-window.__yexSyncVstUIFromP=function(){try{if(typeof P!=='object'||!P)return;wS.amt=Math.max(0,Math.min(100,Number(P.micWider)||0));wS.mono=P._widerMono?1:0;var wmBtn=document.getElementById('w-mono');if(wmBtn)wmBtn.classList.toggle('on',!!wS.mono);updW(true);qS.ms=Math.max(-8,Math.min(8,Number(P.micQuickHaas)||0));qS.route=String(P._qhRoute||'L+R');eQ.querySelectorAll('.rb').forEach(function(x){x.classList.toggle('on',x.getAttribute('data-r')===qS.route);});updQ(true);if(P._pnpJson){try{var parsed=JSON.parse(P._pnpJson);if(parsed&&typeof parsed==='object'){Object.assign(pS,parsed);}}catch(_){}}else{Object.assign(pS,{iL:0,iR:0,sw:0,m:0,cL:1,cCR:0,cR:1,oL:1,oCR:0,oR:1,panLaw:-6,lofi:0,link:1,dirty:0});}pnpRefresh();polS.mode=String(P._polMode||'off');updPol(true);}catch(_){}};
-window.__yexReapply=function(){try{updW(true);}catch(e){}try{applyQH(true);}catch(e){}try{if(pS.dirty)updPnp(true);}catch(e){}try{updPol(true);}catch(e){}};
+function updPnp(skipSync){if(window.__landerHookUIMode==='stealth-ui')return;if(typeof P!=='undefined'){P._pnpJson=pS.dirty?JSON.stringify(pS):'';}if(!skipSync&&window.__landerScheduleStealthSync)window.__landerScheduleStealthSync();var n=window.PaniNodes;if(!n||!n.router)return;var r=n.router,pl=pS.panLaw===-6?0.5:(pS.panLaw===-3?0.7071:1),inL=!!(pS.cL||pS.cCR),inR=!!(pS.cR||pS.cCR);if(!inL&&!inR){inL=true;inR=true;}var outL=!!(pS.oL||pS.oCR),outR=!!(pS.oR||pS.oCR);if(!outL&&!outR){outL=true;outR=true;}var aL=inL?(pS.iL?-1:1):0,aR=inR?(pS.iR?-1:1):0,mLL=0,mRL=0,mLR=0,mRR=0,forceM=!!(pS.m||window.__yexWiderMono||(typeof P!=='undefined'&&P.outputRouting==='Mono'));if(pS.cCR||forceM){var s1=inL?1:0,s2=inR?1:0,ns=(s1&&s2)?pl:1;mLL=s1*ns;mRL=s2*ns;mLR=s1*ns;mRR=s2*ns;if(pS.iL){mLL=-mLL;mRL=-mRL;}if(pS.iR){mLR=-mLR;mRR=-mRR;}if(pS.sw){var w1=mLL,w2=mRL;mLL=mLR;mRL=mRR;mLR=w1;mRR=w2;}}else{if(inL&&!inR){if(outL&&!outR){mLL=aL;}else if(!outL&&outR){mLR=aL;}else{mLL=aL;mLR=aL;}}else if(!inL&&inR){if(outL&&!outR){mRL=aR;}else if(!outL&&outR){mRR=aR;}else{mRL=aR;mRR=aR;}}else{mLL=aL;mRL=0;mLR=0;mRR=aR;if(pS.sw){var t1=mLL,t2=mRL;mLL=mLR;mRL=mRR;mLR=t1;mRR=t2;}}}if(pS.oCR&&!forceM){if(Math.abs((mLL+mRL)+(mLR+mRR))<0.01){mLL=pl;mRL=pl;mLR=pl;mRR=pl;}else{var sL=(mLL+mLR)*pl,sR=(mRL+mRR)*pl;mLL=sL;mRL=sR;mLR=sL;mRR=sR;}}else if(!pS.oCR){if(!outL){mLL=0;mRL=0;}if(!outR){mLR=0;mRR=0;}}if(Math.abs(mLL+mRL)<0.01&&Math.abs(mLR+mRR)<0.01){mLL=outL?1:0;mRR=outR?1:0;}window.__yexPnpSolo=(Math.abs(mLL)+Math.abs(mRL)<0.01)!==(Math.abs(mLR)+Math.abs(mRR)<0.01);var t0=(typeof C!=='undefined'&&C.engineCtx)?C.engineCtx.currentTime:0,sg=function(gn,v){try{gn.gain.cancelScheduledValues(t0);}catch(_){}gn.gain.value=v;};sg(r.gLL,mLL);sg(r.gRL,mRL);sg(r.gLR,mLR);sg(r.gRR,mRR);if(n.lofiFilter)n.lofiFilter.frequency.value=pS.lofi?2800:20000;if(window.__yexSyncAO)window.__yexSyncAO();}function pnpTog(id,key){var el=document.getElementById(id);if(!el)return;var busy=0;function h(e){if(e&&e.cancelable)e.preventDefault();if(busy)return;busy=1;setTimeout(function(){busy=0;},180);if(window.__yexSetCounter&&typeof P!=='undefined'&&P.counterMode!=='OFF')window.__yexSetCounter('OFF',true);pS[key]=pS[key]?0:1;pS.dirty=1;pnpRefresh();updPnp();}el.addEventListener('click',h);el.addEventListener('touchend',h,{passive:false});}function pnpRad(id,key,val){var el=document.getElementById(id);if(!el)return;var busy=0;function h(e){if(e&&e.cancelable)e.preventDefault();if(busy)return;busy=1;setTimeout(function(){busy=0;},180);if(window.__yexSetCounter&&typeof P!=='undefined'&&P.counterMode!=='OFF')window.__yexSetCounter('OFF',true);pS[key]=val;pS.dirty=1;pnpRefresh();updPnp();}el.addEventListener('click',h);el.addEventListener('touchend',h,{passive:false});}pnpTog('pnp-iL','iL');pnpTog('pnp-iR','iR');pnpTog('pnp-sw','sw');pnpTog('pnp-cL','cL');pnpTog('pnp-cLR','cCR');pnpTog('pnp-cR','cR');pnpTog('pnp-m','m');pnpTog('pnp-lofi','lofi');pnpTog('pnp-link','link');pnpTog('pnp-oL','oL');pnpTog('pnp-oLR','oCR');pnpTog('pnp-oR','oR');pnpRad('pnp-6','panLaw',-6);pnpRad('pnp-3','panLaw',-3);pnpRad('pnp-0','panLaw',0);document.getElementById('pnp-cls').onclick=function(){eP.classList.remove('on');setWinState('pnp',false);};pnpRefresh();var polS={mode:'off'};function updPol(skipSync){if(window.__landerHookUIMode==='stealth-ui')return;var m=polS.mode;if(typeof P!=='undefined'){P._polMode=String(m||'off');}if((m==='l'||m==='r')&&(typeof P!=='undefined'&&P.outputRouting==='Mono')){P.outputRouting='Stereo';var os=document.getElementById('outputRouting');if(os)os.value='Stereo';if(typeof C!=='undefined'&&window.BienNodes&&window.BienNodes.outRouter)C.applyOutputRouting('Stereo',window.BienNodes.outRouter);}if(!skipSync&&window.__landerScheduleStealthSync)window.__landerScheduleStealthSync();var gl=1,gr=1;if(m==='l'){gl=-1;}else if(m==='r'){gr=-1;}else if(m==='lr'){gl=-1;gr=-1;}var pn=window.PaniNodes&&window.PaniNodes.polarityNode;if(pn&&pn.port)pn.port.postMessage({gL:gl,gR:gr});ePol.querySelectorAll('.pbtn').forEach(function(b){var em=b.getAttribute('data-mode');if(em===m)b.classList.add('sel');else b.classList.remove('sel');});ePol.querySelectorAll('.pled').forEach(function(l){var el=l.getAttribute('data-led');if(el===m)l.classList.add('on');else l.classList.remove('on');});}ePol.querySelectorAll('.pbtn').forEach(function(b){var busy=0;function h(e){if(e&&e.cancelable)e.preventDefault();if(busy)return;busy=1;setTimeout(function(){busy=0;},180);if(window.__yexSetCounter&&typeof P!=='undefined'&&P.counterMode!=='OFF')window.__yexSetCounter('OFF',true);polS.mode=b.getAttribute('data-mode');updPol();}b.addEventListener('click',h);b.addEventListener('touchend',h,{passive:false});});document.getElementById('pol-cls').onclick=function(){ePol.classList.remove('on');setWinState('polarity',false);};updPol(true);
+window.__yexSyncVstUIFromP=function(){try{if(window.__landerHookUIMode==='stealth-ui'){if(typeof window.__landerRefreshPanUI==='function')window.__landerRefreshPanUI();return;}if(typeof P!=='object'||!P)return;wS.amt=Math.max(0,Math.min(100,Number(P.micWider)||0));wS.mono=P._widerMono?1:0;var wmBtn=document.getElementById('w-mono');if(wmBtn)wmBtn.classList.toggle('on',!!wS.mono);updW(true);qS.ms=Math.max(-8,Math.min(8,Number(P.micQuickHaas)||0));qS.route=String(P._qhRoute||'L+R');eQ.querySelectorAll('.rb').forEach(function(x){x.classList.toggle('on',x.getAttribute('data-r')===qS.route);});updQ(true);if(P._pnpJson){try{var parsed=JSON.parse(P._pnpJson);if(parsed&&typeof parsed==='object'){Object.assign(pS,parsed);}}catch(_){}}else{Object.assign(pS,{iL:0,iR:0,sw:0,m:0,cL:1,cCR:0,cR:1,oL:1,oCR:0,oR:1,panLaw:-6,lofi:0,link:1,dirty:0});}pnpRefresh();polS.mode=String(P._polMode||'off');updPol(true);}catch(_){}};
+window.__yexReapply=function(){if(window.__landerHookUIMode==='stealth-ui'){try{if(typeof window.__landerRefreshPanUI==='function')window.__landerRefreshPanUI();}catch(_){}return;}try{updW(true);}catch(e){}try{applyQH(true);}catch(e){}try{if(pS.dirty)updPnp(true);}catch(e){}try{updPol(true);}catch(e){}};
 })();
 }else{
 window.__yexReapply=function(){
@@ -4848,35 +4850,34 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       // Hide ALL old crude plugin boxes cleanly so only the 9 exact v10.26 studio VSTs appear
       '#fpx-bar,#pv-wider,#quickhaas,#pnp,#polarity{display:none!important;pointer-events:none!important;}',
       '.lp-hint{font-size:9px;color:rgba(255,255,255,0.48);text-align:center;padding:2px 6px 6px;letter-spacing:.2px;}',
-      '.yx-chk-row.lp-pan-row{position:relative;cursor:pointer;}',
+      '.yx-chk-row.lp-pan-row{position:relative;cursor:pointer;display:flex;align-items:center;gap:6px;}',
+      '.yx-chk-row.lp-pan-row label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.lp-open-btn{flex-shrink:0;padding:3px 7px;border-radius:5px;border:1px solid rgba(56,189,248,0.38);background:rgba(14,165,233,0.14);color:#7dd3fc;font-size:9px;font-weight:800;letter-spacing:.3px;cursor:pointer;touch-action:manipulation;line-height:1.2;}',
+      '.lp-open-btn:active{background:rgba(56,189,248,0.34);color:#fff;}',
       // Floating Studio VST Window Shell
       '.lvst{position:fixed;display:none;z-index:99999999;user-select:none;-webkit-user-select:none;touch-action:none;box-sizing:border-box;}',
       '.lvst *{box-sizing:border-box;}',
       '.lvst.on{display:block;}',
       '.lvst-x{position:absolute;top:4px;right:4px;z-index:999!important;width:32px;height:32px;border-radius:6px;border:1px solid rgba(255,255,255,0.28);background:rgba(10,12,16,0.82);color:#f1f5f9;font-size:18px;font-weight:700;line-height:1;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0;touch-action:manipulation;}',
       '.lvst-x:active{background:#dc2626;color:#fff;}',
-      // Spot Editor (kept intact for 2-tap Paneos editing)
-      '#vst-spot-editor{top:62px;left:14px;width:338px;max-width:94vw;max-height:80vh;border-radius:10px;overflow:hidden;background:rgba(16,18,24,0.96);border:1.5px solid rgba(255,255,255,0.16);box-shadow:0 18px 48px rgba(0,0,0,.86);color:#eef2ff;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;}',
-      '#vst-spot-editor .lvst-hdr{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;background:linear-gradient(180deg,rgba(255,255,255,.07),rgba(255,255,255,.02));border-bottom:1px solid rgba(255,255,255,.1);cursor:move;}',
+      // Studio Spot Rack Launcher Bar (v10.32: opens REAL Studio VSTs, zero crude generic knobs)
+      '#vst-spot-editor{top:52px;left:12px;width:356px;max-width:95vw;border-radius:10px;overflow:hidden;background:linear-gradient(180deg,rgba(22,26,35,0.97),rgba(13,16,23,0.97));border:1.5px solid rgba(56,189,248,0.32);box-shadow:0 16px 40px rgba(0,0,0,.85);color:#eef2ff;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;}',
+      '#vst-spot-editor .lvst-hdr{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;background:linear-gradient(180deg,rgba(56,189,248,.14),rgba(255,255,255,.02));border-bottom:1px solid rgba(255,255,255,.1);cursor:move;}',
       '#vst-spot-editor .lvst-cls{background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.22);color:#f1f5f9;width:30px;height:30px;border-radius:6px;font-size:17px;font-weight:700;cursor:pointer;touch-action:manipulation;display:flex;align-items:center;justify-content:center;padding:0;}',
-      '#vst-spot-editor .se-body{padding:8px 10px 10px;max-height:calc(80vh - 42px);overflow-y:auto;-webkit-overflow-scrolling:touch;touch-action:pan-y;}',
-      '.ed-card{background:rgba(255,255,255,0.035);border:1px solid rgba(255,255,255,0.09);border-radius:8px;padding:7px 8px;margin-bottom:7px;}',
-      '.ed-ch{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;}',
-      '.ed-ct{font-size:10.5px;font-weight:800;color:#e2e8f0;}',
-      '.ed-cb{display:flex;gap:5px;align-items:center;}',
-      '.ed-mini{padding:2px 7px;border-radius:4px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.06);color:#cbd5e1;font-size:9px;font-weight:700;cursor:pointer;}',
-      '.ed-mini.on{background:rgba(16,185,129,0.22);border-color:rgba(52,211,153,0.6);color:#6ee7b7;}',
-      '.ed-row{display:flex;flex-wrap:wrap;gap:6px;justify-content:space-around;}',
-      '.ed-acts{display:flex;gap:6px;margin-top:8px;}',
-      '.ed-act{flex:1;padding:7px 8px;border-radius:7px;border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.07);color:#f1f5f9;font-size:10.5px;font-weight:700;cursor:pointer;}',
-      '.ed-act.pri{background:linear-gradient(180deg,#6366f1,#4f46e5);border-color:#818cf8;color:#fff;}',
-      '.sk-wrap{display:flex;flex-direction:column;align-items:center;gap:3px;min-width:50px;touch-action:none;}',
-      '.sk-lbl{font-size:8px;font-weight:800;letter-spacing:.5px;text-transform:uppercase;color:#9ca3af;text-align:center;}',
-      '.sk-dial{position:relative;width:44px;height:44px;cursor:ns-resize;touch-action:none;}',
-      '.sk-dial svg{display:block;width:100%;height:100%;pointer-events:none;}',
-      '.sk-val{font-family:"SF Mono",ui-monospace,Menlo,monospace;font-size:9px;font-weight:700;color:#e5e7eb;background:rgba(0,0,0,.42);border:1px solid rgba(255,255,255,.1);border-radius:4px;padding:1px 4px;min-width:44px;text-align:center;}',
-      // 1. Polyverse WIDER 2.0 (#vst-wider)
-      '#vst-wider{top:74px;left:12px;width:540px;max-width:95vw;border-radius:3px;overflow:hidden;box-shadow:0 24px 54px rgba(0,0,0,0.88),0 4px 12px rgba(0,0,0,0.68);}',
+      '#vst-spot-editor .se-body{padding:7px 9px 9px;max-height:56vh;overflow-y:auto;-webkit-overflow-scrolling:touch;touch-action:pan-y;}',
+      '.sr-sub{font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.55px;color:#94a3b8;margin:0 0 5px 1px;display:flex;align-items:center;justify-content:space-between;}',
+      '.sr-chips{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:6px;}',
+      '.sr-chip{display:inline-flex;align-items:center;gap:5px;padding:4px 8px 4px 6px;border-radius:7px;border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.05);color:#cbd5e1;font-size:10px;font-weight:700;cursor:pointer;touch-action:manipulation;}',
+      '.sr-chip.active{border-color:rgba(52,211,153,0.58);background:rgba(16,185,129,0.16);color:#ecfdf5;}',
+      '.sr-chip.open{border-color:rgba(56,189,248,0.85);background:rgba(14,165,233,0.24);color:#fff;box-shadow:0 0 10px rgba(56,189,248,0.25);}',
+      '.sr-pwr{width:14px;height:14px;border-radius:50%;border:1.5px solid rgba(255,255,255,0.28);background:rgba(15,23,42,0.85);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;flex-shrink:0;}',
+      '.sr-pwr.on{border-color:#34d399;background:#10b981;box-shadow:0 0 7px rgba(16,185,129,0.8);}',
+      '.sr-more-btn{padding:2px 7px;border-radius:5px;border:1px solid rgba(255,255,255,0.15);background:rgba(255,255,255,0.06);color:#94a3b8;font-size:9px;font-weight:700;cursor:pointer;}',
+      '.ed-acts{display:flex;gap:6px;margin-top:6px;}',
+      '.ed-act{flex:1;padding:6px 8px;border-radius:7px;border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.07);color:#f1f5f9;font-size:10px;font-weight:700;cursor:pointer;touch-action:manipulation;}',
+      '.ed-act.pri{background:linear-gradient(180deg,#0ea5e9,#0284c7);border-color:#38bdf8;color:#fff;}',
+      // 1. Polyverse WIDER 2.0 (#vst-wider) — explicit 860:390 geometry so iOS WebKit never measures 0px height
+      '#vst-wider{top:74px;left:12px;width:540px;height:245px;aspect-ratio:860/390;border-radius:3px;overflow:hidden;background:#101520;box-shadow:0 24px 54px rgba(0,0,0,0.88),0 4px 12px rgba(0,0,0,0.68);}',
       // 2. Image-Line EFFECTOR (#vst-effector)
       '#vst-effector{top:58px;left:12px;width:460px;max-width:95vw;border-radius:3px;overflow:hidden;background:#353a3f;border:2px solid #1a1d20;box-shadow:0 22px 48px rgba(0,0,0,0.82),inset 0 1px 0 rgba(255,255,255,0.14);font-family:system-ui,-apple-system,sans-serif;}',
       '.ef-hdr{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 26px 6px 8px;background:linear-gradient(180deg,#646b72 0%,#575d64 58%,#4d535a 100%);border-bottom:2px solid #202327;box-shadow:inset 0 1px 0 rgba(255,255,255,0.18);cursor:move;}',
@@ -4979,6 +4980,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
         '#yex-root{max-height:calc(100vh - 14px)!important;}' +
         '#vst-spot-editor{max-height:calc(100vh - 14px);}' +
         '#vst-spot-editor .se-body{max-height:calc(100vh - 54px);}' +
+        '#vst-wider{width:460px;height:209px;}' +
         '#vst-effector{width:440px;max-width:calc(100vw - 16px);}' +
         '.ef-hdr{padding:3px 26px 3px 7px;}' +
         '.ef-mid{grid-template-columns:54px minmax(0,1fr) 54px;}' +
@@ -5031,15 +5033,13 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
             try{ C.ensureFullDSP(); }catch(_){}
           }
         }
-        if(typeof window.__yexReapply === 'function'){ try{ window.__yexReapply(); }catch(_){} }
+        if(window.__landerHookUIMode !== 'stealth-ui' && typeof window.__yexReapply === 'function'){ try{ window.__yexReapply(); }catch(_){} }
         if(immediateFlush && window.__landerFlushStealthSync) window.__landerFlushStealthSync();
         else if(window.__landerScheduleStealthSync) window.__landerScheduleStealthSync();
       }
       syncAllPluginUIs();
       if(typeof syncPluginTabSwitches === 'function') syncPluginTabSwitches();
-      if(!skipEditorRebuild && document.getElementById('vst-spot-editor') && document.getElementById('vst-spot-editor').classList.contains('on')){
-        refreshEditorKnobs();
-      }
+      if(typeof syncSpotBarUI === 'function') syncSpotBarUI();
     }
 
     var topZ = 10000010;
@@ -5138,36 +5138,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       el.addEventListener('pointercancel', up);
     }
 
-    // Spot editor compact rotary knob factory
-    var knobRegistry = {};
-    function createKnob(opts){
-      var wrap = document.createElement('div'); wrap.className = 'sk-wrap';
-      var lbl = document.createElement('div'); lbl.className = 'sk-lbl'; lbl.textContent = opts.label;
-      var dial = document.createElement('div'); dial.className = 'sk-dial'; dial.id = opts.id;
-      var valEl = document.createElement('div'); valEl.className = 'sk-val';
-      var accent = opts.accent || '#38bdf8';
-      dial.innerHTML =
-        '<svg viewBox="0 0 64 64">' +
-          '<circle cx="32" cy="32" r="27" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="3.5" stroke-dasharray="127.2 170" stroke-linecap="round" transform="rotate(135 32 32)"/>' +
-          '<circle class="sk-arc" cx="32" cy="32" r="27" fill="none" stroke="' + accent + '" stroke-width="3.8" stroke-dasharray="0 170" stroke-linecap="round" transform="rotate(135 32 32)"/>' +
-          '<circle cx="32" cy="32" r="20" fill="#232830" stroke="rgba(255,255,255,0.2)" stroke-width="1"/>' +
-          '<g class="sk-ptr" transform="rotate(-135 32 32)"><line x1="32" y1="14" x2="32" y2="23" stroke="' + accent + '" stroke-width="2.6" stroke-linecap="round"/></g>' +
-        '</svg>';
-      wrap.appendChild(lbl); wrap.appendChild(dial); wrap.appendChild(valEl);
-      var arcEl = dial.querySelector('.sk-arc'), ptrEl = dial.querySelector('.sk-ptr');
-      function renderVal(v){
-        var cl = Math.max(opts.min, Math.min(opts.max, isFinite(v) ? v : opts.def));
-        var norm = (cl - opts.min) / Math.max(1e-6, opts.max - opts.min);
-        ptrEl.setAttribute('transform', 'rotate(' + (-135 + norm * 270).toFixed(1) + ' 32 32)');
-        arcEl.setAttribute('stroke-dasharray', (norm * 127.23).toFixed(1) + ' 170');
-        valEl.textContent = opts.fmt ? opts.fmt(cl) : cl.toFixed(1);
-      }
-      bindKnobDrag(dial, opts);
-      knobRegistry[opts.id] = { sync: function(){ renderVal(opts.get()); } };
-      renderVal(opts.get());
-      return wrap;
-    }
-    function refreshEditorKnobs(){ Object.keys(knobRegistry).forEach(function(k){ if(k.indexOf('ed-') === 0) knobRegistry[k].sync(); }); }
+    // (v10.32: Removed legacy crude generic knob cards — Paneos now launch the exact real Studio VST windows)
 
     // =========================================================================
     // 1. POLYVERSE x INFECTED MUSHROOM WIDER 2.0 (#vst-wider) — 100.0% EXACT
@@ -5187,7 +5158,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
     }
     eWD.innerHTML =
       '<button type="button" class="lvst-x" id="wd-cls" title="Cerrar">×</button>' +
-      '<svg id="wd-svg" viewBox="0 0 860 390" style="width:100%;height:auto;display:block;font-family:system-ui,-apple-system,sans-serif;">' +
+      '<svg id="wd-svg" viewBox="0 0 860 390" width="540" height="245" preserveAspectRatio="xMidYMid meet" style="width:100%;height:100%;display:block;font-family:system-ui,-apple-system,sans-serif;">' +
         '<defs>' +
           '<linearGradient id="wd-top-steel" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1b2230"/><stop offset="8%" stop-color="#2c3748"/><stop offset="48%" stop-color="#263143"/><stop offset="100%" stop-color="#1d2738"/></linearGradient>' +
           '<linearGradient id="wd-mid-steel" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#283447"/><stop offset="48%" stop-color="#212c3d"/><stop offset="100%" stop-color="#182130"/></linearGradient>' +
@@ -5360,8 +5331,24 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       el.addEventListener('pointerup', function(){ dr = false; });
       el.addEventListener('pointercancel', function(){ dr = false; });
     })();
-    document.getElementById('wd-mono').onclick = function(){ if(P){ P._widerMono = !P._widerMono; commitLive(true, true); } };
-    document.getElementById('wd-pwr').onclick = function(){ if(P){ P._widerBypass = !P._widerBypass; if(P._widerBypass){ P._widerMono = false; } commitLive(true, true); } };
+    (function(){
+      var bindSvgTap = function(id, fn){
+        var el = document.getElementById(id);
+        if(!el) return;
+        var lastAt = 0;
+        var run = function(e){
+          if(e){ try{ e.preventDefault(); e.stopPropagation(); }catch(_){} }
+          var now = Date.now();
+          if(now - lastAt < 220) return;
+          lastAt = now;
+          fn();
+        };
+        el.addEventListener('pointerup', run);
+        el.addEventListener('click', run);
+      };
+      bindSvgTap('wd-mono', function(){ if(typeof P === 'object' && P){ P._widerMono = !P._widerMono; if(P._widerMono){ P._widerBypass = false; } commitLive(true, true); } });
+      bindSvgTap('wd-pwr', function(){ if(typeof P === 'object' && P){ P._widerBypass = !P._widerBypass; if(P._widerBypass){ P._widerMono = false; } else if(!(Number(P.micWider) > 0)){ P.micWider = 100; } commitLive(true, true); } });
+    })();
 
     // =========================================================================
     // 2. IMAGE-LINE EFFECTOR (#vst-effector) — ALL 12 MODES + 9 TEMPOS
@@ -6242,7 +6229,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       commitLive(true, true);
     }
 
-    function openPluginWindow(key, autoEnable){
+    function openPluginWindow(key, autoEnable, opts){
       var pl = PLUGINS.find(function(x){ return x.key === key; });
       if(!pl) return;
       var w = document.getElementById(pl.winId);
@@ -6250,12 +6237,26 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       if(autoEnable){
         setPluginActive(key, true);
       }
+      w.style.display = 'block';
       w.classList.add('on');
+      if(opts && typeof opts.top === 'number'){
+        w.style.top = Math.round(opts.top) + 'px';
+        w.style.left = '10px';
+        w.style.right = 'auto';
+        w.style.bottom = 'auto';
+      }
       bringFront(w);
       syncAllPluginUIs();
       clampWinIntoView(w);
-      setTimeout(function(){ clampWinIntoView(w); if(window.__landerReportStealthRects) window.__landerReportStealthRects(); }, 35);
+      try{
+        requestAnimationFrame(function(){
+          clampWinIntoView(w);
+          if(window.__landerReportStealthRects) window.__landerReportStealthRects();
+        });
+      }catch(_){}
+      setTimeout(function(){ clampWinIntoView(w); if(window.__landerReportStealthRects) window.__landerReportStealthRects(); }, 55);
       syncPluginTabSwitches();
+      syncSpotBarUI();
       if(window.__landerReportStealthRects) setTimeout(window.__landerReportStealthRects, 25);
     }
 
@@ -6263,13 +6264,17 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       var pl = PLUGINS.find(function(x){ return x.key === key; });
       if(!pl) return;
       var w = document.getElementById(pl.winId);
-      if(w) w.classList.remove('on');
+      if(w){
+        w.classList.remove('on');
+        w.style.display = '';
+      }
       if(alsoDisable){
         setPluginActive(key, false);
       } else {
         // v10.29: Closing a plugin window keeps its DSP effect active and its switch ON!
         syncPluginTabSwitches();
       }
+      syncSpotBarUI();
       if(window.__landerReportStealthRects) setTimeout(window.__landerReportStealthRects, 25);
     }
 
@@ -6281,79 +6286,143 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
     }
 
     function syncAllPluginUIs(){
-      renderWiderUI();
-      renderEffectorUI();
-      renderVumtUI();
-      renderPanipulatorUI();
-      renderStereoEncUI();
-      renderQuickHaasUI();
-      renderPolarityUI();
-      renderPsypanUI();
-      renderPrecedenceUI();
+      var fns = [
+        renderWiderUI,
+        renderEffectorUI,
+        renderVumtUI,
+        renderPanipulatorUI,
+        renderStereoEncUI,
+        renderQuickHaasUI,
+        renderPolarityUI,
+        renderPsypanUI,
+        renderPrecedenceUI
+      ];
+      for(var fi = 0; fi < fns.length; fi++){
+        try{ fns[fi](); }catch(_){}
+      }
     }
 
     // =========================================================================
-    // Real-Time Advanced Spot Editor (#vst-spot-editor)
+    // Real-Time Studio Spot Rack Launcher (#vst-spot-editor) — v10.32
+    // Opens the EXACT real Studio VST windows from the Plugins tab (ZERO generic knobs!)
     // =========================================================================
     var eEd = document.createElement('div'); eEd.id = 'vst-spot-editor'; eEd.className = 'lvst';
     eEd.innerHTML =
-      '<div class="lvst-hdr" id="ed-hdr"><span id="ed-title" style="font-size:11.5px;font-weight:800;color:#fff;">Editor de Paneo</span><button type="button" class="lvst-cls" id="ed-cls">×</button></div>' +
+      '<div class="lvst-hdr" id="ed-hdr"><span id="ed-title" style="font-size:11px;font-weight:800;color:#fff;letter-spacing:.2px;">Rack del Paneo</span><button type="button" class="lvst-cls" id="ed-cls">×</button></div>' +
       '<div class="se-body" id="ed-body"></div>';
     document.body.appendChild(eEd);
     makeDraggable(eEd, document.getElementById('ed-hdr'));
-    bindCloseBtn(eEd, function(){ eEd.classList.remove('on'); if(window.__landerReportStealthRects) setTimeout(window.__landerReportStealthRects, 25); });
+    bindCloseBtn(eEd, function(){
+      eEd.classList.remove('on');
+      eEd.style.display = '';
+      if(window.__landerReportStealthRects) setTimeout(window.__landerReportStealthRects, 25);
+    });
 
-    function openSpotEditor(spotId){
-      var list = window.__LANDER_PAN_PRESETS || [];
-      var sp = list.find(function(x){ return x.id === spotId; });
-      if(!sp) return;
-      if(currentSpotId !== spotId) selectPanPreset(spotId);
-      document.getElementById('ed-title').textContent = 'Editar: ' + sp.name;
-      var body = document.getElementById('ed-body');
-      body.innerHTML = '';
-      Object.keys(knobRegistry).forEach(function(k){ if(k.indexOf('ed-') === 0) delete knobRegistry[k]; });
-      function addCard(key, title, buildKnobs){
-        var card = document.createElement('div'); card.className = 'ed-card';
-        var ch = document.createElement('div'); ch.className = 'ed-ch';
-        var ct = document.createElement('span'); ct.className = 'ed-ct'; ct.textContent = title;
-        var cb = document.createElement('div'); cb.className = 'ed-cb';
-        var bOn = document.createElement('button'); bOn.type = 'button';
-        var isOn = !!(liveCfg[key] && liveCfg[key].on);
-        bOn.className = 'ed-mini' + (isOn ? ' on' : ''); bOn.textContent = isOn ? 'ON' : 'OFF';
-        bOn.onclick = function(){ liveCfg[key].on = !liveCfg[key].on; bOn.classList.toggle('on', liveCfg[key].on); bOn.textContent = liveCfg[key].on ? 'ON' : 'OFF'; commitLive(true); };
-        var bGui = document.createElement('button'); bGui.type = 'button'; bGui.className = 'ed-mini'; bGui.textContent = 'Abrir VST';
-        bGui.onclick = function(){ openPluginWindow(key, false); };
-        cb.appendChild(bOn); cb.appendChild(bGui); ch.appendChild(ct); ch.appendChild(cb); card.appendChild(ch);
-        if(buildKnobs){ var r = document.createElement('div'); r.className = 'ed-row'; buildKnobs(r); card.appendChild(r); }
-        body.appendChild(card);
+    var spotBarExtraOpen = false;
+    function getSpotActiveKeys(){
+      var keys = [];
+      PLUGINS.forEach(function(pl){
+        if(isPluginActive(pl.key)) keys.push(pl.key);
+      });
+      return keys;
+    }
+    function syncSpotBarUI(){
+      if(!eEd || !eEd.classList.contains('on')) return;
+      var chips = eEd.querySelectorAll('.sr-chip[data-vst-key]');
+      chips.forEach(function(ch){
+        var k = ch.getAttribute('data-vst-key');
+        var pl = PLUGINS.find(function(x){ return x.key === k; });
+        var act = isPluginActive(k);
+        var win = pl ? document.getElementById(pl.winId) : null;
+        var isOpen = !!(win && win.classList.contains('on'));
+        ch.classList.toggle('active', act);
+        ch.classList.toggle('open', isOpen);
+        var pwr = ch.querySelector('.sr-pwr');
+        if(pwr) pwr.classList.toggle('on', act);
+      });
+    }
+    function launchSpotVst(key, swapOthers){
+      if(swapOthers){
+        PLUGINS.forEach(function(pl){
+          if(pl.key !== key){
+            var ow = document.getElementById(pl.winId);
+            if(ow && ow.classList.contains('on')){
+              ow.classList.remove('on');
+              ow.style.display = '';
+            }
+          }
+        });
       }
-      addCard('stereoEnc', 'IEM StereoEncoder', function(r){
-        r.appendChild(createKnob({ id:'ed-se-az', label:'Azimuth', min:-180, max:180, def:0, step:0.5, accent:'#00c8ff', fmt:function(v){return v.toFixed(1)+'°';}, get:function(){return liveCfg.stereoEnc.az||0;}, set:function(v){liveCfg.stereoEnc.az=v;} }));
-        r.appendChild(createKnob({ id:'ed-se-el', label:'Elev', min:-90, max:90, def:0, step:0.5, accent:'#62e800', fmt:function(v){return v.toFixed(1)+'°';}, get:function(){return liveCfg.stereoEnc.el||0;}, set:function(v){liveCfg.stereoEnc.el=v;} }));
-        r.appendChild(createKnob({ id:'ed-se-rl', label:'Roll', min:-180, max:180, def:0, step:0.5, accent:'#ff9c00', fmt:function(v){return v.toFixed(1)+'°';}, get:function(){return liveCfg.stereoEnc.roll||0;}, set:function(v){liveCfg.stereoEnc.roll=v;} }));
-        r.appendChild(createKnob({ id:'ed-se-wd', label:'Width', min:-360, max:360, def:0, step:0.5, accent:'#e6192e', fmt:function(v){return v.toFixed(1)+'°';}, get:function(){return liveCfg.stereoEnc.width||0;}, set:function(v){liveCfg.stereoEnc.width=v;} }));
-      });
-      addCard('vumt', 'Klanghelm VUMT deluxe', function(r){
-        r.appendChild(createKnob({ id:'ed-vu-l', label:'Trim L', min:-24, max:24, def:0, step:0.2, accent:'#f59e0b', fmt:function(v){return v.toFixed(1)+'dB';}, get:function(){return liveCfg.vumt.trimL||0;}, set:function(v){liveCfg.vumt.trimL=v;} }));
-        r.appendChild(createKnob({ id:'ed-vu-r', label:'Trim R', min:-24, max:24, def:0, step:0.2, accent:'#f59e0b', fmt:function(v){return v.toFixed(1)+'dB';}, get:function(){return liveCfg.vumt.trimR||0;}, set:function(v){liveCfg.vumt.trimR=v;} }));
-      });
-      addCard('quickHaas', 'Venn Audio QuickHaas', function(r){
-        r.appendChild(createKnob({ id:'ed-qh-ms', label:'Delay ms', min:-20, max:20, def:0, step:0.1, accent:'#2dd4bf', fmt:function(v){return v.toFixed(1)+'ms';}, get:function(){return liveCfg.quickHaas.ms||0;}, set:function(v){liveCfg.quickHaas.ms=v;} }));
-      });
-      addCard('psypan', 'GFM Psypan', function(r){
-        r.appendChild(createKnob({ id:'ed-pp-p', label:'Pan', min:0, max:100, def:50, step:1, accent:'#60a5fa', fmt:function(v){return Math.round(v)+'%';}, get:function(){return (liveCfg.psypan.pan!==undefined?liveCfg.psypan.pan:0.5)*100;}, set:function(v){liveCfg.psypan.pan=v/100;} }));
-        r.appendChild(createKnob({ id:'ed-pp-w', label:'Width', min:0, max:100, def:50, step:1, accent:'#38bdf8', fmt:function(v){return Math.round(v)+'%';}, get:function(){return (liveCfg.psypan.width!==undefined?liveCfg.psypan.width:0.5)*100;}, set:function(v){liveCfg.psypan.width=v/100;} }));
-        r.appendChild(createKnob({ id:'ed-pp-i', label:'ITD', min:0, max:100, def:50, step:1, accent:'#818cf8', fmt:function(v){return Math.round(v)+'%';}, get:function(){return (liveCfg.psypan.xitd!==undefined?liveCfg.psypan.xitd:0.5)*100;}, set:function(v){liveCfg.psypan.xitd=v/100;} }));
-      });
-      addCard('effector', 'Image-Line Effector', function(r){
-        r.appendChild(createKnob({ id:'ed-ef-x', label:'Pad X', min:0, max:100, def:50, step:1, accent:'#ffab00', fmt:function(v){return (v/100).toFixed(2);}, get:function(){return (liveCfg.effector.x!==undefined?liveCfg.effector.x:0.5)*100;}, set:function(v){liveCfg.effector.bypass=false;liveCfg.effector.x=v/100;} }));
-        r.appendChild(createKnob({ id:'ed-ef-y', label:'Pad Y', min:0, max:100, def:50, step:1, accent:'#ffab00', fmt:function(v){return (v/100).toFixed(2);}, get:function(){return (liveCfg.effector.y!==undefined?liveCfg.effector.y:0.5)*100;}, set:function(v){liveCfg.effector.bypass=false;liveCfg.effector.y=v/100;} }));
-      });
-      addCard('precedence', 'BlueLab BL-Precedence', function(r){
-        r.appendChild(createKnob({ id:'ed-pr-d', label:'Delay', min:-100, max:100, def:0, step:1, accent:'#6269ff', fmt:function(v){return (v*0.05).toFixed(2)+'ms';}, get:function(){return Math.round((liveCfg.precedence.delay||0)*100);}, set:function(v){liveCfg.precedence.delay=v/100;} }));
-      });
-      addCard('panipulator', 'Boz Panipulator 3', null);
-      addCard('polarity', 'Sleepy-Time PØLARITY', null);
+      var topHint = 170;
+      try{
+        var r = eEd.getBoundingClientRect();
+        if(r && r.bottom > 40 && r.bottom < (window.innerHeight || 800) - 160){
+          topHint = Math.round(r.bottom + 8);
+        }
+      }catch(_){}
+      openPluginWindow(key, false, { top: topHint });
+    }
+    function renderSpotRackBar(spotId, sp){
+      var body = document.getElementById('ed-body');
+      if(!body) return;
+      body.innerHTML = '';
+      var activeKeys = getSpotActiveKeys();
+      var presetKeys = Object.keys((sp && sp.cfg) || {}).filter(function(k){ return sp.cfg[k] && sp.cfg[k].on; });
+      var primaryKeys = [];
+      presetKeys.forEach(function(k){ if(primaryKeys.indexOf(k) < 0) primaryKeys.push(k); });
+      activeKeys.forEach(function(k){ if(primaryKeys.indexOf(k) < 0) primaryKeys.push(k); });
+      var otherKeys = PLUGINS.map(function(p){ return p.key; }).filter(function(k){ return primaryKeys.indexOf(k) < 0; });
+
+      var mkChip = function(key){
+        var pl = PLUGINS.find(function(x){ return x.key === key; });
+        if(!pl) return null;
+        var chip = document.createElement('div');
+        chip.className = 'sr-chip' + (isPluginActive(key) ? ' active' : '');
+        chip.setAttribute('data-vst-key', key);
+        var pwr = document.createElement('button');
+        pwr.type = 'button';
+        pwr.className = 'sr-pwr' + (isPluginActive(key) ? ' on' : '');
+        pwr.title = 'ON / OFF';
+        pwr.addEventListener('click', function(e){
+          e.stopPropagation();
+          setPluginActive(key, !isPluginActive(key));
+          syncSpotBarUI();
+        });
+        var nm = document.createElement('span');
+        nm.textContent = pl.name;
+        chip.appendChild(pwr);
+        chip.appendChild(nm);
+        chip.addEventListener('click', function(){
+          if(!isPluginActive(key)) setPluginActive(key, true);
+          launchSpotVst(key, true);
+        });
+        return chip;
+      };
+
+      var sub1 = document.createElement('div'); sub1.className = 'sr-sub';
+      var s1t = document.createElement('span'); s1t.textContent = 'VSTs Studio de este Paneo (toca para abrir)';
+      sub1.appendChild(s1t);
+      if(otherKeys.length > 0){
+        var bMore = document.createElement('button'); bMore.type = 'button'; bMore.className = 'sr-more-btn';
+        bMore.textContent = spotBarExtraOpen ? 'Ocultar +VST' : '+ Añadir VST';
+        bMore.onclick = function(){ spotBarExtraOpen = !spotBarExtraOpen; renderSpotRackBar(spotId, sp); clampWinIntoView(eEd); if(window.__landerReportStealthRects) setTimeout(window.__landerReportStealthRects, 25); };
+        sub1.appendChild(bMore);
+      }
+      body.appendChild(sub1);
+
+      var row1 = document.createElement('div'); row1.className = 'sr-chips';
+      var list1 = primaryKeys.length ? primaryKeys : ['vumt', 'stereoEnc', 'effector'];
+      list1.forEach(function(k){ var c = mkChip(k); if(c) row1.appendChild(c); });
+      body.appendChild(row1);
+
+      if(spotBarExtraOpen && otherKeys.length > 0){
+        var sub2 = document.createElement('div'); sub2.className = 'sr-sub';
+        sub2.textContent = 'Otros Plugins Studio (PC 100% Reales)';
+        body.appendChild(sub2);
+        var row2 = document.createElement('div'); row2.className = 'sr-chips';
+        otherKeys.forEach(function(k){ var c = mkChip(k); if(c) row2.appendChild(c); });
+        body.appendChild(row2);
+      }
 
       var acts = document.createElement('div'); acts.className = 'ed-acts';
       var bSave = document.createElement('button'); bSave.type = 'button'; bSave.className = 'ed-act pri'; bSave.textContent = 'Guardar Spot';
@@ -6361,9 +6430,34 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       var bRes = document.createElement('button'); bRes.type = 'button'; bRes.className = 'ed-act'; bRes.textContent = 'Restaurar Original';
       bRes.onclick = function(){ resetCustomSpot(spotId); selectPanPreset(spotId); openSpotEditor(spotId); };
       acts.appendChild(bSave); acts.appendChild(bRes); body.appendChild(acts);
-      eEd.classList.add('on'); bringFront(eEd); clampWinIntoView(eEd);
-      setTimeout(function(){ clampWinIntoView(eEd); if(window.__landerReportStealthRects) window.__landerReportStealthRects(); }, 35);
-      if(window.__landerReportStealthRects) setTimeout(window.__landerReportStealthRects, 25);
+      syncSpotBarUI();
+    }
+
+    function openSpotEditor(spotId){
+      var list = window.__LANDER_PAN_PRESETS || [];
+      var sp = list.find(function(x){ return x.id === spotId; });
+      if(!sp) return;
+      if(currentSpotId !== spotId) selectPanPreset(spotId);
+      spotBarExtraOpen = false;
+      var titleEl = document.getElementById('ed-title');
+      if(titleEl) titleEl.textContent = 'Paneo Studio · ' + sp.name;
+      renderSpotRackBar(spotId, sp);
+      eEd.style.display = 'block';
+      eEd.style.top = '52px';
+      eEd.style.left = '12px';
+      eEd.classList.add('on');
+      bringFront(eEd);
+      clampWinIntoView(eEd);
+      // Immediately open the primary REAL Studio VST plugin used by this Paneo!
+      var activeKeys = getSpotActiveKeys();
+      var presetKeys = Object.keys(sp.cfg || {}).filter(function(k){ return sp.cfg[k] && sp.cfg[k].on; });
+      var primaryKey = presetKeys[0] || activeKeys[0] || 'vumt';
+      launchSpotVst(primaryKey, true);
+      setTimeout(function(){
+        clampWinIntoView(eEd);
+        syncSpotBarUI();
+        if(window.__landerReportStealthRects) window.__landerReportStealthRects();
+      }, 50);
     }
 
     function syncPaneosTabSwitches(){
@@ -6379,7 +6473,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       var raw = (sp && custom[sp.id]) ? custom[sp.id] : (sp ? sp.cfg : {});
       liveCfg = window.__landerMergePanCfg(raw || {});
       syncPaneosTabSwitches();
-      commitLive(true);
+      commitLive(true, true);
     }
     window.__landerSelectPanPreset = selectPanPreset;
     window.__landerOpenSpotEditor = openSpotEditor;
@@ -6390,11 +6484,12 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       syncPaneosTabSwitches();
       syncAllPluginUIs();
       syncPluginTabSwitches();
+      syncSpotBarUI();
     };
     var _origSyncFromP = window.__yexSyncVstUIFromP;
     window.__yexSyncVstUIFromP = function(){
-      try{ if(_origSyncFromP) _origSyncFromP(); }catch(_){}
-      try{ syncAllPluginUIs(); }catch(_){}
+      try{ if(_origSyncFromP && window.__landerHookUIMode !== 'stealth-ui') _origSyncFromP(); }catch(_){}
+      try{ syncAllPluginUIs(); syncPluginTabSwitches(); syncSpotBarUI(); }catch(_){}
     };
 
     // =========================================================================
@@ -6412,7 +6507,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       var addGrp = function(parent, title){ var d = document.createElement('div'); d.className = 'ym-grp'; d.textContent = title; parent.appendChild(d); };
 
       var paneosPane = document.createElement('div'); paneosPane.className = 'ym-pane'; paneosPane.id = 'ym-pane-paneos';
-      var hint = document.createElement('div'); hint.className = 'lp-hint'; hint.textContent = '1 toque: activar · 2 toques: editar en tiempo real'; paneosPane.appendChild(hint);
+      var hint = document.createElement('div'); hint.className = 'lp-hint'; hint.textContent = 'Switch: activar · VST / 2 toques: abrir plugin Studio real'; paneosPane.appendChild(hint);
 
       var GROUPS = [
         { title:'En Cabeza & Mono', ids:['mono_panns_1','mono_panns_2','inhead_vumt','inhead_vumt_conc','combinar_atras','inhead_freepan'] },
@@ -6428,38 +6523,46 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           var row = document.createElement('div'); row.className = 'yx-chk-row lp-pan-row'; row.setAttribute('data-pan-row', sp.id);
           var inp = document.createElement('input'); inp.type = 'checkbox'; inp.id = 'chk_pan_' + sp.id; inp.setAttribute('data-pan-id', sp.id); inp.checked = (currentSpotId === sp.id);
           var lbl = document.createElement('label'); lbl.setAttribute('for', inp.id); lbl.textContent = sp.name;
-          row.appendChild(inp); row.appendChild(lbl);
+          var openBtn = document.createElement('button'); openBtn.type = 'button'; openBtn.className = 'lp-open-btn'; openBtn.textContent = 'VST'; openBtn.title = 'Abrir plugin Studio real';
+          row.appendChild(inp); row.appendChild(lbl); row.appendChild(openBtn);
           inp.addEventListener('change', function(){ if(inp.checked) selectPanPreset(sp.id); else if(currentSpotId === sp.id) selectPanPreset('off'); });
+          openBtn.addEventListener('click', function(e){ e.preventDefault(); e.stopPropagation(); openSpotEditor(sp.id); });
           var lastTapAt = 0;
           row.addEventListener('pointerup', function(e){
-            if(e.target === inp) return;
+            if(e.target === inp || (e.target && e.target.closest && e.target.closest('input,button'))) return;
             var now = Date.now();
             if(now - lastTapAt < 380){ lastTapAt = 0; e.preventDefault(); openSpotEditor(sp.id); } else { lastTapAt = now; }
           });
-          row.addEventListener('dblclick', function(e){ e.preventDefault(); openSpotEditor(sp.id); });
+          row.addEventListener('dblclick', function(e){
+            if(e.target === inp || (e.target && e.target.closest && e.target.closest('input,button'))) return;
+            e.preventDefault(); openSpotEditor(sp.id);
+          });
           paneosPane.appendChild(row);
         });
       });
 
       var pluginsPane = document.createElement('div'); pluginsPane.className = 'ym-pane'; pluginsPane.id = 'ym-pane-plugins';
-      var plHint = document.createElement('div'); plHint.className = 'lp-hint'; plHint.textContent = '1 toque: activar/desactivar · 2 toques: abrir plugin'; pluginsPane.appendChild(plHint);
+      var plHint = document.createElement('div'); plHint.className = 'lp-hint'; plHint.textContent = 'Switch: ON/OFF · Abrir / 2 toques: abrir VST Studio'; pluginsPane.appendChild(plHint);
       addGrp(pluginsPane, 'Plugins VST (PC 100% Reales)');
       PLUGINS.forEach(function(pl){
         var row = document.createElement('div'); row.className = 'yx-chk-row lp-pan-row'; row.setAttribute('data-plg-row', pl.key);
         var inp = document.createElement('input'); inp.type = 'checkbox'; inp.id = pl.chkId; inp.checked = isPluginActive(pl.key);
         var lbl = document.createElement('label'); lbl.setAttribute('for', pl.chkId); lbl.textContent = pl.name;
-        row.appendChild(inp); row.appendChild(lbl);
-        // 1 toque: activar/desactivar el efecto en vivo sin abrir la ventana
+        var openBtn = document.createElement('button'); openBtn.type = 'button'; openBtn.className = 'lp-open-btn'; openBtn.textContent = 'Abrir'; openBtn.title = 'Abrir ' + pl.name;
+        row.appendChild(inp); row.appendChild(lbl); row.appendChild(openBtn);
+        // 1 toque en switch: activar/desactivar el efecto en vivo sin abrir la ventana
         inp.addEventListener('change', function(){ setPluginActive(pl.key, inp.checked); });
-        // 2 toques en el nombre: abrir la ventana flotante del VST (sin re-activar si acabas de tocar el switch!)
+        // 1 toque en Abrir: abrir la ventana del VST Studio inmediatamente
+        openBtn.addEventListener('click', function(e){ e.preventDefault(); e.stopPropagation(); openPluginWindow(pl.key, true); });
+        // 2 toques en el nombre: abrir la ventana flotante del VST
         var lastTapAt = 0;
         row.addEventListener('pointerup', function(e){
-          if(e.target === inp || (e.target && e.target.closest && e.target.closest('input'))) return;
+          if(e.target === inp || (e.target && e.target.closest && e.target.closest('input,button'))) return;
           var now = Date.now();
           if(now - lastTapAt < 380){ lastTapAt = 0; e.preventDefault(); openPluginWindow(pl.key, true); } else { lastTapAt = now; }
         });
         row.addEventListener('dblclick', function(e){
-          if(e.target === inp) return;
+          if(e.target === inp || (e.target && e.target.closest && e.target.closest('input,button'))) return;
           e.preventDefault(); openPluginWindow(pl.key, true);
         });
         pluginsPane.appendChild(row);

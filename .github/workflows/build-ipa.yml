@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.31 Pro — Anti-Reinicio VC+Chat · QuickHaas Fix · Bypass Real VST)
+name: Build Discord PC by lander IPA (iOS v10.32 Pro — Wider 2.0 Fix · Paneos con VSTs Studio Reales)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.31 Pro — Anti-Reinicio VC+Chat + Plugins 100% Fix)
+    name: Compilar DiscordPC-Lander.ipa (v10.32 Pro — Wider 2.0 Fix + Paneos VSTs Studio Reales)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.31
+      - name: Checkout Discord PC by lander v10.32
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -86,7 +86,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.31 Pro)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.32 Pro)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -102,7 +102,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.31 Pro + Anti-Reinicio VC+Chat + Plugins Fix)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.32 Pro — Wider 2.0 + Paneos VSTs Studio)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -131,15 +131,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.31 Pro — 3 Fixes Definitivos: 1) Anti-Reinicio Jetsam al abrir chats en VC: límite de decodificadores VideoToolbox para GIFs/videos en chat durante llamada, content-visibility:auto en mensajes fuera de pantalla, cap de 640px a adjuntos media.discordapp.net en VC, purga rápida en 350ms y silencio 90% más liviano en IPC Opus; 2) Quick Haas y los 9 plugins VST cierran al primer toque (eliminado bug de ID duplicado #qh-cls y botón × ampliado a 32×32px con prioridad táctil); 3) Apagar cualquier plugin corta el efecto DSP 100% al instante (_widerBypass sincronizado al motor, limpieza de nodos legacy, flush inmediato sin debounce y snap a 0ms en delays); tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.32 Pro — 2 Fixes Definitivos: 1) Paneos ahora abren los plugins VST Studio nuevos reales de la pestaña Plugins — eliminadas al 100% las tarjetas genéricas viejas y añadida barra Studio rápida con Guardar/Restaurar y botón VST de 1 toque; 2) Polyverse Wider 2.0 ahora activa y abre al instante — eliminado el bug donde el código legacy sobreescribía P.micWider a 0, añadidas dimensiones explícitas 860:390 para iOS WebKit, botones Abrir de 1 toque y control táctil instantáneo de MONO/POWER; tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.31 Pro (Anti-Reinicio VC+Chat · QuickHaas & Bypass VST 100%)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.32 Pro (Wider 2.0 Fix · Paneos con VSTs Studio Reales)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.31 Pro (Anti-Reinicio VC+Chat · QuickHaas & Bypass VST 100%)" \
+              --title "Discord PC by lander v10.32 Pro (Wider 2.0 Fix · Paneos con VSTs Studio Reales)" \
               --notes "$RELEASE_NOTES"
           fi
 
