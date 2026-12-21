@@ -113,7 +113,7 @@ final class DiscordVoiceModule: ObservableObject {
                 displayName: "Shakaz Voice Engine 510k + Audio A2DP",
                 windowsBinary: "shakaz/discord_voice.node (510k)",
                 iosFramework: "AVAudioSession A2DP Split + Native 48kHz Mic Tap + Opus 510k Stereo",
-                version: "Shakaz 510k (10.24.0)",
+                version: "Shakaz 510k (10.25.0)",
                 status: status,
                 detail: detail
             )
