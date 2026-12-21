@@ -135,7 +135,7 @@ struct ContentView: View {
                     clipAllHitsToRects: true,
                     externalRectBox: stealthHookRectBox
                 ) {
-                    StealthHookWebView(controller: controller, rectBox: stealthHookRectBox)
+                    StealthHookWebView(controller: controller, rectBox: stealthHookRectBox, hookScale: preferences.hookScale)
                         .id("stealth-hook-\(hookUIRevision)")
                 }
                 .ignoresSafeArea()
@@ -746,7 +746,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v10.25")
+                    Text("Discord PC · v10.27")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }

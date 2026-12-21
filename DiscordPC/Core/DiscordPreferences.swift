@@ -13,6 +13,7 @@ extension Notification.Name {
     static let discordSafeAreaPrefDidChange = Notification.Name("DiscordPC.safeAreaPrefDidChange")
     static let discordTitlebarPrefDidChange = Notification.Name("DiscordPC.titlebarPrefDidChange")
     static let discordRemoteVoiceBoostDidChange = Notification.Name("DiscordPC.remoteVoiceBoostDidChange")
+    static let discordHookScaleDidChange = Notification.Name("DiscordPC.hookScaleDidChange")
 }
 
 enum DiscordReleaseChannel: String, CaseIterable, Identifiable {
@@ -291,6 +292,7 @@ final class DiscordPreferences: ObservableObject {
         static let hookEnabled = "v95.hookEnabled"
         static let hookVisible = "v96.hookVisible"
         static let hookNativeStealthUI = "v97.hookNativeStealthUI"
+        static let hookScale = "v1027.hookScale"
         static let streamProofMode = "v96.streamProofMode"
         static let hideKeyboardWhileRecording = "v96.hideKeyboardWhileRecording"
         static let respectHorizontalSafeArea = "v102.respectHorizontalSafeArea"
@@ -543,6 +545,18 @@ final class DiscordPreferences: ObservableObject {
         }
     }
 
+    @Published var hookScale: Double {
+        didSet {
+            let clamped = min(max(hookScale, 0.50), 1.10)
+            if abs(clamped - hookScale) > 0.0001 {
+                hookScale = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.hookScale)
+            NotificationCenter.default.post(name: .discordHookScaleDidChange, object: nil)
+        }
+    }
+
     @Published var streamProofMode: Bool {
         didSet {
             defaults.set(streamProofMode, forKey: Keys.streamProofMode)
@@ -727,6 +741,9 @@ final class DiscordPreferences: ObservableObject {
             self.hideKeyboardWhileRecording = defaults.object(forKey: Keys.hideKeyboardWhileRecording) as? Bool ?? true
         }
 
+        let savedHookScale = defaults.object(forKey: Keys.hookScale) as? Double ?? 1.0
+        self.hookScale = min(max(savedHookScale, 0.50), 1.10)
+
         self.showOverlayHUD = defaults.object(forKey: Keys.showOverlayHUD) as? Bool ?? false
 
         if needsV97Migration {
@@ -863,6 +880,7 @@ final class DiscordPreferences: ObservableObject {
         hookEnabled = true
         hookVisible = false
         hookNativeStealthUI = true
+        hookScale = 1.0
         streamProofMode = true
         hideKeyboardWhileRecording = true
         krispEnabled = false

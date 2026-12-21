@@ -114,7 +114,7 @@ struct ControlCenterSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                // MARK: Header v10.25 Pro + Anti-Crash VC Switch
+                // MARK: Header v10.27 Pro + Shakaz >0 dBFS & Landscape VSTs
                 Section {
                     HStack(spacing: 12) {
                         ZStack {
@@ -131,7 +131,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.25 Pro")
+                                Text("v10.27 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -487,6 +487,56 @@ struct ControlCenterSheet: View {
                         }
                     }
                     .tint(discordBlurple)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Tamaño del Hook y Plugins")
+                                .font(.system(size: 14, weight: .medium))
+                            Spacer()
+                            Text("\(Int(round(preferences.hookScale * 100)))%")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundColor(discordBlurple)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(discordBlurple.opacity(0.16))
+                                )
+                        }
+
+                        Text("Reduce o ajusta el panel del Hook y todos los plugins VST juntos (ideal en horizontal)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        Slider(value: $preferences.hookScale, in: 0.50...1.10, step: 0.05)
+                            .tint(discordBlurple)
+
+                        HStack(spacing: 8) {
+                            ForEach([0.55, 0.70, 0.85, 1.00], id: \.self) { preset in
+                                let isSelected = abs(preferences.hookScale - preset) < 0.026
+                                Button {
+                                    DiscordUtilsModule.shared.triggerLightHaptic()
+                                    preferences.hookScale = preset
+                                } label: {
+                                    Text("\(Int(round(preset * 100)))%")
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundColor(isSelected ? .white : .white.opacity(0.75))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .fill(isSelected ? discordBlurple : discordDarkBG.opacity(0.85))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                        .stroke(isSelected ? discordBlurple : Color.white.opacity(0.12), lineWidth: 1)
+                                                )
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
 
                     Button {
                         DiscordUtilsModule.shared.triggerLightHaptic()
@@ -1200,7 +1250,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v10.25 Pro")
+                    Text("Discord PC by lander v10.27 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

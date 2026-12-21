@@ -28,7 +28,7 @@ unsafe fn from_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 
 #[no_mangle]
 pub extern "C" fn discord_rs_version() -> *mut c_char {
-    into_c_string("discord-core-rs 10.26.0 (Equibop iOS ARM64 · Shakaz 510k)".to_string())
+    into_c_string("discord-core-rs 10.27.0 (Equibop iOS ARM64 · Shakaz 510k)".to_string())
 }
 
 #[no_mangle]
@@ -178,7 +178,7 @@ pub extern "C" fn discord_rs_engine_stats_json() -> *mut c_char {
     let (entries, bytes) = cache::stats();
     let rpc = arrpc::status();
     let stats = EngineStats {
-        version: "10.26.0",
+        version: "10.27.0",
         arch: std::env::consts::ARCH,
         cache_entries: entries,
         cache_bytes: bytes,
@@ -255,5 +255,13 @@ mod tests {
     fn zoom_computation_stays_within_bounds() {
         let res = zoom::compute_zoom(844.0, 390.0, true, 0, 1.0);
         assert!(res.zoom >= 0.01 && res.zoom <= 5.0);
+    }
+
+    #[test]
+    fn dsp_exceeds_zero_dbfs_unclipped() {
+        let mut buf = [0.5_f32; 480];
+        let db = dsp::process_pcm_in_place(&mut buf, 48000.0, false, -45.0, 6.0);
+        assert!(buf[0] > 2.9 && buf[0] < 3.1);
+        assert!(db > 9.0);
     }
 }

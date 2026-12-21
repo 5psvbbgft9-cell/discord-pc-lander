@@ -76,18 +76,14 @@ pub fn process_pcm_in_place(
             }
         }
 
-        // Shakaz float32 SIMD-friendly capture boost:
-        // - 0.1x..1.05x: pure transparent linear passthrough (Patch #1 internal limiter bypass)
-        // - 1.05x..3.2x: punchy Shakaz saturation curve (preserves transients & vocal presence)
-        // - >3.2x: aggressive Shakaz hard-ceiling drive (mirrors 0x8d58b4/0x8d5a90 boost)
+        // v10.27 Shakaz Float32 unclipped (>0 dBFS) capture boost:
+        // - 0.1x..1.05x: pure transparent linear passthrough
+        // - >1.05x: true unclipped Float32 amplitude up to ±16.0 (+24 dBFS) for libopus opus_encode_float()
         let boosted = x * gain;
         let amplified = if gain <= 1.05 {
             boosted.clamp(-0.998, 0.998)
-        } else if gain <= 3.2 {
-            let k = 1.0 + (gain - 1.0) * 0.35;
-            (boosted * k / (1.0 + (boosted * (k - 1.0)).abs())).clamp(-0.996, 0.996)
         } else {
-            boosted.clamp(-0.996, 0.996)
+            boosted.clamp(-16.0, 16.0)
         };
 
         *sample = amplified;
@@ -98,5 +94,5 @@ pub fn process_pcm_in_place(
 
     let rms = (sum_sq / (samples.len() as f64)).sqrt() as f32;
     let db = 20.0 * rms.max(1e-6).log10();
-    db.clamp(-80.0, 0.0)
+    db.clamp(-80.0, 24.0)
 }

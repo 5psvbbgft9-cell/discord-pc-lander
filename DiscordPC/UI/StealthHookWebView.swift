@@ -13,6 +13,7 @@ import WebKit
 struct StealthHookWebView: UIViewRepresentable {
     @ObservedObject var controller: DesktopWebController
     let rectBox: StealthRectBox
+    let hookScale: Double
 
     func makeCoordinator() -> Coordinator {
         Coordinator(controller: controller, rectBox: rectBox)
@@ -89,6 +90,11 @@ struct StealthHookWebView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.hookWebView = uiView
+        if abs(context.coordinator.lastAppliedHookScale - hookScale) > 0.001 {
+            context.coordinator.lastAppliedHookScale = hookScale
+            let js = String(format: "if(typeof window.__landerSetHookScale==='function')window.__landerSetHookScale(%.3f);", hookScale)
+            uiView.evaluateJavaScript(js, completionHandler: nil)
+        }
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
@@ -127,6 +133,7 @@ struct StealthHookWebView: UIViewRepresentable {
         weak var hookWebView: WKWebView?
         private var meterTask: Task<Void, Never>?
         private var didCommitInitialLoad: Bool = false
+        var lastAppliedHookScale: Double = -1.0
 
         init(controller: DesktopWebController, rectBox: StealthRectBox) {
             self.controller = controller
@@ -216,8 +223,10 @@ struct StealthHookWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             didCommitInitialLoad = true
-            // Guarantee #yex-root is expanded & visible inside safe viewport bounds (never stuck minimized/killed/offscreen)
-            let ensureVisibleJS = """
+            let currentHookScale = DiscordPreferences.shared.hookScale
+            lastAppliedHookScale = currentHookScale
+            // Guarantee #yex-root is expanded, scaled, & visible inside safe viewport bounds (never stuck minimized/killed/offscreen)
+            let ensureVisibleJS = String(format: """
             (() => {
                 try {
                     try { localStorage.setItem('yex_min_col', '0'); } catch (_) {}
@@ -230,16 +239,11 @@ struct StealthHookWebView: UIViewRepresentable {
                         root.style.display = 'flex';
                         root.style.visibility = 'visible';
                         root.style.opacity = '1';
-                        const vw = window.innerWidth || 390;
-                        const vh = window.innerHeight || 844;
-                        const rect = root.getBoundingClientRect();
-                        const minTop = Math.max(54, Math.min(80, Math.round(vh * 0.08)));
-                        if (rect.top < minTop || rect.top > vh - 60) {
-                            root.style.top = minTop + 'px';
-                        }
-                        if (rect.left < 6 || rect.left > vw - 120) {
-                            root.style.left = '8px';
-                        }
+                    }
+                    if (typeof window.__landerSetHookScale === 'function') {
+                        window.__landerSetHookScale(%.3f);
+                        setTimeout(() => window.__landerSetHookScale(%.3f), 120);
+                        setTimeout(() => window.__landerSetHookScale(%.3f), 380);
                     }
                     if (typeof window.__landerReportStealthRects === 'function') {
                         window.__landerReportStealthRects();
@@ -248,7 +252,7 @@ struct StealthHookWebView: UIViewRepresentable {
                     }
                 } catch (_) {}
             })();
-            """
+            """, currentHookScale, currentHookScale, currentHookScale)
             webView.evaluateJavaScript(ensureVisibleJS, completionHandler: nil)
 
             // Pull current live params from main Discord audio engine into Stealth UI

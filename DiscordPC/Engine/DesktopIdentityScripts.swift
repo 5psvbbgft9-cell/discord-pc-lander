@@ -2190,7 +2190,7 @@ enum DesktopIdentityScripts {
                         "            if(buf && buf.byteLength>0){",
                         "              frame.data=buf;",
                         "              rep++;",
-                        "              if((rep%25)===0 && self.__sp){ try{self.__sp.postMessage({replaced:rep});}catch(_){} }",
+                        "              if((rep===1 || (rep%20)===0) && self.__sp){ try{self.__sp.postMessage({replaced:rep});}catch(_){} }",
                         "            }",
                         "          }",
                         "        }catch(_){}",
@@ -2244,7 +2244,7 @@ enum DesktopIdentityScripts {
                                     "  function isOutboundTransform(tr){",
                                     "    try{",
                                     "      var s=JSON.stringify(tr && tr.options || '').toLowerCase();",
-                                    "      if(s.indexOf('decrypt')>=0 || s.indexOf('decode')>=0 || s.indexOf('receive')>=0) return false;",
+                                    "      if(s.indexOf('decrypt')>=0 || s.indexOf('decode')>=0 || s.indexOf('receive')>=0 || s.indexOf('inbound')>=0 || s.indexOf('receiver')>=0) return false;",
                                     "      if(s.indexOf('video')>=0) return false;",
                                     "    }catch(_){}",
                                     "    return true;",
@@ -2261,14 +2261,28 @@ enum DesktopIdentityScripts {
                                     "              var buf=q.shift();",
                                     "              if(buf && buf.byteLength>0){",
                                     "                frame.data=buf; rep++;",
-                                    "                if((rep%25)===0 && sp){ try{sp.postMessage({replaced:rep});}catch(_){} }",
+                                    "                if((rep===1 || (rep%20)===0) && sp){ try{sp.postMessage({replaced:rep});}catch(_){} }",
                                     "              }",
                                     "            }",
                                     "          }catch(_){}",
                                     "          ctrl.enqueue(frame);",
                                     "        }",
                                     "      }));",
-                                    "      return { transformer: { readable: piped, writable: tr.writable, options: tr.options } };",
+                                    "      var wrappedTr;",
+                                    "      try{",
+                                    "        wrappedTr=Object.create(tr, {",
+                                    "          readable: { value: piped, enumerable: true, configurable: true }",
+                                    "        });",
+                                    "      }catch(_){",
+                                    "        wrappedTr={ readable: piped, writable: tr.writable, options: tr.options, generateKeyFrame: tr.generateKeyFrame ? tr.generateKeyFrame.bind(tr) : undefined, sendKeyFrameRequest: tr.sendKeyFrameRequest ? tr.sendKeyFrameRequest.bind(tr) : undefined };",
+                                    "      }",
+                                    "      try{",
+                                    "        return Object.create(ev, {",
+                                    "          transformer: { value: wrappedTr, enumerable: true, configurable: true }",
+                                    "        });",
+                                    "      }catch(_){",
+                                    "        return { transformer: wrappedTr };",
+                                    "      }",
                                     "    }catch(_){ return ev; }",
                                     "  }",
                                     "  self.addEventListener=function(type, fn, opts){",
@@ -2361,8 +2375,22 @@ enum DesktopIdentityScripts {
                 }
 
                 window.__landerAttachShakazToPC = function (pc) {
-                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 450);
-                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 1500);
+                    if (!pc) return;
+                    try {
+                        const onState = function () {
+                            if (pc.connectionState === "connecting" || pc.connectionState === "connected" ||
+                                pc.iceConnectionState === "checking" || pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+                                attachDirectFallbackIfNeeded(pc);
+                            }
+                        };
+                        if (typeof pc.addEventListener === "function") {
+                            pc.addEventListener("connectionstatechange", onState);
+                            pc.addEventListener("iceconnectionstatechange", onState);
+                        }
+                    } catch (_) {}
+                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 350);
+                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 1200);
+                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 3000);
                 };
 
                 window.__landerSetShakazOpusActive = function (on) {
