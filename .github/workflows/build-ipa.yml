@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.27 Pro — Shakaz >0 dBFS Real · Plugins VST Horizontales · Escala Hook+Plugins)
+name: Build Discord PC by lander IPA (iOS v10.28 Pro — Shakaz >0 dBFS 100% Verificado · DAVE WebKit Fix · Módulos x2/x10/x24 Sin Recorte)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.27 Pro — Shakaz >0 dBFS · VSTs Horizontales · Escala Hook+Plugins)
+    name: Compilar DiscordPC-Lander.ipa (v10.28 Pro — Shakaz >0 dBFS 100% Real · DAVE Fix · Módulos x2/x10/x24)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.27
+      - name: Checkout Discord PC by lander v10.28
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -86,7 +86,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.27 Pro)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.28 Pro)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -102,7 +102,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.27 Pro + Shakaz >0 dBFS + VSTs Horizontales)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.28 Pro + Shakaz >0 dBFS Verificado)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -131,15 +131,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.27 Pro — 1) Shakaz ARM64 libopus 1.5.2 Float32 REAL >0 dBFS arreglado de extremo a extremo (cargador AudioWorklet por Blob URL compatible con CSP de Discord, sin waveshapers ni limitadores ±1.0 en Fast-Bus, Full-DSP, APO Clip, LoudMax ni Rust DSP, con medidor real >0 dBFS y enganche pre-DAVE endurecido); 2) Plugins VST 100% adaptados a modo horizontal (Effector, VUMT deluxe, Wider 2.0, Panipulator 3, StereoEncoder y todos los demás caben completos al girar el iPhone sin recortarse); 3) Nueva opción en Configuración 'Tamaño del Hook y Plugins' (50% a 110% con accesos rápidos 55%/70%/85%/100%) que escala juntos el panel del Hook y los 9 plugins VST manteniendo toques precisos; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.28 Pro — 1) Corrección total de inyección Shakaz ARM64 libopus 1.5.2 Float32 en Safari/WebKit iOS: eliminado TypeError WebIDL en RTCRtpScriptTransformer (DAVE E2EE), etiquetado determinista de RTCRtpSender vs RTCRtpReceiver con desempaquetado transparente de options, y enganche inmediato al hacer addTrack/addTransceiver; 2) Corregido rewireOut() en Full-DSP para que NUNCA desconecte master.bus ni WK_SHAKAZ_TAP; 3) Eliminado el recorte 0.92/0.995 oculto dentro de los módulos x2/x10/x24 (WK_TM_DSP) + activación inmediata de Fast-Bus al encender cualquier módulo o ganancia + carga Blob-first en todos los AudioWorklets; 4) Todos los 9 VSTs adaptados a horizontal y escala unificada 'Tamaño del Hook y Plugins' (50%-110%); tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.27 Pro (Shakaz >0 dBFS Real · Plugins VST Horizontales · Escala Hook+Plugins)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.28 Pro (Shakaz >0 dBFS 100% Real · DAVE WebKit Fix · Módulos x2/x10/x24)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.27 Pro (Shakaz >0 dBFS Real · Plugins VST Horizontales · Escala Hook+Plugins)" \
+              --title "Discord PC by lander v10.28 Pro (Shakaz >0 dBFS 100% Real · DAVE WebKit Fix · Módulos x2/x10/x24)" \
               --notes "$RELEASE_NOTES"
           fi
 

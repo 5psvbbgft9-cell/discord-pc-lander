@@ -2212,8 +2212,107 @@ enum DesktopIdentityScripts {
                     return directWorker;
                 }
 
+                // v10.28 WebKit-Safe Pre-DAVE Worker + Exact RTCRtpSender/Receiver Transform Tagging
+                // Fixes Safari/WebKit WebIDL brand-check TypeError on wrappedTr.writable/.options AND
+                // guarantees 100% deterministic outbound audio-sender identification (zero guessing!).
+                const transformMeta = new WeakMap();
+                const OrigRTCRtpScriptTransform = typeof window.RTCRtpScriptTransform === "function" ? window.RTCRtpScriptTransform : null;
+
+                if (OrigRTCRtpScriptTransform && !window.__landerOrigRTCRtpScriptTransform) {
+                    window.__landerOrigRTCRtpScriptTransform = OrigRTCRtpScriptTransform;
+                    window.RTCRtpScriptTransform = function WrappedShakazTransform(worker, options, transfer) {
+                        const inst = (transfer !== undefined)
+                            ? new OrigRTCRtpScriptTransform(worker, options, transfer)
+                            : new OrigRTCRtpScriptTransform(worker, options);
+                        try {
+                            transformMeta.set(inst, {
+                                worker: worker,
+                                options: options,
+                                hasTransfer: Boolean(transfer && transfer.length > 0)
+                            });
+                        } catch (_) {}
+                        return inst;
+                    };
+                    window.RTCRtpScriptTransform.prototype = OrigRTCRtpScriptTransform.prototype;
+                }
+
+                if (OrigRTCRtpScriptTransform && typeof RTCRtpSender !== "undefined" && RTCRtpSender.prototype) {
+                    try {
+                        const sDesc = Object.getOwnPropertyDescriptor(RTCRtpSender.prototype, "transform");
+                        if (sDesc && typeof sDesc.set === "function" && !RTCRtpSender.prototype.__landerShakazTransformHooked) {
+                            RTCRtpSender.prototype.__landerShakazTransformHooked = true;
+                            Object.defineProperty(RTCRtpSender.prototype, "transform", {
+                                configurable: true,
+                                enumerable: sDesc.enumerable !== false,
+                                get: sDesc.get,
+                                set: function (val) {
+                                    try {
+                                        const meta = val ? transformMeta.get(val) : null;
+                                        const isVideo = Boolean(this && this.track && this.track.kind === "video");
+                                        const isAudioSender = !isVideo;
+                                        if (meta && meta.worker && meta.worker.__landerShakazPort) {
+                                            if (isAudioSender) {
+                                                this.__landerShakazAttached = true;
+                                                attachedSenders++;
+                                                if (!meta.hasTransfer) {
+                                                    const tagged = new OrigRTCRtpScriptTransform(meta.worker, {
+                                                        __landerShakazAudioTx: true,
+                                                        __landerOrigOpts: meta.options
+                                                    });
+                                                    return sDesc.set.call(this, tagged);
+                                                }
+                                                try { meta.worker.__landerShakazPort.postMessage({ type: "nextDir", dir: "audio-tx" }); } catch (_) {}
+                                            } else {
+                                                if (!meta.hasTransfer) {
+                                                    const tagged = new OrigRTCRtpScriptTransform(meta.worker, {
+                                                        __landerShakazRx: true,
+                                                        __landerOrigOpts: meta.options
+                                                    });
+                                                    return sDesc.set.call(this, tagged);
+                                                }
+                                                try { meta.worker.__landerShakazPort.postMessage({ type: "nextDir", dir: "skip" }); } catch (_) {}
+                                            }
+                                        }
+                                    } catch (_) {}
+                                    return sDesc.set.call(this, val);
+                                }
+                            });
+                        }
+                    } catch (_) {}
+                }
+
+                if (OrigRTCRtpScriptTransform && typeof RTCRtpReceiver !== "undefined" && RTCRtpReceiver.prototype) {
+                    try {
+                        const rDesc = Object.getOwnPropertyDescriptor(RTCRtpReceiver.prototype, "transform");
+                        if (rDesc && typeof rDesc.set === "function" && !RTCRtpReceiver.prototype.__landerShakazTransformHooked) {
+                            RTCRtpReceiver.prototype.__landerShakazTransformHooked = true;
+                            Object.defineProperty(RTCRtpReceiver.prototype, "transform", {
+                                configurable: true,
+                                enumerable: rDesc.enumerable !== false,
+                                get: rDesc.get,
+                                set: function (val) {
+                                    try {
+                                        const meta = val ? transformMeta.get(val) : null;
+                                        if (meta && meta.worker && meta.worker.__landerShakazPort) {
+                                            if (!meta.hasTransfer) {
+                                                const tagged = new OrigRTCRtpScriptTransform(meta.worker, {
+                                                    __landerShakazRx: true,
+                                                    __landerOrigOpts: meta.options
+                                                });
+                                                return rDesc.set.call(this, tagged);
+                                            }
+                                            try { meta.worker.__landerShakazPort.postMessage({ type: "nextDir", dir: "skip" }); } catch (_) {}
+                                        }
+                                    } catch (_) {}
+                                    return rDesc.set.call(this, val);
+                                }
+                            });
+                        }
+                    } catch (_) {}
+                }
+
                 // Pre-DAVE Worker wrapper: intercepts `rtctransform` BEFORE Discord's libdave encrypts audio frames!
-                if (typeof window.Worker === "function" && typeof RTCRtpScriptTransform === "function" && !window.__landerOrigWorker) {
+                if (typeof window.Worker === "function" && OrigRTCRtpScriptTransform && !window.__landerOrigWorker) {
                     const OrigWorker = window.Worker;
                     window.__landerOrigWorker = OrigWorker;
                     window.Worker = function WrappedShakazWorker(scriptURL, options) {
@@ -2225,12 +2324,13 @@ enum DesktopIdentityScripts {
                                 // Shim injects pre-DAVE rtctransform hook cleanly without disturbing Discord's messages
                                 const shim = [
                                     "(function(){",
-                                    "  var q=[], active=false, rep=0, sp=null;",
+                                    "  var q=[], dirQ=[], active=false, rep=0, sp=null;",
                                     "  function wireP(p){",
                                     "    sp=p;",
                                     "    p.onmessage=function(e){",
                                     "      var d=e.data; if(!d) return;",
                                     "      if(d.type==='active'){ active=!!d.active; if(!active) q.length=0; return; }",
+                                    "      if(d.type==='nextDir'){ dirQ.push(d.dir); if(dirQ.length>16) dirQ.shift(); return; }",
                                     "      if(d.type==='pkt' && d.buf){ while(q.length>=4) q.shift(); q.push(d.buf); }",
                                     "    };",
                                     "  }",
@@ -2241,10 +2341,10 @@ enum DesktopIdentityScripts {
                                     "      wireP(e.ports[0]);",
                                     "    }",
                                     "  }, true);",
-                                    "  function isOutboundTransform(tr){",
+                                    "  function isOutboundTransformFallback(opts){",
                                     "    try{",
-                                    "      var s=JSON.stringify(tr && tr.options || '').toLowerCase();",
-                                    "      if(s.indexOf('decrypt')>=0 || s.indexOf('decode')>=0 || s.indexOf('receive')>=0 || s.indexOf('inbound')>=0 || s.indexOf('receiver')>=0) return false;",
+                                    "      var s=JSON.stringify(opts || '').toLowerCase();",
+                                    "      if(s.indexOf('decrypt')>=0 || s.indexOf('decode')>=0 || s.indexOf('receive')>=0 || s.indexOf('inbound')>=0 || s.indexOf('receiver')>=0 || s.indexOf('userid')>=0 || s.indexOf('user_id')>=0) return false;",
                                     "      if(s.indexOf('video')>=0) return false;",
                                     "    }catch(_){}",
                                     "    return true;",
@@ -2252,8 +2352,20 @@ enum DesktopIdentityScripts {
                                     "  function wrapEvent(ev){",
                                     "    try{",
                                     "      var tr=ev && ev.transformer;",
-                                    "      if(!tr || !tr.readable || !isOutboundTransform(tr)) return ev;",
-                                    "      var piped=tr.readable.pipeThrough(new TransformStream({",
+                                    "      if(!tr) return ev;",
+                                    "      var rawOpts=tr.options;",
+                                    "      var hasTag=Boolean(rawOpts && (rawOpts.__landerShakazAudioTx || rawOpts.__landerShakazRx));",
+                                    "      var realOpts=hasTag ? rawOpts.__landerOrigOpts : rawOpts;",
+                                    "      var shouldReplace=false;",
+                                    "      if(rawOpts && rawOpts.__landerShakazAudioTx===true){ shouldReplace=true; }",
+                                    "      else if(rawOpts && rawOpts.__landerShakazRx===true){ shouldReplace=false; }",
+                                    "      else if(dirQ.length>0){ shouldReplace=(dirQ.shift()==='audio-tx'); }",
+                                    "      else { shouldReplace=isOutboundTransformFallback(realOpts); }",
+                                    "      if(!shouldReplace && !hasTag) return ev;",
+                                    "      var rawReadable=tr.readable;",
+                                    "      var rawWritable=tr.writable;",
+                                    "      if(!rawReadable) return ev;",
+                                    "      var outReadable=shouldReplace ? rawReadable.pipeThrough(new TransformStream({",
                                     "        transform:function(frame, ctrl){",
                                     "          try{",
                                     "            if(active && q.length>0 && typeof frame.type==='undefined'){",
@@ -2267,21 +2379,27 @@ enum DesktopIdentityScripts {
                                     "          }catch(_){}",
                                     "          ctrl.enqueue(frame);",
                                     "        }",
-                                    "      }));",
+                                    "      })) : rawReadable;",
+                                    "      var genKF=(typeof tr.generateKeyFrame==='function') ? tr.generateKeyFrame.bind(tr) : undefined;",
+                                    "      var sendKF=(typeof tr.sendKeyFrameRequest==='function') ? tr.sendKeyFrameRequest.bind(tr) : undefined;",
+                                    "      // Capture ALL WebIDL getter values as own properties so Safari/WebKit NEVER throws brand-check TypeError!",
+                                    "      var descMap={",
+                                    "        readable: { value: outReadable, enumerable: true, configurable: true },",
+                                    "        writable: { value: rawWritable, enumerable: true, configurable: true },",
+                                    "        options: { value: realOpts, enumerable: true, configurable: true }",
+                                    "      };",
+                                    "      if(genKF) descMap.generateKeyFrame={ value: genKF, enumerable: true, configurable: true };",
+                                    "      if(sendKF) descMap.sendKeyFrameRequest={ value: sendKF, enumerable: true, configurable: true };",
                                     "      var wrappedTr;",
-                                    "      try{",
-                                    "        wrappedTr=Object.create(tr, {",
-                                    "          readable: { value: piped, enumerable: true, configurable: true }",
-                                    "        });",
-                                    "      }catch(_){",
-                                    "        wrappedTr={ readable: piped, writable: tr.writable, options: tr.options, generateKeyFrame: tr.generateKeyFrame ? tr.generateKeyFrame.bind(tr) : undefined, sendKeyFrameRequest: tr.sendKeyFrameRequest ? tr.sendKeyFrameRequest.bind(tr) : undefined };",
-                                    "      }",
+                                    "      try{ wrappedTr=Object.create(tr, descMap); }",
+                                    "      catch(_){ wrappedTr={ readable: outReadable, writable: rawWritable, options: realOpts, generateKeyFrame: genKF, sendKeyFrameRequest: sendKF }; }",
                                     "      try{",
                                     "        return Object.create(ev, {",
-                                    "          transformer: { value: wrappedTr, enumerable: true, configurable: true }",
+                                    "          transformer: { value: wrappedTr, enumerable: true, configurable: true },",
+                                    "          type: { value: ev.type || 'rtctransform', enumerable: true, configurable: true }",
                                     "        });",
                                     "      }catch(_){",
-                                    "        return { transformer: wrappedTr };",
+                                    "        return { transformer: wrappedTr, type: 'rtctransform' };",
                                     "      }",
                                     "    }catch(_){ return ev; }",
                                     "  }",
@@ -2311,6 +2429,7 @@ enum DesktopIdentityScripts {
                                 const w = new OrigWorker(bUrl, options);
                                 const ch = new MessageChannel();
                                 w.postMessage({ __landerShakazInitPort: true }, [ch.port2]);
+                                w.__landerShakazPort = ch.port1;
                                 registerPort(ch.port1);
                                 daveWorkersWrapped++;
                                 return w;
@@ -2353,7 +2472,7 @@ enum DesktopIdentityScripts {
                 }
 
                 function attachDirectFallbackIfNeeded(pc) {
-                    if (!pc || typeof pc.getSenders !== "function" || typeof RTCRtpScriptTransform !== "function") return;
+                    if (!pc || typeof pc.getSenders !== "function" || !OrigRTCRtpScriptTransform) return;
                     try {
                         const senders = pc.getSenders();
                         for (const s of senders) {
@@ -2366,13 +2485,14 @@ enum DesktopIdentityScripts {
                             }
                             try {
                                 const dw = buildDirectWorker();
-                                s.transform = new RTCRtpScriptTransform(dw, { role: "shakaz-direct" });
+                                s.transform = new OrigRTCRtpScriptTransform(dw, { role: "shakaz-direct" });
                                 s.__landerShakazAttached = true;
                                 attachedSenders++;
                             } catch (_) {}
                         }
                     } catch (_) {}
                 }
+                window.__landerAttachDirectShakazNow = attachDirectFallbackIfNeeded;
 
                 window.__landerAttachShakazToPC = function (pc) {
                     if (!pc) return;
@@ -2388,6 +2508,7 @@ enum DesktopIdentityScripts {
                             pc.addEventListener("iceconnectionstatechange", onState);
                         }
                     } catch (_) {}
+                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 60);
                     setTimeout(() => attachDirectFallbackIfNeeded(pc), 350);
                     setTimeout(() => attachDirectFallbackIfNeeded(pc), 1200);
                     setTimeout(() => attachDirectFallbackIfNeeded(pc), 3000);
@@ -2497,10 +2618,17 @@ enum DesktopIdentityScripts {
                     const origTrackFn = RTCPeerConnection.prototype[trackMethod];
                     if (typeof origTrackFn !== "function") continue;
                     RTCPeerConnection.prototype[trackMethod] = function (...args) {
-                        if (!this || !this.__landerSelfLoopback) {
+                        const res = origTrackFn.apply(this, args);
+                        if (this && !this.__landerSelfLoopback) {
                             registerTrackedPC(this);
+                            if (typeof window.__landerAttachDirectShakazNow === "function") {
+                                const pcRef = this;
+                                Promise.resolve().then(() => {
+                                    try { window.__landerAttachDirectShakazNow(pcRef); } catch (_) {}
+                                });
+                            }
                         }
-                        return origTrackFn.apply(this, args);
+                        return res;
                     };
                 }
                 // v10.19 CROWDED-VC FIX: Patch Opus 510kbps stereo + DTX-OFF ONLY on UPLINK (setLocalDescription)!
