@@ -1026,7 +1026,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             // high resolutions (1080p / 2K / 3K / 4K / 5K). Switching 1080p->3K or 4K->5K changes
             // ONLY cssScale & virtualW/virtualH in-place — ZERO WKWebView.bounds reallocation,
             // ZERO GPU double-buffering VRAM spike, ZERO Jetsam restarts on 4 GB iPhone 11!
-            let fixedFactor: Double = (ramGB <= 4.5) ? 0.84 : 1.0
+            let fixedFactor: Double = (ramGB <= 4.5) ? 0.80 : ((ramGB <= 6.5) ? 0.94 : 1.0)
             let effectivePhysArea = max(180_000.0, maxPhysArea * fixedFactor)
             let screenAspect = max(0.25, min(4.0, Double(viewWidth) / max(Double(viewHeight), 1.0)))
             let aspect = isUniformZoom ? screenAspect : max(0.25, min(4.0, virtualW / max(virtualH, 1.0)))
@@ -1512,6 +1512,7 @@ struct DesktopWebView: UIViewRepresentable {
         private var isRemoteVideoActive: Bool = false
         private var memoryPressureThrottled: Bool = false
         private var screenSharePauseUntil: CFAbsoluteTime = 0
+        private var lastVcChatMemPurgeAt: CFAbsoluteTime = 0
 
         // v10.15 Zero-JSC-Compile Native Mic IPC Coalescer (max 1 callAsyncJavaScript in flight!)
         private var nativeMicIPCInFlight: Bool = false
@@ -2143,10 +2144,25 @@ struct DesktopWebView: UIViewRepresentable {
 
             case "callStarted":
                 // v10.21: NEVER evaluate JS memory trims right in the middle of WebRTC ICE handshake!
+                // v10.31: Free host-side URLCache & updater caches silently for extra Jetsam headroom during VC.
+                URLCache.shared.removeAllCachedResponses()
+                DiscordUpdaterModule.shared.releaseTransientMemory()
                 DiscordVoiceModule.shared.beginCallAudio(
                     mode: prefs.callAudioMode,
                     speakerPreferred: prefs.speakerRoutePreferred
                 )
+
+            case "chatNavInVC":
+                // v10.31 ANTI-JETSAM VC CHAT SWITCH:
+                // When opening a chat channel while in VC, trim host URLCache immediately and on <=6.5 GB iPhones
+                // purge WebKit decoded bitmap MemoryCache (rate-limited) so opening GIF/media chats NEVER hits Jetsam!
+                let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+                let nowSec = CFAbsoluteTimeGetCurrent()
+                let shouldPurgeWK = (ramGB <= 6.5) && ((nowSec - lastVcChatMemPurgeAt) >= 8.0)
+                if shouldPurgeWK {
+                    lastVcChatMemPurgeAt = nowSec
+                }
+                trimTransientMemory(includeWebMemory: false, purgeWebKitMemoryCache: shouldPurgeWK, lowMem: false)
 
             case "callEnded":
                 resetNativeMicIPC()

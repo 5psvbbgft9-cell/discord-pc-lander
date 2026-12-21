@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.30 Pro — Autoescucha Opus Real >0 dB Audífonos + Verdad 100%)
+name: Build Discord PC by lander IPA (iOS v10.31 Pro — Anti-Reinicio VC+Chat · QuickHaas Fix · Bypass Real VST)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.30 Pro — Autoescucha Opus Real >0 dB)
+    name: Compilar DiscordPC-Lander.ipa (v10.31 Pro — Anti-Reinicio VC+Chat + Plugins 100% Fix)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.30
+      - name: Checkout Discord PC by lander v10.31
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -86,7 +86,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.30 Pro)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.31 Pro)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -102,7 +102,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.30 Pro + Autoescucha Opus Real >0 dB)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.31 Pro + Anti-Reinicio VC+Chat + Plugins Fix)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -131,15 +131,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.30 Pro — Autoescucha Opus Real para Audífonos con 100% Verdad: 1) Rust ARM64 libopus 1.5.2 decodifica en vivo cada paquete Opus real con opus_decode_float para medir los dBFS REALES decodificados (imposible de falsificar); 2) Autoescucha reproduce el audio Opus real decodificado con referencia calibrada de -18 dB en audífonos para que escuches al oído el salto real por encima de 0 dBFS sin recorte del DAC; 3) Indicador 100% honesto en Autoescucha que te dice exactamente si pasas de 0 dBFS o no y si ya está inyectando paquetes en llamada; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.31 Pro — 3 Fixes Definitivos: 1) Anti-Reinicio Jetsam al abrir chats en VC: límite de decodificadores VideoToolbox para GIFs/videos en chat durante llamada, content-visibility:auto en mensajes fuera de pantalla, cap de 640px a adjuntos media.discordapp.net en VC, purga rápida en 350ms y silencio 90% más liviano en IPC Opus; 2) Quick Haas y los 9 plugins VST cierran al primer toque (eliminado bug de ID duplicado #qh-cls y botón × ampliado a 32×32px con prioridad táctil); 3) Apagar cualquier plugin corta el efecto DSP 100% al instante (_widerBypass sincronizado al motor, limpieza de nodos legacy, flush inmediato sin debounce y snap a 0ms en delays); tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.30 Pro (Autoescucha Opus Real >0 dB Audífonos · Verdad 100%)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.31 Pro (Anti-Reinicio VC+Chat · QuickHaas & Bypass VST 100%)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.30 Pro (Autoescucha Opus Real >0 dB Audífonos · Verdad 100%)" \
+              --title "Discord PC by lander v10.31 Pro (Anti-Reinicio VC+Chat · QuickHaas & Bypass VST 100%)" \
               --notes "$RELEASE_NOTES"
           fi
 

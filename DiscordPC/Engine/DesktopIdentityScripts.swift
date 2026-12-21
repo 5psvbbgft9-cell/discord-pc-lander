@@ -1600,17 +1600,30 @@ enum DesktopIdentityScripts {
                             }
                         }
                     }
-                    // Pause detached or ended non-WebRTC <video> elements WITHOUT calling getBoundingClientRect()
-                    // (zero forced synchronous layout reflows!)
+                    // Pause detached, ended, or excess autoplaying chat GIF <video> elements WITHOUT calling getBoundingClientRect()
+                    // (zero forced synchronous layout reflows; caps iOS VideoToolbox decoders while in VC!)
+                    const inVcNow = Boolean(window.__landerInVCFlag || window.__landerLowMemFlag);
                     const videos = document.querySelectorAll("video");
+                    let liveChatGifVideos = 0;
                     for (let i = 0; i < videos.length; i++) {
                         const v = videos[i];
                         if (!v || v.srcObject) continue;
+                        const isChatGifLoop = Boolean(v.muted && !v.controls && (v.autoplay || v.loop));
                         if (!v.isConnected || v.ended) {
                             if (!v.paused) {
                                 try { v.pause(); } catch (_) {}
                             }
                             if (v.readyState > 0) {
+                                try { v.preload = "none"; } catch (_) {}
+                            }
+                        } else if (inVcNow && isChatGifLoop) {
+                            if (!v.paused) {
+                                liveChatGifVideos++;
+                                if (liveChatGifVideos > 1) {
+                                    try { v.pause(); } catch (_) {}
+                                    try { v.preload = "none"; } catch (_) {}
+                                }
+                            } else if (v.readyState > 0 && v.preload !== "none") {
                                 try { v.preload = "none"; } catch (_) {}
                             }
                         } else if (v.paused && v.readyState > 0 && v.preload !== "none") {
@@ -4240,6 +4253,7 @@ enum DesktopIdentityScripts {
                     "[class*='backdrop_'], [class*='blur_'], [class*='glass_'], [class*='popout_'], [class*='menu_'] { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; -webkit-filter: none !important; filter: none !important; }",
                     "[class*='scroller_'] { -webkit-overflow-scrolling: touch !important; overscroll-behavior: contain !important; contain: layout style !important; }",
                     "[id^='chat-messages-'], [class*='membersWrap_'], [class*='tile_'], [class*='participant_'] { contain: layout style !important; }",
+                    "body.lander-in-vc [id^='chat-messages-'] { content-visibility: auto !important; contain-intrinsic-size: auto 76px !important; }",
                     "[class*='messageListItem_'], [class*='channel_'], [class*='listItem_'] { transition: none !important; }",
                     "[class*='profileEffects_'], [class*='profileEffect_'] { animation: none !important; transition: none !important; }",
                     "body.lander-in-vc [class*='avatarDecoration_'], body.lander-in-vc [class*='profileEffects_'], body.lander-in-vc [class*='nameplate_'], html.lander-low-mem [class*='avatarDecoration_'], html.lander-low-mem [class*='profileEffects_'], html.lander-low-mem [class*='nameplate_'] { display: none !important; }",
@@ -5002,11 +5016,51 @@ enum DesktopIdentityScripts {
                     const RE_ANIM = /([?&]animated=)true\b/i;
                     const RE_PASS = /([?&]passthrough=)true\b/i;
 
+                    const RE_WIDTH_Q = /([?&]width=)(\d+)\b/i;
+                    const RE_HEIGHT_Q = /([?&]height=)(\d+)\b/i;
+                    const RE_IMG_EXT = /\.(?:png|jpe?g|webp|gif)(?:\?|$)/i;
+
+                    const clampMediaDims = (u, maxDim) => {
+                        let out = u;
+                        const wm = out.match(RE_WIDTH_Q);
+                        const hm = out.match(RE_HEIGHT_Q);
+                        if (wm || hm) {
+                            const w = wm ? parseInt(wm[2], 10) : 0;
+                            const h = hm ? parseInt(hm[2], 10) : 0;
+                            const big = Math.max(w, h);
+                            if (big > maxDim) {
+                                const ratio = maxDim / big;
+                                if (wm && w > 0) out = out.replace(RE_WIDTH_Q, "$1" + Math.max(64, Math.round(w * ratio)));
+                                if (hm && h > 0) out = out.replace(RE_HEIGHT_Q, "$1" + Math.max(64, Math.round(h * ratio)));
+                            }
+                        } else if (out.indexOf("media.discordapp.net/attachments/") !== -1 && RE_IMG_EXT.test(out)) {
+                            const sep = out.indexOf("?") !== -1 ? "&" : "?";
+                            out = out + sep + "width=" + maxDim + "&format=webp";
+                        }
+                        return out;
+                    };
+
                     const rewriteHiResAvatarUrl = (url) => {
                         if (typeof url !== "string" || url.length < 24) return url;
-                        if (url.indexOf("cdn.discordapp.com/") === -1 && url.indexOf("media.discordapp.net/") === -1) return url;
-                        if (url.indexOf("/attachments/") !== -1) return url;
+                        const isCdn = url.indexOf("cdn.discordapp.com/") !== -1;
+                        const isMedia = url.indexOf("media.discordapp.net/") !== -1;
+                        const isExt = url.indexOf("discordapp.net/external/") !== -1;
+                        if (!isCdn && !isMedia && !isExt) return url;
                         const lowMem = Boolean(window.__landerInVCFlag || window.__landerLowMemFlag);
+                        if (url.indexOf("/attachments/") !== -1 || isExt) {
+                            if (!lowMem || isCdn) return url;
+                            const cacheKeyA = "A1" + url;
+                            const cachedA = imgUrlCache.get(cacheKeyA);
+                            if (cachedA !== undefined) return cachedA;
+                            let outA = clampMediaDims(url, 640);
+                            outA = outA.replace(RE_ANIM, "$1false");
+                            if (imgUrlCache.size >= 500) {
+                                const fk = imgUrlCache.keys().next().value;
+                                if (fk !== undefined) imgUrlCache.delete(fk);
+                            }
+                            imgUrlCache.set(cacheKeyA, outA);
+                            return outA;
+                        }
                         const cacheKey = (lowMem ? "1" : "0") + url;
                         const cached = imgUrlCache.get(cacheKey);
                         if (cached !== undefined) return cached;
@@ -5056,6 +5110,9 @@ enum DesktopIdentityScripts {
                             if (img && img.decoding !== "async" && img.decoding !== "sync") {
                                 img.decoding = "async";
                             }
+                            if (img && !img.getAttribute("loading")) {
+                                img.loading = "lazy";
+                            }
                         } catch (_) {}
                     };
                     const imgSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
@@ -5099,20 +5156,78 @@ enum DesktopIdentityScripts {
                         }
                     } catch (_) {}
 
-                    // v10.19 CHANNEL-SWITCH MEMORY TRIMMER (zero-reflow, debounced 2.2s):
-                    // Frees detached videos & stale blobs from previous channels when moving between channels in VC.
+                    // v10.31 IN-VC CHAT VIDEO/GIF DECODER CAP:
+                    // Opening a GIF-heavy chat while in VC can spawn 6-10 hardware VideoToolbox decoders (40-80MB each)
+                    // and trigger an immediate iOS Jetsam crash. Cap silent autoplaying chat GIF <video> loops to 1 at a time in VC
+                    // while NEVER touching WebRTC (srcObject), <audio>, or user-controlled videos!
+                    try {
+                        if (!HTMLMediaElement.prototype.__landerVcVideoCapWrapped && typeof HTMLMediaElement.prototype.play === "function") {
+                            HTMLMediaElement.prototype.__landerVcVideoCapWrapped = true;
+                            const origMediaPlay = HTMLMediaElement.prototype.play;
+                            const activeChatGifSet = new Set();
+                            HTMLMediaElement.prototype.play = function () {
+                                try {
+                                    const inVc = Boolean(window.__landerInVCFlag || window.__landerLowMemFlag);
+                                    if (
+                                        inVc &&
+                                        this &&
+                                        this.tagName === "VIDEO" &&
+                                        !this.srcObject &&
+                                        this.muted &&
+                                        !this.controls &&
+                                        (this.autoplay || this.loop)
+                                    ) {
+                                        for (const prev of Array.from(activeChatGifSet)) {
+                                            if (!prev || !prev.isConnected || prev.paused || prev.ended) {
+                                                activeChatGifSet.delete(prev);
+                                            }
+                                        }
+                                        if (activeChatGifSet.size >= 1 && !activeChatGifSet.has(this)) {
+                                            try { this.preload = "none"; } catch (_) {}
+                                            return Promise.resolve();
+                                        }
+                                        activeChatGifSet.add(this);
+                                    }
+                                } catch (_) {}
+                                return origMediaPlay.apply(this, arguments);
+                            };
+                        }
+                    } catch (_) {}
+
+                    // v10.31 FAST CHANNEL-SWITCH MEMORY TRIMMER (350ms + 1800ms in VC):
+                    // Frees detached videos, stale blobs, and notifies Swift to trim host caches BEFORE iOS Jetsam strikes!
                     try {
                         if (!window.__landerNavTrimHooked && window.history) {
                             window.__landerNavTrimHooked = true;
+                            let navFastTimer = null;
                             let navTrimTimer = null;
+                            let lastSwiftNavTrimAt = 0;
                             const scheduleNavTrim = () => {
+                                if (navFastTimer !== null) clearTimeout(navFastTimer);
                                 if (navTrimTimer !== null) clearTimeout(navTrimTimer);
+                                const inVc = Boolean(window.__landerInVCFlag || window.__landerLowMemFlag);
+                                if (inVc) {
+                                    navFastTimer = setTimeout(() => {
+                                        navFastTimer = null;
+                                        if (!document.hidden && typeof window.__landerTrimWebMemory === "function") {
+                                            try { window.__landerTrimWebMemory(); } catch (_) {}
+                                        }
+                                        const now = Date.now();
+                                        if (now - lastSwiftNavTrimAt > 4000) {
+                                            lastSwiftNavTrimAt = now;
+                                            try {
+                                                const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.landerAudioBridge;
+                                                if (h) h.postMessage({ event: "chatNavInVC" });
+                                            } catch (_) {}
+                                        }
+                                    }, 350);
+                                }
                                 navTrimTimer = setTimeout(() => {
                                     navTrimTimer = null;
                                     if (!document.hidden && typeof window.__landerTrimWebMemory === "function") {
                                         try { window.__landerTrimWebMemory(); } catch (_) {}
                                     }
-                                }, 2200);
+                                }, 1800);
                             };
                             const origPushState = history.pushState;
                             if (typeof origPushState === "function") {
