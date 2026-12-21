@@ -342,8 +342,10 @@ mod tests {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn reset_global_opus_for_test() {
-        if let Ok(mut guard) = ENCODER.lock() {
-            *guard = None;
+        if let Some(m) = ENCODER.get() {
+            if let Ok(mut guard) = m.lock() {
+                *guard = None;
+            }
         }
         assert_eq!(init_encoder(510_000), 1);
     }
