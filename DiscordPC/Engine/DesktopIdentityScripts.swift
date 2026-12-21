@@ -17,6 +17,7 @@ enum DesktopIdentityScripts {
     static let audioStateHandlerName: String = "audioState"
     static let nativeFetchHandlerName: String = "nativeFetch"
     static let nativeAudioPullHandlerName: String = "landerAudioPull"
+    static let opusTxHandlerName: String = "landerOpusTx"
 
     static func identityBootstrapScript(
         releaseChannel: String,
@@ -2131,12 +2132,288 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             };
 
+            // v10.26 NATIVE SHAKAZ LIBOPUS FLOAT32 (>0 dBFS) PRE-DAVE WEBRTC OPUS INJECTOR
+            // Replaces outgoing RTCEncodedAudioFrame.data with real ARM64 libopus `opus_encode_float()`
+            // unclipped Float32 (> ±1.0) RFC 6716 packets BEFORE DAVE E2EE & DTLS-SRTP!
+            (function installShakazOpusInjector() {
+                if (window.__landerShakazOpusInjector) return;
+                const ports = new Set();
+                let isActive = false;
+                let framesPushed = 0;
+                let packetsReplaced = 0;
+                let directWorker = null;
+                let directPort = null;
+                let attachedSenders = 0;
+                let daveWorkersWrapped = 0;
+
+                function registerPort(port) {
+                    if (!port) return;
+                    ports.add(port);
+                    try {
+                        port.onmessage = function (ev) {
+                            if (ev && ev.data && typeof ev.data.replaced === "number") {
+                                packetsReplaced = ev.data.replaced;
+                            }
+                        };
+                        port.postMessage({ type: "active", active: isActive });
+                    } catch (_) {}
+                }
+
+                function buildDirectWorker() {
+                    if (directWorker) return directWorker;
+                    const code = [
+                        "var q=[], active=false, rep=0;",
+                        "function wirePort(p){",
+                        "  p.onmessage=function(e){",
+                        "    var d=e.data; if(!d) return;",
+                        "    if(d.type==='active'){ active=!!d.active; if(!active) q.length=0; return; }",
+                        "    if(d.type==='pkt' && d.buf){",
+                        "      while(q.length>=4) q.shift();",
+                        "      q.push(d.buf);",
+                        "    }",
+                        "  };",
+                        "}",
+                        "self.onmessage=function(e){",
+                        "  if(e.data && e.data.__landerShakazInitPort && e.ports && e.ports[0]){",
+                        "    self.__sp=e.ports[0]; wirePort(self.__sp);",
+                        "  }",
+                        "};",
+                        "self.onrtctransform=function(ev){",
+                        "  try{",
+                        "    var tr=ev.transformer;",
+                        "    tr.readable.pipeThrough(new TransformStream({",
+                        "      transform:function(frame, ctrl){",
+                        "        try{",
+                        "          if(active && q.length>0 && typeof frame.type==='undefined'){",
+                        "            while(q.length>3) q.shift();",
+                        "            var buf=q.shift();",
+                        "            if(buf && buf.byteLength>0){",
+                        "              frame.data=buf;",
+                        "              rep++;",
+                        "              if((rep%25)===0 && self.__sp){ try{self.__sp.postMessage({replaced:rep});}catch(_){} }",
+                        "            }",
+                        "          }",
+                        "        }catch(_){}",
+                        "        ctrl.enqueue(frame);",
+                        "      }",
+                        "    })).pipeTo(tr.writable).catch(function(){});",
+                        "  }catch(_){}",
+                        "};"
+                    ].join("\n");
+                    const blob = new Blob([code], { type: "application/javascript" });
+                    const url = URL.createObjectURL(blob);
+                    const OrigW = window.__landerOrigWorker || window.Worker;
+                    const w = new OrigW(url, { name: "lander-shakaz-opus-direct" });
+                    const ch = new MessageChannel();
+                    w.postMessage({ __landerShakazInitPort: true }, [ch.port2]);
+                    directWorker = w;
+                    directPort = ch.port1;
+                    registerPort(directPort);
+                    return directWorker;
+                }
+
+                // Pre-DAVE Worker wrapper: intercepts `rtctransform` BEFORE Discord's libdave encrypts audio frames!
+                if (typeof window.Worker === "function" && typeof RTCRtpScriptTransform === "function" && !window.__landerOrigWorker) {
+                    const OrigWorker = window.Worker;
+                    window.__landerOrigWorker = OrigWorker;
+                    window.Worker = function WrappedShakazWorker(scriptURL, options) {
+                        try {
+                            const rawUrl = String(scriptURL || "");
+                            if (rawUrl && !(options && options.name === "lander-shakaz-opus-direct")) {
+                                const absUrl = new URL(rawUrl, location.href).href;
+                                const isMod = Boolean(options && options.type === "module");
+                                // Shim injects pre-DAVE rtctransform hook cleanly without disturbing Discord's messages
+                                const shim = [
+                                    "(function(){",
+                                    "  var q=[], active=false, rep=0, sp=null;",
+                                    "  function wireP(p){",
+                                    "    sp=p;",
+                                    "    p.onmessage=function(e){",
+                                    "      var d=e.data; if(!d) return;",
+                                    "      if(d.type==='active'){ active=!!d.active; if(!active) q.length=0; return; }",
+                                    "      if(d.type==='pkt' && d.buf){ while(q.length>=4) q.shift(); q.push(d.buf); }",
+                                    "    };",
+                                    "  }",
+                                    "  var origAdd=self.addEventListener.bind(self);",
+                                    "  origAdd('message', function(e){",
+                                    "    if(e && e.data && e.data.__landerShakazInitPort && e.ports && e.ports[0]){",
+                                    "      e.stopImmediatePropagation();",
+                                    "      wireP(e.ports[0]);",
+                                    "    }",
+                                    "  }, true);",
+                                    "  function isOutboundTransform(tr){",
+                                    "    try{",
+                                    "      var s=JSON.stringify(tr && tr.options || '').toLowerCase();",
+                                    "      if(s.indexOf('decrypt')>=0 || s.indexOf('decode')>=0 || s.indexOf('receive')>=0) return false;",
+                                    "      if(s.indexOf('video')>=0) return false;",
+                                    "    }catch(_){}",
+                                    "    return true;",
+                                    "  }",
+                                    "  function wrapEvent(ev){",
+                                    "    try{",
+                                    "      var tr=ev && ev.transformer;",
+                                    "      if(!tr || !tr.readable || !isOutboundTransform(tr)) return ev;",
+                                    "      var piped=tr.readable.pipeThrough(new TransformStream({",
+                                    "        transform:function(frame, ctrl){",
+                                    "          try{",
+                                    "            if(active && q.length>0 && typeof frame.type==='undefined'){",
+                                    "              while(q.length>3) q.shift();",
+                                    "              var buf=q.shift();",
+                                    "              if(buf && buf.byteLength>0){",
+                                    "                frame.data=buf; rep++;",
+                                    "                if((rep%25)===0 && sp){ try{sp.postMessage({replaced:rep});}catch(_){} }",
+                                    "              }",
+                                    "            }",
+                                    "          }catch(_){}",
+                                    "          ctrl.enqueue(frame);",
+                                    "        }",
+                                    "      }));",
+                                    "      return { transformer: { readable: piped, writable: tr.writable, options: tr.options } };",
+                                    "    }catch(_){ return ev; }",
+                                    "  }",
+                                    "  self.addEventListener=function(type, fn, opts){",
+                                    "    if(type==='rtctransform' && typeof fn==='function'){",
+                                    "      return origAdd(type, function(ev){ return fn.call(this, wrapEvent(ev)); }, opts);",
+                                    "    }",
+                                    "    return origAdd(type, fn, opts);",
+                                    "  };",
+                                    "  var userOnRtc=null;",
+                                    "  try{",
+                                    "    Object.defineProperty(self, 'onrtctransform', {",
+                                    "      configurable:true,",
+                                    "      get:function(){ return userOnRtc; },",
+                                    "      set:function(fn){",
+                                    "        userOnRtc=fn;",
+                                    "        if(typeof fn==='function'){",
+                                    "          origAdd('rtctransform', function(ev){ return fn.call(self, wrapEvent(ev)); });",
+                                    "        }",
+                                    "      }",
+                                    "    });",
+                                    "  }catch(_){}",
+                                    "})();",
+                                    isMod ? ("import(" + JSON.stringify(absUrl) + ");") : ("importScripts(" + JSON.stringify(absUrl) + ");")
+                                ].join("\n");
+                                const bUrl = URL.createObjectURL(new Blob([shim], { type: "application/javascript" }));
+                                const w = new OrigWorker(bUrl, options);
+                                const ch = new MessageChannel();
+                                w.postMessage({ __landerShakazInitPort: true }, [ch.port2]);
+                                registerPort(ch.port1);
+                                daveWorkersWrapped++;
+                                return w;
+                            }
+                        } catch (_) {}
+                        return new OrigWorker(scriptURL, options);
+                    };
+                    window.Worker.prototype = OrigWorker.prototype;
+                }
+
+                // Also wrap legacy RTCRtpSender.prototype.createEncodedStreams if ever used
+                if (typeof RTCRtpSender !== "undefined" && RTCRtpSender.prototype && typeof RTCRtpSender.prototype.createEncodedStreams === "function") {
+                    const origCES = RTCRtpSender.prototype.createEncodedStreams;
+                    const mainQueue = [];
+                    window.__landerShakazMainQueue = mainQueue;
+                    RTCRtpSender.prototype.createEncodedStreams = function (...args) {
+                        const streams = origCES.apply(this, args);
+                        try {
+                            if (this && this.track && this.track.kind === "audio" && streams && streams.readable) {
+                                const piped = streams.readable.pipeThrough(new TransformStream({
+                                    transform(frame, ctrl) {
+                                        try {
+                                            if (isActive && mainQueue.length > 0 && typeof frame.type === "undefined") {
+                                                while (mainQueue.length > 3) mainQueue.shift();
+                                                const buf = mainQueue.shift();
+                                                if (buf && buf.byteLength > 0) {
+                                                    frame.data = buf;
+                                                    packetsReplaced++;
+                                                }
+                                            }
+                                        } catch (_) {}
+                                        ctrl.enqueue(frame);
+                                    }
+                                }));
+                                return { readable: piped, writable: streams.writable };
+                            }
+                        } catch (_) {}
+                        return streams;
+                    };
+                }
+
+                function attachDirectFallbackIfNeeded(pc) {
+                    if (!pc || typeof pc.getSenders !== "function" || typeof RTCRtpScriptTransform !== "function") return;
+                    try {
+                        const senders = pc.getSenders();
+                        for (const s of senders) {
+                            if (!s || !s.track || s.track.kind !== "audio" || s.__landerShakazAttached) continue;
+                            if (s.transform) {
+                                // Discord already attached DAVE RTCRtpScriptTransform (wrapped pre-DAVE via Worker shim!)
+                                s.__landerShakazAttached = true;
+                                attachedSenders++;
+                                continue;
+                            }
+                            try {
+                                const dw = buildDirectWorker();
+                                s.transform = new RTCRtpScriptTransform(dw, { role: "shakaz-direct" });
+                                s.__landerShakazAttached = true;
+                                attachedSenders++;
+                            } catch (_) {}
+                        }
+                    } catch (_) {}
+                }
+
+                window.__landerAttachShakazToPC = function (pc) {
+                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 450);
+                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 1500);
+                };
+
+                window.__landerSetShakazOpusActive = function (on) {
+                    isActive = Boolean(on);
+                    ports.forEach((p) => {
+                        try { p.postMessage({ type: "active", active: isActive }); } catch (_) {}
+                    });
+                    if (!isActive && window.__landerShakazMainQueue) {
+                        window.__landerShakazMainQueue.length = 0;
+                    }
+                };
+
+                window.__landerPushShakazOpusPacket = function (u8) {
+                    if (!isActive || !u8 || !u8.byteLength) return;
+                    framesPushed++;
+                    if (window.__landerShakazMainQueue) {
+                        while (window.__landerShakazMainQueue.length >= 4) window.__landerShakazMainQueue.shift();
+                        window.__landerShakazMainQueue.push(u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength));
+                    }
+                    const portList = Array.from(ports);
+                    for (let i = 0; i < portList.length; i++) {
+                        try {
+                            const copy = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+                            portList[i].postMessage({ type: "pkt", buf: copy }, [copy]);
+                        } catch (_) {}
+                    }
+                };
+
+                window.__landerGetShakazOpusState = function () {
+                    return {
+                        supported: typeof RTCRtpScriptTransform === "function",
+                        active: isActive,
+                        ports: ports.size,
+                        daveWorkersWrapped: daveWorkersWrapped,
+                        attachedSenders: attachedSenders,
+                        framesPushed: framesPushed,
+                        packetsReplaced: packetsReplaced
+                    };
+                };
+                window.__landerShakazOpusInjector = true;
+            })();
+
             function registerTrackedPC(pc) {
                 if (!pc || pc.__landerSelfLoopback || pc.__landerTrackedPC) return;
                 pc.__landerTrackedPC = true;
                 window.__landerAllPCs.add(pc);
                 if (typeof window.__landerCleanupPreviousVC === "function") {
                     window.__landerCleanupPreviousVC(pc);
+                }
+                if (typeof window.__landerAttachShakazToPC === "function") {
+                    window.__landerAttachShakazToPC(pc);
                 }
                 const applyBitrateCapUnlock = () => {
                     if (pc.__landerBitrateApplied) return;

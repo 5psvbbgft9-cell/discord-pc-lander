@@ -2,6 +2,7 @@ mod arrpc;
 mod cache;
 mod dsp;
 mod gateway;
+mod opus_tx;
 mod zoom;
 
 use serde::Serialize;
@@ -27,7 +28,7 @@ unsafe fn from_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 
 #[no_mangle]
 pub extern "C" fn discord_rs_version() -> *mut c_char {
-    into_c_string("discord-core-rs 10.25.0 (Equibop iOS ARM64 · Shakaz 510k)".to_string())
+    into_c_string("discord-core-rs 10.26.0 (Equibop iOS ARM64 · Shakaz 510k)".to_string())
 }
 
 #[no_mangle]
@@ -177,7 +178,7 @@ pub extern "C" fn discord_rs_engine_stats_json() -> *mut c_char {
     let (entries, bytes) = cache::stats();
     let rpc = arrpc::status();
     let stats = EngineStats {
-        version: "10.25.0",
+        version: "10.26.0",
         arch: std::env::consts::ARCH,
         cache_entries: entries,
         cache_bytes: bytes,
@@ -187,6 +188,38 @@ pub extern "C" fn discord_rs_engine_stats_json() -> *mut c_char {
     };
     let json = serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_string());
     into_c_string(json)
+}
+
+
+#[no_mangle]
+pub extern "C" fn discord_rs_opus_init(bitrate_bps: i32) -> i32 {
+    opus_tx::init_encoder(bitrate_bps)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_opus_encode_f32_b64(
+    pcm_f32_b64: *const c_char,
+    tx_gain: f32,
+    bitrate_bps: i32,
+    out_peak_db: *mut f32,
+) -> *mut c_char {
+    let Some(b64) = from_c_str(pcm_f32_b64) else {
+        return ptr::null_mut();
+    };
+    match opus_tx::encode_f32_b64(b64, tx_gain, bitrate_bps) {
+        Some((pkt_b64, peak_db)) => {
+            if !out_peak_db.is_null() {
+                *out_peak_db = peak_db;
+            }
+            into_c_string(pkt_b64)
+        }
+        None => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_opus_stats_json() -> *mut c_char {
+    into_c_string(opus_tx::stats_json())
 }
 
 #[cfg(test)]

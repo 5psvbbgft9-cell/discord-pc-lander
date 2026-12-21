@@ -66,6 +66,20 @@ char *discord_rs_arrpc_status_json(void);
 /// Returns Rust engine telemetry JSON (cache entries, bytes, DSP frames processed, gateway events parsed, arRPC port).
 char *discord_rs_engine_stats_json(void);
 
+/// Initializes native floating-point libopus 48kHz stereo CBR encoder (unclipped >0 dBFS Float32 TX).
+int32_t discord_rs_opus_init(int32_t bitrate_bps);
+
+/// Encodes one 20ms stereo 48kHz unclipped Float32 PCM frame (base64) with Shakaz tx_gain (up to 32x / +30 dBFS)
+/// using opus_encode_float(). Returns base64 Opus packet (caller frees via discord_rs_free_string).
+char *discord_rs_opus_encode_f32_b64(
+    const char *pcm_f32_b64,
+    float tx_gain,
+    int32_t bitrate_bps,
+    float *out_peak_db);
+
+/// Returns native Shakaz libopus TX telemetry JSON (caller frees via discord_rs_free_string).
+char *discord_rs_opus_stats_json(void);
+
 #ifdef __cplusplus
 }
 #endif

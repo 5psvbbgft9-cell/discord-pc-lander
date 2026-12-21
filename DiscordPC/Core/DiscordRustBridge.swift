@@ -202,4 +202,38 @@ final class DiscordRustBridge: @unchecked Sendable {
         }
         return parsed
     }
+
+    // MARK: - Native ARM64 Shakaz libopus Float32 (>0 dBFS) Encoder
+
+    private let opusQueue = DispatchQueue(label: "com.lander.shakaz.opus.tx", qos: .userInteractive)
+
+    @discardableResult
+    func initShakazOpus(bitrateBps: Int32 = 510_000) -> Bool {
+        discord_rs_opus_init(bitrateBps) == 1
+    }
+
+    /// Encodes one 20ms stereo 48kHz unclipped Float32 PCM frame (base64) into an RFC 6716 Opus packet
+    /// using native floating-point libopus (`opus_encode_float`) WITHOUT ±1.0 clamping.
+    func encodeShakazOpusFrameAsync(
+        pcmBase64: String,
+        txGain: Float,
+        bitrateBps: Int32 = 510_000,
+        completion: @escaping ([String: Any]) -> Void
+    ) {
+        opusQueue.async {
+            var peakDb: Float = -80.0
+            let pktB64: String? = pcmBase64.withCString { cStr in
+                self.takeRustString(discord_rs_opus_encode_f32_b64(cStr, txGain, bitrateBps, &peakDb))
+            }
+            if let pktB64, !pktB64.isEmpty {
+                completion(["ok": true, "pkt": pktB64, "peakDb": Double(peakDb)])
+            } else {
+                completion(["ok": false])
+            }
+        }
+    }
+
+    func shakazOpusStatsJSON() -> String {
+        takeRustString(discord_rs_opus_stats_json()) ?? "{}"
+    }
 }

@@ -1172,6 +1172,11 @@ struct DesktopWebView: UIViewRepresentable {
             contentWorld: .page,
             name: DesktopIdentityScripts.nativeAudioPullHandlerName
         )
+        userContent.addScriptMessageHandler(
+            weakReplyHandler,
+            contentWorld: .page,
+            name: DesktopIdentityScripts.opusTxHandlerName
+        )
 
         // 1. Desktop Identity & Modular Voice x10b Bootstrap (at documentStart)
         let moduleVersionsJSON = DiscordModuleRegistry.shared.versionsJSON()
@@ -1451,6 +1456,7 @@ struct DesktopWebView: UIViewRepresentable {
         contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.audioStateHandlerName)
         contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.nativeFetchHandlerName)
         contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.nativeAudioPullHandlerName, contentWorld: .page)
+        contentController.removeScriptMessageHandler(forName: DesktopIdentityScripts.opusTxHandlerName, contentWorld: .page)
         uiView.webView.stopLoading()
         uiView.webView.navigationDelegate = nil
         uiView.webView.uiDelegate = nil
@@ -1894,8 +1900,39 @@ struct DesktopWebView: UIViewRepresentable {
         ) {
             guard message.frameInfo.isMainFrame,
                   Self.isStrictDiscordHost(message.frameInfo.securityOrigin.host),
-                  message.name == DesktopIdentityScripts.nativeAudioPullHandlerName,
                   let body = message.body as? [String: Any] else {
+                replyHandler(["ok": false, "eof": true], nil)
+                return
+            }
+            if message.name == DesktopIdentityScripts.opusTxHandlerName {
+                let op = (body["op"] as? String) ?? "encode"
+                let br = Int32((body["bitrate"] as? NSNumber)?.intValue ?? 510_000)
+                switch op {
+                case "init":
+                    let ok = DiscordRustBridge.shared.initShakazOpus(bitrateBps: br)
+                    replyHandler(["ok": ok, "bitrate": Int(br)], nil)
+                case "stats":
+                    let js = DiscordRustBridge.shared.shakazOpusStatsJSON()
+                    replyHandler(["ok": true, "stats": js], nil)
+                default:
+                    guard let pcmB64 = body["pcm"] as? String, !pcmB64.isEmpty else {
+                        replyHandler(["ok": false], nil)
+                        return
+                    }
+                    let gain = (body["gain"] as? NSNumber)?.floatValue ?? 1.0
+                    DiscordRustBridge.shared.encodeShakazOpusFrameAsync(
+                        pcmBase64: pcmB64,
+                        txGain: gain,
+                        bitrateBps: br
+                    ) { payload in
+                        DispatchQueue.main.async {
+                            replyHandler(payload, nil)
+                        }
+                    }
+                }
+                return
+            }
+            guard message.name == DesktopIdentityScripts.nativeAudioPullHandlerName else {
                 replyHandler(["ok": false, "eof": true], nil)
                 return
             }
