@@ -20,7 +20,7 @@ micPitch:0,pitchMode:'Pitchproof HD',pitchSmooth:0.01,autotune:0,autotuneSpeed:0
 micReverb:false,micReverbVol:0.75,micReverbDecay:1.1,micDrive:1,micHaas:0,micWider:0,micQuickHaas:0,
 micReverbCounter:false,micReverbCounterThreshold:-30,mp3Vol:3,mp3DbBoost:0,
 muteMicOnMp3:false,autoStopMp3OnMute:false,mp3Player2Enabled:false,_panPresetId:'off',_panRackJson:'',
-micMuted:false,selfMonitor:false,selfMonitorVol:1,realMonTx:true,opusRealMon:true,opusHeadroom18:true,rrnoise:0,
+micMuted:false,selfMonitor:false,selfMonitorVol:1,realMonTx:true,opusRealMon:false,opusHeadroom18:false,rrnoise:0,
 opusFEC:true,opusDTX:false,opusComplexity:10,
 eqBody:0,eqMud:0,eqPresence:0,eqBite:0,bassGain:0,trebleGain:0,
 clipKnee:5,micCombinePos:false,micCombineHaas:false,micCombineWider:false,micCombineInHead:false,
@@ -887,6 +887,11 @@ if(!r)return;
 var s=JSON.parse(r);
 if(!s||typeof s!=='object'){throw new Error('bad');}
 Object.keys(s).forEach(function(k){if(k in P)P[k]=s[k];});
+if(!localStorage.getItem('yex_m_v1033_mon')){
+  P.opusRealMon=false;
+  P.opusHeadroom18=false;
+  try{localStorage.setItem('yex_m_v1033_mon','1');}catch(_){}
+}
 }catch(e){
 try{localStorage.removeItem('yex_params_v1');if(typeof alert==='function'){setTimeout(function(){alert('YEX: params corruptos reseteados');},500);}}catch(_){}
 }
@@ -1256,21 +1261,16 @@ _ensureMasterDest:function(ctx){
               var inDb = pk > 0.00001 ? Math.max(-80, Math.min(30, 20 * Math.log10(pk))) : -80;
               window.__landerShakazTapStats.peakF32 = pk;
               window.__landerShakazTapStats.peakDb = inDb;
-              var wantLoop = Boolean(P && P.selfMonitor && P.opusRealMon !== false && _shSelf._isSelfMonitorTxOpen());
+              var wantLoop = Boolean(P && P.selfMonitor && P.opusRealMon === true && _shSelf._isSelfMonitorTxOpen());
               if(!wantLoop){
                 if(_shSelf._opusLoopbackLive){
                   _shSelf._opusLoopbackLive = false;
                   _shSelf._opusLoopNextTime = 0;
                   try{ _shSelf._syncSelfMonitor(); }catch(_){}
                 }
-              }
-              // v10.31 LOW-MEMORY SILENCE THROTTLE: while completely silent and not monitoring in headphones,
-              // drop redundant 50Hz Base64 XPC messages to 5Hz keepalive -> 90% less IPC & GC churn while opening chats in VC!
-              if(pk < 0.0003 && !wantLoop){
-                silentFrames++;
-                if(silentFrames > 20 && (silentFrames % 10) !== 0) return;
-              } else {
-                silentFrames = 0;
+                // v10.33: When opt-in opusRealMon loopback is OFF, skip 50Hz Base64 XPC completely
+                // (saves CPU/RAM and never interferes with Discord's native DAVE E2EE audio!)
+                return;
               }
               if(inFlight >= 2) return;
               if(!window.__landerShakazOpusInjector) return;
@@ -1372,7 +1372,7 @@ _ensureMasterDest:function(ctx){
 },
 _playOpusLoopbackFrame:function(ctx,decPcmB64){
   try{
-    if(!ctx||ctx.state==='closed'||!decPcmB64||!P||!P.selfMonitor||P.opusRealMon===false)return;
+    if(!ctx||ctx.state==='closed'||!decPcmB64||!P||!P.selfMonitor||P.opusRealMon!==true)return;
     var bin=atob(decPcmB64);
     var byteLen=bin.length;
     if(byteLen<7680)return;
@@ -1384,14 +1384,11 @@ _playOpusLoopbackFrame:function(ctx,decPcmB64){
     var chL=ab.getChannelData(0);
     var chR=ab.getChannelData(1);
     var userVol=Math.max(0,Math.min(2.0,Number(P.selfMonitorVol!==undefined?P.selfMonitorVol:1.0)));
-    // Calibrated -18.06 dB headphone headroom (0.125x):
-    // 0 dBFS -> -18 dB (quiet/normal), +6 dBFS -> -12 dB (2x louder), +12 dBFS -> -6 dB (4x louder), +18 dBFS -> 0 dB (8x louder!)
-    var refScale=(P.opusHeadroom18!==false)?0.125:1.0;
+    var refScale=(P.opusHeadroom18===true)?0.125:0.50;
     var gain=userVol*refScale;
     for(var s=0;s<960;s++){
       var l=f32[s*2]*gain;
       var r=f32[s*2+1]*gain;
-      // Soft ear-safety ceiling at +-0.98 so extreme +25..+30 dBFS never wraps or blows headphones
       if(l>0.98)l=0.98;else if(l<-0.98)l=-0.98;
       if(r>0.98)r=0.98;else if(r<-0.98)r=-0.98;
       chL[s]=l;
@@ -1419,7 +1416,7 @@ _syncSelfMonitor:function(){
     var p=P||{};
     var on=Boolean(p.selfMonitor);
     var vol=on?Math.max(0,Math.min(2.0,Number(p.selfMonitorVol!==undefined?p.selfMonitorVol:1.0))):0;
-    if(!on||p.opusRealMon===false){
+    if(!on||p.opusRealMon!==true){
       this._opusLoopbackLive=false;
       this._opusLoopNextTime=0;
     }else if(this._opusLoopbackLive&&(Date.now()-(this._opusLoopbackLastAt||0))>800){
@@ -1445,7 +1442,7 @@ _syncSelfMonitor:function(){
     }
     var t0=(ctx&&ctx.currentTime)||0;
     var txOpen=on?this._isSelfMonitorTxOpen():false;
-    var useOpusLoop=Boolean(on&&txOpen&&p.opusRealMon!==false&&this._opusLoopbackLive);
+    var useOpusLoop=Boolean(on&&txOpen&&p.opusRealMon===true&&this._opusLoopbackLive);
     if(this._masterSelfMonTxGate&&this._masterSelfMonTxGate.gain){
       var gateVal=(txOpen&&!useOpusLoop)?1.0:0.0;
       try{
@@ -1482,28 +1479,30 @@ _syncSelfMonitor:function(){
         var alreadyPlaying=(!smA.paused&&!smA.ended&&smA.readyState>=2);
         if(alreadyPlaying){
           if(fb&&fb.gain)fb.gain.value=0;
-        }else if(!this._smPlayPending){
-          // Keep ctx.destination fallback active until smA is verified playing (zero silence gap!)
+        }else{
+          // Always keep ctx.destination fallback active whenever smA is not actively playing (zero silence gap!)
           if(fb&&fb.gain)fb.gain.value=1;
-          this._smPlayPending=true;
-          var selfSMP=this;
-          try{
-            var pr=smA.play();
-            if(pr&&typeof pr.then==='function'){
-              pr.then(function(){
+          if(!this._smPlayPending){
+            this._smPlayPending=true;
+            var selfSMP=this;
+            try{
+              var pr=smA.play();
+              if(pr&&typeof pr.then==='function'){
+                pr.then(function(){
+                  selfSMP._smPlayPending=false;
+                  if(fb&&fb.gain)fb.gain.value=(!smA.paused&&P&&P.selfMonitor)?0:(P&&P.selfMonitor?1:0);
+                }).catch(function(){
+                  selfSMP._smPlayPending=false;
+                  if(fb&&fb.gain)fb.gain.value=(P&&P.selfMonitor)?1:0;
+                });
+              }else{
                 selfSMP._smPlayPending=false;
-                if(fb&&fb.gain)fb.gain.value=(!smA.paused&&P&&P.selfMonitor)?0:(P&&P.selfMonitor?1:0);
-              }).catch(function(){
-                selfSMP._smPlayPending=false;
-                if(fb&&fb.gain)fb.gain.value=(P&&P.selfMonitor)?1:0;
-              });
-            }else{
+                if(fb&&fb.gain)fb.gain.value=(!smA.paused)?0:1;
+              }
+            }catch(_){
               selfSMP._smPlayPending=false;
-              if(fb&&fb.gain)fb.gain.value=(!smA.paused)?0:1;
+              if(fb&&fb.gain)fb.gain.value=1;
             }
-          }catch(_){
-            selfSMP._smPlayPending=false;
-            if(fb&&fb.gain)fb.gain.value=1;
           }
         }
       }else if(fb&&fb.gain){
@@ -1980,6 +1979,7 @@ _engageFastBusFromRaw:function(){
     if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(newStream,false);}catch(_){}}
     var nt=newStream&&newStream.getAudioTracks&&newStream.getAudioTracks()[0];
     self._swapActiveSendersTrack(nt);
+    try{self._syncSelfMonitor();}catch(_){}
     return newStream;
   }).catch(function(){self._upgradingDSP=false;self._upgradePromise=null;return null;});
   return this._upgradePromise;
@@ -2000,6 +2000,7 @@ _engageDSPFromRaw:function(){
     if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(newStream,false);}catch(_){}}
     var nt=newStream&&newStream.getAudioTracks&&newStream.getAudioTracks()[0];
     self._swapActiveSendersTrack(nt);
+    try{self._syncSelfMonitor();}catch(_){}
     return newStream;
   }).catch(function(){self._upgradingDSP=false;self._upgradePromise=null;return null;});
   return this._upgradePromise;
@@ -2033,6 +2034,7 @@ _upgradeFromFastBus:function(){
     if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(newStream,false);}catch(_){}}
     var nt=newStream&&newStream.getAudioTracks&&newStream.getAudioTracks()[0];
     self._swapActiveSendersTrack(nt);
+    try{self._syncSelfMonitor();}catch(_){}
     return newStream;
   }).catch(function(){self._upgradingDSP=false;self._upgradePromise=null;return null;});
   return this._upgradePromise;
