@@ -697,12 +697,12 @@ struct DiscordThemeStudioSheet: View {
     private func handlePhotoPickerItem(_ item: PhotosPickerItem) async {
         // Handle Video first if supported content type is movie
         if item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) }) {
-            if let movie = try? await item.loadTransferable(for: PickedMovieTransferable.self) {
+            if let movie = try? await item.loadTransferable(type: PickedMovieTransferable.self) {
                 bgManager.importPickedVideoFile(at: movie.url, ext: movie.ext)
                 return
             }
         }
-        if let data = try? await item.loadTransferable(for: Data.self) {
+        if let data = try? await item.loadTransferable(type: Data.self) {
             let isGif = item.supportedContentTypes.contains(where: { $0.conforms(to: .gif) })
             bgManager.importImageData(data, suggestedExtension: isGif ? "gif" : "jpg")
         }
