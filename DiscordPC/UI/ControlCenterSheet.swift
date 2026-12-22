@@ -42,6 +42,8 @@ struct ControlCenterSheet: View {
     @State private var draggingZoomW: Double? = nil
     @State private var draggingZoomH: Double? = nil
     @State private var liveInputVolPercent: Double = 100.0
+    @State private var showThemeStudio: Bool = false
+    @ObservedObject private var bgManager = DiscordBackgroundManager.shared
 
     private let discordDarkBG = Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255)
     private let discordSurface = Color(red: 43 / 255, green: 45 / 255, blue: 49 / 255)
@@ -131,7 +133,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.32 Pro")
+                                Text("v10.34 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -577,6 +579,73 @@ struct ControlCenterSheet: View {
                     .tint(discordBlurple)
                 } header: {
                     Text("Modo Invisible (Anti-Capturas y Transmisiones)")
+                }
+                .listRowBackground(discordSurface)
+
+                // MARK: Banner y Fondo Discord Studio (Estilo Hook)
+                Section {
+                    Picker("Modo de Fondo", selection: $preferences.bgDisplayMode) {
+                        ForEach(DiscordBackgroundDisplayMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if preferences.bgDisplayMode != .off {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Transparencia de Discord (Ver más el fondo)")
+                                    .font(.caption)
+                                    .foregroundColor(.white.opacity(0.88))
+                                Spacer()
+                                Text("\(Int(round((1.0 - preferences.bgPanelOpacity) * 100)))%")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(discordGreen)
+                            }
+                            Slider(
+                                value: Binding(
+                                    get: { 1.0 - preferences.bgPanelOpacity },
+                                    set: { preferences.bgPanelOpacity = min(max(1.0 - $0, 0.08), 0.96) }
+                                ),
+                                in: 0.04...0.92,
+                                step: 0.01
+                            )
+                            .tint(Color(hexString: preferences.bgAccentHex))
+                        }
+                    }
+
+                    Button {
+                        DiscordUtilsModule.shared.triggerLightHaptic()
+                        showThemeStudio = true
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label("Banner y Fondo Studio (Perillas · Colores · Foto/GIF/Video)", systemImage: "paintpalette.fill")
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundColor(.white)
+                            Spacer()
+                        }
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color(hexString: preferences.bgAccentHex))
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    HStack {
+                        Text(bgManager.statusMessage)
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.68))
+                        Spacer()
+                        if preferences.bgDisplayMode != .off {
+                            Text(preferences.bgPresetName)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(discordBlurple)
+                        }
+                    }
+                } header: {
+                    Text("Personalización Discord (Banner y Fondo Pro)")
                 }
                 .listRowBackground(discordSurface)
 
@@ -1250,7 +1319,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v10.32 Pro")
+                    Text("Discord PC by lander v10.34 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
@@ -1280,6 +1349,9 @@ struct ControlCenterSheet: View {
         }
         .preferredColorScheme(.dark)
         .tint(discordBlurple)
+        .sheet(isPresented: $showThemeStudio) {
+            DiscordThemeStudioSheet(preferences: preferences)
+        }
         .onDisappear {
             if draggingZoomW != nil || draggingZoomH != nil {
                 let finalW = draggingZoomW ?? (preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom)

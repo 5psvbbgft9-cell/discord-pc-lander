@@ -4,6 +4,7 @@ import WebKit
 struct ContentView: View {
     @StateObject private var controller = DesktopWebController()
     @ObservedObject private var preferences: DiscordPreferences
+    @ObservedObject private var backgroundManager = DiscordBackgroundManager.shared
 
     @State private var webViewRevision: Int = 0
     @State private var hookUIRevision: Int = 0
@@ -65,7 +66,7 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            discordDarkBG.ignoresSafeArea()
+            DiscordBackgroundLayer(preferences: preferences, manager: backgroundManager)
 
             VStack(spacing: 0) {
                 DesktopWebView(
@@ -208,6 +209,9 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordTitlebarPrefDidChange)) { _ in
             controller.pushDesktopTitlebarUpdate()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .discordThemeDidChange)) { _ in
+            controller.pushDiscordThemeUpdate()
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordDeviceDidShake)) { _ in
             openControlsSheet()
@@ -746,7 +750,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v10.32")
+                    Text("Discord PC · v10.34")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }

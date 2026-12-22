@@ -233,6 +233,30 @@ final class DesktopWebController: ObservableObject {
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    func pushDiscordThemeUpdate() {
+        let prefs = DiscordPreferences.shared
+        let enabled = prefs.bgDisplayMode != .off
+        if let webView = containerView?.webView {
+            let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
+            webView.isOpaque = !enabled
+            webView.backgroundColor = enabled ? .clear : discordDark
+            webView.scrollView.backgroundColor = enabled ? .clear : discordDark
+            containerView?.backgroundColor = enabled ? .clear : discordDark
+        }
+        let js = DesktopIdentityScripts.updateDiscordThemeJS(
+            enabled: enabled,
+            isBannerMode: prefs.bgDisplayMode == .banner,
+            bannerHeight: prefs.bgBannerHeight,
+            panelOpacity: prefs.bgPanelOpacity,
+            cardOpacity: prefs.bgCardOpacity,
+            baseHex: prefs.bgBaseHex,
+            accentHex: prefs.bgAccentHex,
+            borderHex: prefs.bgBorderHex,
+            glassBorderOpacity: prefs.bgBorderOpacity
+        )
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     func forwardStealthHookMessage(_ jsonPayload: String, completion: (@MainActor () -> Void)? = nil) {
         guard let webView = containerView?.webView else {
             completion?()
@@ -1291,9 +1315,10 @@ struct DesktopWebView: UIViewRepresentable {
         webView.customUserAgent = fullDesktopNativeShim
             ? DesktopIdentityScripts.desktopUserAgent
             : DesktopIdentityScripts.oauthUserAgent
-        webView.isOpaque = true
-        webView.backgroundColor = discordDark
-        webView.scrollView.backgroundColor = discordDark
+        let bgEnabled = DiscordPreferences.shared.bgDisplayMode != .off
+        webView.isOpaque = !bgEnabled
+        webView.backgroundColor = bgEnabled ? .clear : discordDark
+        webView.scrollView.backgroundColor = bgEnabled ? .clear : discordDark
         webView.scrollView.decelerationRate = .normal
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.bounces = false
@@ -2458,6 +2483,7 @@ struct DesktopWebView: UIViewRepresentable {
             controller.pushHookVisibilityUpdate()
             controller.pushDesktopTitlebarUpdate()
             controller.pushHookStreamModeUpdate()
+            controller.pushDiscordThemeUpdate()
 
             if DiscordPreferences.shared.rpcEnabled {
                 controller.pushRPCUpdate()

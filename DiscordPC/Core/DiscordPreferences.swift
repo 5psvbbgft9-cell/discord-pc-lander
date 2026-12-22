@@ -14,6 +14,48 @@ extension Notification.Name {
     static let discordTitlebarPrefDidChange = Notification.Name("DiscordPC.titlebarPrefDidChange")
     static let discordRemoteVoiceBoostDidChange = Notification.Name("DiscordPC.remoteVoiceBoostDidChange")
     static let discordHookScaleDidChange = Notification.Name("DiscordPC.hookScaleDidChange")
+    static let discordThemeDidChange = Notification.Name("DiscordPC.themeDidChange")
+}
+
+enum DiscordBackgroundDisplayMode: String, CaseIterable, Identifiable {
+    case off
+    case full
+    case banner
+    case ambient
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: return "Apagado"
+        case .full: return "Fondo Total"
+        case .banner: return "Banner Top"
+        case .ambient: return "Aura Pro"
+        }
+    }
+}
+
+enum DiscordBackgroundMediaKind: String, CaseIterable, Identifiable {
+    case none
+    case image
+    case video
+    case url
+
+    var id: String { rawValue }
+}
+
+enum DiscordBackgroundFitMode: String, CaseIterable, Identifiable {
+    case cover
+    case contain
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cover: return "Cubrir"
+        case .contain: return "Contener"
+        }
+    }
 }
 
 enum DiscordReleaseChannel: String, CaseIterable, Identifiable {
@@ -307,6 +349,260 @@ final class DiscordPreferences: ObservableObject {
         static let migratedV109RestoreQuality = "v109.migratedRestoreQuality"
         static let migratedV1011ZeroCrash = "v1011.migratedZeroCrash"
         static let migratedV1012CleanAudio = "v1012.migratedCleanAudio"
+        static let bgDisplayMode = "v1034.bgDisplayMode"
+        static let bgMediaKind = "v1034.bgMediaKind"
+        static let bgLocalFileName = "v1034.bgLocalFileName"
+        static let bgRemoteURL = "v1034.bgRemoteURL"
+        static let bgOpacity = "v1034.bgOpacity"
+        static let bgPanelOpacity = "v1034.bgPanelOpacity"
+        static let bgCardOpacity = "v1034.bgCardOpacity"
+        static let bgContrast = "v1034.bgContrast"
+        static let bgBrightness = "v1034.bgBrightness"
+        static let bgSaturation = "v1034.bgSaturation"
+        static let bgBlur = "v1034.bgBlur"
+        static let bgHueDegrees = "v1034.bgHueDegrees"
+        static let bgTintHex = "v1034.bgTintHex"
+        static let bgTintOpacity = "v1034.bgTintOpacity"
+        static let bgBaseHex = "v1034.bgBaseHex"
+        static let bgAccentHex = "v1034.bgAccentHex"
+        static let bgBorderHex = "v1034.bgBorderHex"
+        static let bgBorderOpacity = "v1034.bgBorderOpacity"
+        static let bgVignette = "v1034.bgVignette"
+        static let bgZoom = "v1034.bgZoom"
+        static let bgOffsetX = "v1034.bgOffsetX"
+        static let bgOffsetY = "v1034.bgOffsetY"
+        static let bgVideoSpeed = "v1034.bgVideoSpeed"
+        static let bgVideoPaused = "v1034.bgVideoPaused"
+        static let bgBannerHeight = "v1034.bgBannerHeight"
+        static let bgFitMode = "v1034.bgFitMode"
+        static let bgPresetName = "v1034.bgPresetName"
+    }
+
+    private var isBatchUpdatingTheme: Bool = false
+
+    private func notifyThemeChanged() {
+        guard !isBatchUpdatingTheme else { return }
+        NotificationCenter.default.post(name: .discordThemeDidChange, object: nil)
+    }
+
+    @Published var bgDisplayMode: DiscordBackgroundDisplayMode {
+        didSet {
+            defaults.set(bgDisplayMode.rawValue, forKey: Keys.bgDisplayMode)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgMediaKind: DiscordBackgroundMediaKind {
+        didSet {
+            defaults.set(bgMediaKind.rawValue, forKey: Keys.bgMediaKind)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgLocalFileName: String {
+        didSet {
+            defaults.set(bgLocalFileName, forKey: Keys.bgLocalFileName)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgRemoteURL: String {
+        didSet {
+            defaults.set(bgRemoteURL, forKey: Keys.bgRemoteURL)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgOpacity: Double {
+        didSet {
+            let c = min(max(bgOpacity, 0.0), 1.0)
+            if abs(c - bgOpacity) > 0.0001 { bgOpacity = c; return }
+            defaults.set(c, forKey: Keys.bgOpacity)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgPanelOpacity: Double {
+        didSet {
+            let c = min(max(bgPanelOpacity, 0.08), 0.96)
+            if abs(c - bgPanelOpacity) > 0.0001 { bgPanelOpacity = c; return }
+            defaults.set(c, forKey: Keys.bgPanelOpacity)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgCardOpacity: Double {
+        didSet {
+            let c = min(max(bgCardOpacity, 0.04), 0.90)
+            if abs(c - bgCardOpacity) > 0.0001 { bgCardOpacity = c; return }
+            defaults.set(c, forKey: Keys.bgCardOpacity)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgContrast: Double {
+        didSet {
+            let c = min(max(bgContrast, 0.50), 2.00)
+            if abs(c - bgContrast) > 0.0001 { bgContrast = c; return }
+            defaults.set(c, forKey: Keys.bgContrast)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgBrightness: Double {
+        didSet {
+            let c = min(max(bgBrightness, 0.20), 1.80)
+            if abs(c - bgBrightness) > 0.0001 { bgBrightness = c; return }
+            defaults.set(c, forKey: Keys.bgBrightness)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgSaturation: Double {
+        didSet {
+            let c = min(max(bgSaturation, 0.00), 2.00)
+            if abs(c - bgSaturation) > 0.0001 { bgSaturation = c; return }
+            defaults.set(c, forKey: Keys.bgSaturation)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgBlur: Double {
+        didSet {
+            let c = min(max(bgBlur, 0.0), 32.0)
+            if abs(c - bgBlur) > 0.0001 { bgBlur = c; return }
+            defaults.set(c, forKey: Keys.bgBlur)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgHueDegrees: Double {
+        didSet {
+            let c = min(max(bgHueDegrees, -180.0), 180.0)
+            if abs(c - bgHueDegrees) > 0.001 { bgHueDegrees = c; return }
+            defaults.set(c, forKey: Keys.bgHueDegrees)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgTintHex: String {
+        didSet {
+            defaults.set(bgTintHex, forKey: Keys.bgTintHex)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgTintOpacity: Double {
+        didSet {
+            let c = min(max(bgTintOpacity, 0.0), 0.85)
+            if abs(c - bgTintOpacity) > 0.0001 { bgTintOpacity = c; return }
+            defaults.set(c, forKey: Keys.bgTintOpacity)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgBaseHex: String {
+        didSet {
+            defaults.set(bgBaseHex, forKey: Keys.bgBaseHex)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgAccentHex: String {
+        didSet {
+            defaults.set(bgAccentHex, forKey: Keys.bgAccentHex)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgBorderHex: String {
+        didSet {
+            defaults.set(bgBorderHex, forKey: Keys.bgBorderHex)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgBorderOpacity: Double {
+        didSet {
+            let c = min(max(bgBorderOpacity, 0.0), 0.45)
+            if abs(c - bgBorderOpacity) > 0.0001 { bgBorderOpacity = c; return }
+            defaults.set(c, forKey: Keys.bgBorderOpacity)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgVignette: Double {
+        didSet {
+            let c = min(max(bgVignette, 0.0), 1.0)
+            if abs(c - bgVignette) > 0.0001 { bgVignette = c; return }
+            defaults.set(c, forKey: Keys.bgVignette)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgZoom: Double {
+        didSet {
+            let c = min(max(bgZoom, 1.0), 2.5)
+            if abs(c - bgZoom) > 0.0001 { bgZoom = c; return }
+            defaults.set(c, forKey: Keys.bgZoom)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgOffsetX: Double {
+        didSet {
+            let c = min(max(bgOffsetX, -0.5), 0.5)
+            if abs(c - bgOffsetX) > 0.0001 { bgOffsetX = c; return }
+            defaults.set(c, forKey: Keys.bgOffsetX)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgOffsetY: Double {
+        didSet {
+            let c = min(max(bgOffsetY, -0.5), 0.5)
+            if abs(c - bgOffsetY) > 0.0001 { bgOffsetY = c; return }
+            defaults.set(c, forKey: Keys.bgOffsetY)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgVideoSpeed: Double {
+        didSet {
+            let c = min(max(bgVideoSpeed, 0.25), 2.0)
+            if abs(c - bgVideoSpeed) > 0.0001 { bgVideoSpeed = c; return }
+            defaults.set(c, forKey: Keys.bgVideoSpeed)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgVideoPaused: Bool {
+        didSet {
+            defaults.set(bgVideoPaused, forKey: Keys.bgVideoPaused)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgBannerHeight: Double {
+        didSet {
+            let c = min(max(bgBannerHeight, 100.0), 460.0)
+            if abs(c - bgBannerHeight) > 0.01 { bgBannerHeight = c; return }
+            defaults.set(c, forKey: Keys.bgBannerHeight)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgFitMode: DiscordBackgroundFitMode {
+        didSet {
+            defaults.set(bgFitMode.rawValue, forKey: Keys.bgFitMode)
+            notifyThemeChanged()
+        }
+    }
+
+    @Published var bgPresetName: String {
+        didSet {
+            defaults.set(bgPresetName, forKey: Keys.bgPresetName)
+        }
     }
 
     @Published var releaseChannel: DiscordReleaseChannel {
@@ -815,6 +1111,122 @@ final class DiscordPreferences: ObservableObject {
 
         let savedActivityRaw = defaults.object(forKey: Keys.rpcActivityType) as? Int ?? RPCActivityType.playing.rawValue
         self.rpcActivityType = RPCActivityType(rawValue: savedActivityRaw) ?? .playing
+
+        self.bgDisplayMode = DiscordBackgroundDisplayMode(rawValue: defaults.string(forKey: Keys.bgDisplayMode) ?? "") ?? .off
+        self.bgMediaKind = DiscordBackgroundMediaKind(rawValue: defaults.string(forKey: Keys.bgMediaKind) ?? "") ?? .none
+        self.bgLocalFileName = defaults.string(forKey: Keys.bgLocalFileName) ?? ""
+        self.bgRemoteURL = defaults.string(forKey: Keys.bgRemoteURL) ?? ""
+        self.bgOpacity = min(max(defaults.object(forKey: Keys.bgOpacity) as? Double ?? 0.86, 0.0), 1.0)
+        self.bgPanelOpacity = min(max(defaults.object(forKey: Keys.bgPanelOpacity) as? Double ?? 0.68, 0.08), 0.96)
+        self.bgCardOpacity = min(max(defaults.object(forKey: Keys.bgCardOpacity) as? Double ?? 0.20, 0.04), 0.90)
+        self.bgContrast = min(max(defaults.object(forKey: Keys.bgContrast) as? Double ?? 1.08, 0.50), 2.00)
+        self.bgBrightness = min(max(defaults.object(forKey: Keys.bgBrightness) as? Double ?? 0.92, 0.20), 1.80)
+        self.bgSaturation = min(max(defaults.object(forKey: Keys.bgSaturation) as? Double ?? 1.12, 0.00), 2.00)
+        self.bgBlur = min(max(defaults.object(forKey: Keys.bgBlur) as? Double ?? 0.0, 0.0), 32.0)
+        self.bgHueDegrees = min(max(defaults.object(forKey: Keys.bgHueDegrees) as? Double ?? 0.0, -180.0), 180.0)
+        self.bgTintHex = defaults.string(forKey: Keys.bgTintHex) ?? "#5865f2"
+        self.bgTintOpacity = min(max(defaults.object(forKey: Keys.bgTintOpacity) as? Double ?? 0.14, 0.0), 0.85)
+        self.bgBaseHex = defaults.string(forKey: Keys.bgBaseHex) ?? "#0d1017"
+        self.bgAccentHex = defaults.string(forKey: Keys.bgAccentHex) ?? "#5865f2"
+        self.bgBorderHex = defaults.string(forKey: Keys.bgBorderHex) ?? "#ffffff"
+        self.bgBorderOpacity = min(max(defaults.object(forKey: Keys.bgBorderOpacity) as? Double ?? 0.12, 0.0), 0.45)
+        self.bgVignette = min(max(defaults.object(forKey: Keys.bgVignette) as? Double ?? 0.28, 0.0), 1.0)
+        self.bgZoom = min(max(defaults.object(forKey: Keys.bgZoom) as? Double ?? 1.0, 1.0), 2.5)
+        self.bgOffsetX = min(max(defaults.object(forKey: Keys.bgOffsetX) as? Double ?? 0.0, -0.5), 0.5)
+        self.bgOffsetY = min(max(defaults.object(forKey: Keys.bgOffsetY) as? Double ?? 0.0, -0.5), 0.5)
+        self.bgVideoSpeed = min(max(defaults.object(forKey: Keys.bgVideoSpeed) as? Double ?? 1.0, 0.25), 2.0)
+        self.bgVideoPaused = defaults.object(forKey: Keys.bgVideoPaused) as? Bool ?? false
+        self.bgBannerHeight = min(max(defaults.object(forKey: Keys.bgBannerHeight) as? Double ?? 220.0, 100.0), 460.0)
+        self.bgFitMode = DiscordBackgroundFitMode(rawValue: defaults.string(forKey: Keys.bgFitMode) ?? "") ?? .cover
+        self.bgPresetName = defaults.string(forKey: Keys.bgPresetName) ?? "Cristal Pro"
+    }
+
+    func applyBackgroundPreset(_ preset: String) {
+        isBatchUpdatingTheme = true
+        defer {
+            isBatchUpdatingTheme = false
+            NotificationCenter.default.post(name: .discordThemeDidChange, object: nil)
+        }
+        bgPresetName = preset
+        switch preset {
+        case "Cristal Pro":
+            bgBaseHex = "#0d1017"
+            bgAccentHex = "#5865f2"
+            bgTintHex = "#5865f2"
+            bgBorderHex = "#ffffff"
+            bgPanelOpacity = 0.64
+            bgCardOpacity = 0.22
+            bgOpacity = 0.88
+            bgContrast = 1.10
+            bgBrightness = 0.92
+            bgSaturation = 1.15
+            bgBlur = 0.0
+            bgTintOpacity = 0.12
+            bgVignette = 0.28
+        case "Cyber Neon":
+            bgBaseHex = "#090b16"
+            bgAccentHex = "#00e5ff"
+            bgTintHex = "#7c3aed"
+            bgBorderHex = "#38bdf8"
+            bgPanelOpacity = 0.56
+            bgCardOpacity = 0.24
+            bgOpacity = 0.94
+            bgContrast = 1.24
+            bgBrightness = 0.96
+            bgSaturation = 1.38
+            bgBlur = 0.0
+            bgTintOpacity = 0.22
+            bgVignette = 0.36
+        case "Crimson Dark":
+            bgBaseHex = "#14090d"
+            bgAccentHex = "#f43f5e"
+            bgTintHex = "#be123c"
+            bgBorderHex = "#fda4af"
+            bgPanelOpacity = 0.62
+            bgCardOpacity = 0.22
+            bgOpacity = 0.90
+            bgContrast = 1.18
+            bgBrightness = 0.88
+            bgSaturation = 1.22
+            bgBlur = 2.0
+            bgTintOpacity = 0.20
+            bgVignette = 0.42
+        case "Esmeralda":
+            bgBaseHex = "#081411"
+            bgAccentHex = "#10b981"
+            bgTintHex = "#059669"
+            bgBorderHex = "#6ee7b7"
+            bgPanelOpacity = 0.60
+            bgCardOpacity = 0.20
+            bgOpacity = 0.88
+            bgContrast = 1.12
+            bgBrightness = 0.94
+            bgSaturation = 1.18
+            bgBlur = 1.5
+            bgTintOpacity = 0.16
+            bgVignette = 0.30
+        case "Banner Limpio":
+            if bgDisplayMode == .off { bgDisplayMode = .banner }
+            else { bgDisplayMode = .banner }
+            bgBannerHeight = 230.0
+            bgBaseHex = "#11131a"
+            bgAccentHex = "#5865f2"
+            bgTintHex = "#1e293b"
+            bgBorderHex = "#ffffff"
+            bgPanelOpacity = 0.82
+            bgOpacity = 0.94
+            bgContrast = 1.10
+            bgBrightness = 0.95
+            bgSaturation = 1.10
+            bgBlur = 0.0
+            bgTintOpacity = 0.10
+            bgVignette = 0.24
+        default:
+            break
+        }
+        if bgDisplayMode == .off {
+            bgDisplayMode = (bgMediaKind == .none && bgRemoteURL.isEmpty) ? .ambient : .full
+        }
     }
 
     func voiceX10ConfigJSON() -> String {
@@ -895,5 +1307,41 @@ final class DiscordPreferences: ObservableObject {
         rpcDetails = "Equibop iOS Port · Windows Client"
         rpcState = "En línea · Rust + Shakaz 510k"
         rpcActivityType = .playing
+        resetBackgroundDefaults()
+    }
+
+    func resetBackgroundDefaults() {
+        isBatchUpdatingTheme = true
+        defer {
+            isBatchUpdatingTheme = false
+            NotificationCenter.default.post(name: .discordThemeDidChange, object: nil)
+        }
+        bgDisplayMode = .off
+        bgMediaKind = .none
+        bgLocalFileName = ""
+        bgRemoteURL = ""
+        bgOpacity = 0.86
+        bgPanelOpacity = 0.68
+        bgCardOpacity = 0.20
+        bgContrast = 1.08
+        bgBrightness = 0.92
+        bgSaturation = 1.12
+        bgBlur = 0.0
+        bgHueDegrees = 0.0
+        bgTintHex = "#5865f2"
+        bgTintOpacity = 0.14
+        bgBaseHex = "#0d1017"
+        bgAccentHex = "#5865f2"
+        bgBorderHex = "#ffffff"
+        bgBorderOpacity = 0.12
+        bgVignette = 0.28
+        bgZoom = 1.0
+        bgOffsetX = 0.0
+        bgOffsetY = 0.0
+        bgVideoSpeed = 1.0
+        bgVideoPaused = false
+        bgBannerHeight = 220.0
+        bgFitMode = .cover
+        bgPresetName = "Cristal Pro"
     }
 }

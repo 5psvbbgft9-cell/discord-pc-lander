@@ -2225,9 +2225,9 @@ enum DesktopIdentityScripts {
                     return directWorker;
                 }
 
-                // v10.28 WebKit-Safe Pre-DAVE Worker + Exact RTCRtpSender/Receiver Transform Tagging
-                // Fixes Safari/WebKit WebIDL brand-check TypeError on wrappedTr.writable/.options AND
-                // guarantees 100% deterministic outbound audio-sender identification (zero guessing!).
+                // v10.34 WebKit-Safe Pre-DAVE Worker + Exact Native RTCRtpSender/Receiver Tagging
+                // Zero Object.create(ev/tr), zero duplicate RTCRtpScriptTransform, zero RX touch, zero shakaz-direct DAVE hijack,
+                // plus async module-worker message buffering so Discord libdave WASM E2EE initializes cleanly 100%!
                 const transformMeta = new WeakMap();
                 const OrigRTCRtpScriptTransform = typeof window.RTCRtpScriptTransform === "function" ? window.RTCRtpScriptTransform : null;
 
@@ -2240,8 +2240,7 @@ enum DesktopIdentityScripts {
                         try {
                             transformMeta.set(inst, {
                                 worker: worker,
-                                options: options,
-                                hasTransfer: Boolean(transfer && transfer.length > 0)
+                                options: options
                             });
                         } catch (_) {}
                         return inst;
@@ -2262,27 +2261,12 @@ enum DesktopIdentityScripts {
                                     try {
                                         const meta = val ? transformMeta.get(val) : null;
                                         const isVideo = Boolean(this && this.track && this.track.kind === "video");
-                                        const isAudioSender = !isVideo;
                                         if (meta && meta.worker && meta.worker.__landerShakazPort) {
-                                            if (isAudioSender) {
+                                            if (!isVideo) {
                                                 this.__landerShakazAttached = true;
                                                 attachedSenders++;
-                                                if (!meta.hasTransfer) {
-                                                    const tagged = new OrigRTCRtpScriptTransform(meta.worker, {
-                                                        __landerShakazAudioTx: true,
-                                                        __landerOrigOpts: meta.options
-                                                    });
-                                                    return sDesc.set.call(this, tagged);
-                                                }
                                                 try { meta.worker.__landerShakazPort.postMessage({ type: "nextDir", dir: "audio-tx" }); } catch (_) {}
                                             } else {
-                                                if (!meta.hasTransfer) {
-                                                    const tagged = new OrigRTCRtpScriptTransform(meta.worker, {
-                                                        __landerShakazRx: true,
-                                                        __landerOrigOpts: meta.options
-                                                    });
-                                                    return sDesc.set.call(this, tagged);
-                                                }
                                                 try { meta.worker.__landerShakazPort.postMessage({ type: "nextDir", dir: "skip" }); } catch (_) {}
                                             }
                                         }
@@ -2307,13 +2291,6 @@ enum DesktopIdentityScripts {
                                     try {
                                         const meta = val ? transformMeta.get(val) : null;
                                         if (meta && meta.worker && meta.worker.__landerShakazPort) {
-                                            if (!meta.hasTransfer) {
-                                                const tagged = new OrigRTCRtpScriptTransform(meta.worker, {
-                                                    __landerShakazRx: true,
-                                                    __landerOrigOpts: meta.options
-                                                });
-                                                return rDesc.set.call(this, tagged);
-                                            }
                                             try { meta.worker.__landerShakazPort.postMessage({ type: "nextDir", dir: "skip" }); } catch (_) {}
                                         }
                                     } catch (_) {}
@@ -2324,7 +2301,7 @@ enum DesktopIdentityScripts {
                     } catch (_) {}
                 }
 
-                // Pre-DAVE Worker wrapper: intercepts `rtctransform` BEFORE Discord's libdave encrypts audio frames!
+                // Pre-DAVE Worker wrapper: taps outbound audio-tx readable ONLY (zero RX touch, zero Object.create WebIDL breaks!)
                 if (typeof window.Worker === "function" && OrigRTCRtpScriptTransform && !window.__landerOrigWorker) {
                     const OrigWorker = window.Worker;
                     window.__landerOrigWorker = OrigWorker;
@@ -2334,57 +2311,86 @@ enum DesktopIdentityScripts {
                             if (rawUrl && !(options && options.name === "lander-shakaz-opus-direct")) {
                                 const absUrl = new URL(rawUrl, location.href).href;
                                 const isMod = Boolean(options && options.type === "module");
-                                // Shim injects pre-DAVE rtctransform hook cleanly without disturbing Discord's messages
                                 const shim = [
                                     "(function(){",
                                     "  var q=[], dirQ=[], active=false, rep=0, sp=null;",
+                                    "  var tappedReadables=new WeakMap();",
+                                    "  var protoPatched=false;",
+                                    "  function patchProtoReadable(){",
+                                    "    if(protoPatched) return true;",
+                                    "    try{",
+                                    "      if(typeof RTCRtpScriptTransformer==='undefined' || !RTCRtpScriptTransformer.prototype) return false;",
+                                    "      var desc=Object.getOwnPropertyDescriptor(RTCRtpScriptTransformer.prototype,'readable');",
+                                    "      if(!desc || typeof desc.get!=='function' || !desc.configurable) return false;",
+                                    "      var origGet=desc.get;",
+                                    "      Object.defineProperty(RTCRtpScriptTransformer.prototype,'readable',{",
+                                    "        configurable:true,",
+                                    "        enumerable:desc.enumerable!==false,",
+                                    "        get:function(){",
+                                    "          if(tappedReadables.has(this)) return tappedReadables.get(this);",
+                                    "          return origGet.call(this);",
+                                    "        }",
+                                    "      });",
+                                    "      protoPatched=true;",
+                                    "      return true;",
+                                    "    }catch(_){ return false; }",
+                                    "  }",
+                                    "  function getOrigReadable(tr){",
+                                    "    try{",
+                                    "      if(typeof RTCRtpScriptTransformer!=='undefined' && RTCRtpScriptTransformer.prototype){",
+                                    "        var d=Object.getOwnPropertyDescriptor(RTCRtpScriptTransformer.prototype,'readable');",
+                                    "        if(d && typeof d.get==='function') return d.get.call(tr);",
+                                    "      }",
+                                    "    }catch(_){}",
+                                    "    return tr.readable;",
+                                    "  }",
                                     "  function wireP(p){",
                                     "    sp=p;",
                                     "    p.onmessage=function(e){",
                                     "      var d=e.data; if(!d) return;",
                                     "      if(d.type==='active'){ active=!!d.active; if(!active) q.length=0; return; }",
-                                    "      if(d.type==='nextDir'){ dirQ.push(d.dir); if(dirQ.length>16) dirQ.shift(); return; }",
+                                    "      if(d.type==='nextDir'){ dirQ.push(d.dir); if(dirQ.length>32) dirQ.shift(); return; }",
                                     "      if(d.type==='pkt' && d.buf){ while(q.length>=4) q.shift(); q.push(d.buf); }",
                                     "    };",
                                     "  }",
                                     "  var origAdd=self.addEventListener.bind(self);",
+                                    "  var earlyMsgs=[], modReady=" + (isMod ? "false" : "true") + ", msgQueueListeners=[];",
                                     "  origAdd('message', function(e){",
                                     "    if(e && e.data && e.data.__landerShakazInitPort && e.ports && e.ports[0]){",
                                     "      e.stopImmediatePropagation();",
                                     "      wireP(e.ports[0]);",
+                                    "      return;",
+                                    "    }",
+                                    "    if(!modReady){",
+                                    "      e.stopImmediatePropagation();",
+                                    "      earlyMsgs.push(e);",
                                     "    }",
                                     "  }, true);",
-                                    "  function isOutboundTransformFallback(opts){",
+                                    "  function isOutboundAudioTxFallback(opts){",
                                     "    try{",
                                     "      var s=JSON.stringify(opts || '').toLowerCase();",
-                                    "      if(s.indexOf('decrypt')>=0 || s.indexOf('decode')>=0 || s.indexOf('receive')>=0 || s.indexOf('inbound')>=0 || s.indexOf('receiver')>=0 || s.indexOf('userid')>=0 || s.indexOf('user_id')>=0) return false;",
-                                    "      if(s.indexOf('video')>=0) return false;",
+                                    "      if(s.indexOf('decrypt')>=0 || s.indexOf('decode')>=0 || s.indexOf('receive')>=0 || s.indexOf('inbound')>=0 || s.indexOf('receiver')>=0 || s.indexOf('userid')>=0 || s.indexOf('user_id')>=0 || s.indexOf('video')>=0) return false;",
+                                    "      if(s.indexOf('encrypt')>=0 || s.indexOf('encode')>=0 || s.indexOf('sender')>=0 || s.indexOf('outbound')>=0) return true;",
                                     "    }catch(_){}",
-                                    "    return true;",
+                                    "    return false;",
                                     "  }",
-                                    "  function wrapEvent(ev){",
+                                    "  function tapEventIfAudioTx(ev){",
                                     "    try{",
                                     "      var tr=ev && ev.transformer;",
-                                    "      if(!tr) return ev;",
-                                    "      var rawOpts=tr.options;",
-                                    "      var hasTag=Boolean(rawOpts && (rawOpts.__landerShakazAudioTx || rawOpts.__landerShakazRx));",
-                                    "      var realOpts=hasTag ? rawOpts.__landerOrigOpts : rawOpts;",
-                                    "      var shouldReplace=false;",
-                                    "      if(rawOpts && rawOpts.__landerShakazAudioTx===true){ shouldReplace=true; }",
-                                    "      else if(rawOpts && rawOpts.__landerShakazRx===true){ shouldReplace=false; }",
-                                    "      else if(dirQ.length>0){ shouldReplace=(dirQ.shift()==='audio-tx'); }",
-                                    "      else { shouldReplace=isOutboundTransformFallback(realOpts); }",
-                                    "      if(!shouldReplace && !hasTag) return ev;",
-                                    "      var rawReadable=tr.readable;",
-                                    "      var rawWritable=tr.writable;",
-                                    "      if(!rawReadable) return ev;",
-                                    "      var outReadable=shouldReplace ? rawReadable.pipeThrough(new TransformStream({",
+                                    "      if(!tr) return;",
+                                    "      var dir=dirQ.length>0 ? dirQ.shift() : (isOutboundAudioTxFallback(tr.options) ? 'audio-tx' : 'skip');",
+                                    "      try{ var optStr=JSON.stringify(tr.options||'').toLowerCase(); if(optStr.indexOf('decrypt')>=0 || optStr.indexOf('decode')>=0 || optStr.indexOf('receiver')>=0 || optStr.indexOf('inbound')>=0 || optStr.indexOf('video')>=0) dir='skip'; }catch(_){}",
+                                    "      if(dir!=='audio-tx') return;",
+                                    "      var okProto=patchProtoReadable();",
+                                    "      var rawReadable=getOrigReadable(tr);",
+                                    "      if(!rawReadable || typeof rawReadable.pipeThrough!=='function') return;",
+                                    "      var outReadable=rawReadable.pipeThrough(new TransformStream({",
                                     "        transform:function(frame, ctrl){",
                                     "          try{",
-                                    "            if(active && q.length>0 && typeof frame.type==='undefined'){",
+                                    "            if(active && q.length>0 && frame && typeof frame.type==='undefined'){",
                                     "              while(q.length>3) q.shift();",
                                     "              var buf=q.shift();",
-                                    "              if(buf && buf.byteLength>0){",
+                                    "              if(buf && buf.byteLength>=3 && buf.byteLength<=4000){",
                                     "                frame.data=buf; rep++;",
                                     "                if((rep===1 || (rep%20)===0) && sp){ try{sp.postMessage({replaced:rep});}catch(_){} }",
                                     "              }",
@@ -2392,33 +2398,15 @@ enum DesktopIdentityScripts {
                                     "          }catch(_){}",
                                     "          ctrl.enqueue(frame);",
                                     "        }",
-                                    "      })) : rawReadable;",
-                                    "      var genKF=(typeof tr.generateKeyFrame==='function') ? tr.generateKeyFrame.bind(tr) : undefined;",
-                                    "      var sendKF=(typeof tr.sendKeyFrameRequest==='function') ? tr.sendKeyFrameRequest.bind(tr) : undefined;",
-                                    "      // Capture ALL WebIDL getter values as own properties so Safari/WebKit NEVER throws brand-check TypeError!",
-                                    "      var descMap={",
-                                    "        readable: { value: outReadable, enumerable: true, configurable: true },",
-                                    "        writable: { value: rawWritable, enumerable: true, configurable: true },",
-                                    "        options: { value: realOpts, enumerable: true, configurable: true }",
-                                    "      };",
-                                    "      if(genKF) descMap.generateKeyFrame={ value: genKF, enumerable: true, configurable: true };",
-                                    "      if(sendKF) descMap.sendKeyFrameRequest={ value: sendKF, enumerable: true, configurable: true };",
-                                    "      var wrappedTr;",
-                                    "      try{ wrappedTr=Object.create(tr, descMap); }",
-                                    "      catch(_){ wrappedTr={ readable: outReadable, writable: rawWritable, options: realOpts, generateKeyFrame: genKF, sendKeyFrameRequest: sendKF }; }",
-                                    "      try{",
-                                    "        return Object.create(ev, {",
-                                    "          transformer: { value: wrappedTr, enumerable: true, configurable: true },",
-                                    "          type: { value: ev.type || 'rtctransform', enumerable: true, configurable: true }",
-                                    "        });",
-                                    "      }catch(_){",
-                                    "        return { transformer: wrappedTr, type: 'rtctransform' };",
-                                    "      }",
-                                    "    }catch(_){ return ev; }",
+                                    "      }));",
+                                    "      if(okProto){ tappedReadables.set(tr, outReadable); }",
+                                    "      else { try{ Object.defineProperty(tr,'readable',{configurable:true,get:function(){return outReadable;}}); }catch(_){} }",
+                                    "    }catch(_){}",
                                     "  }",
                                     "  self.addEventListener=function(type, fn, opts){",
+                                    "    if(type==='message' && typeof fn==='function'){ msgQueueListeners.push(fn); }",
                                     "    if(type==='rtctransform' && typeof fn==='function'){",
-                                    "      return origAdd(type, function(ev){ return fn.call(this, wrapEvent(ev)); }, opts);",
+                                    "      return origAdd(type, function(ev){ tapEventIfAudioTx(ev); return fn.call(this, ev); }, opts);",
                                     "    }",
                                     "    return origAdd(type, fn, opts);",
                                     "  };",
@@ -2430,13 +2418,24 @@ enum DesktopIdentityScripts {
                                     "      set:function(fn){",
                                     "        userOnRtc=fn;",
                                     "        if(typeof fn==='function'){",
-                                    "          origAdd('rtctransform', function(ev){ return fn.call(self, wrapEvent(ev)); });",
+                                    "          origAdd('rtctransform', function(ev){ tapEventIfAudioTx(ev); return fn.call(self, ev); });",
                                     "        }",
                                     "      }",
                                     "    });",
                                     "  }catch(_){}",
+                                    "  self.__landerFlushEarlyMsgs=function(){",
+                                    "    modReady=true;",
+                                    "    var qm=earlyMsgs; earlyMsgs=[];",
+                                    "    for(var i=0;i<qm.length;i++){",
+                                    "      var ev=qm[i];",
+                                    "      try{ if(typeof self.onmessage==='function') self.onmessage(ev); }catch(_){}",
+                                    "      for(var j=0;j<msgQueueListeners.length;j++){ try{ msgQueueListeners[j].call(self, ev); }catch(_){} }",
+                                    "    }",
+                                    "  };",
                                     "})();",
-                                    isMod ? ("import(" + JSON.stringify(absUrl) + ");") : ("importScripts(" + JSON.stringify(absUrl) + ");")
+                                    isMod
+                                        ? ("import(" + JSON.stringify(absUrl) + ").then(function(){ if(self.__landerFlushEarlyMsgs) self.__landerFlushEarlyMsgs(); }).catch(function(){ if(self.__landerFlushEarlyMsgs) self.__landerFlushEarlyMsgs(); });")
+                                        : ("importScripts(" + JSON.stringify(absUrl) + ");")
                                 ].join("\n");
                                 const bUrl = URL.createObjectURL(new Blob([shim], { type: "application/javascript" }));
                                 const w = new OrigWorker(bUrl, options);
@@ -2453,97 +2452,21 @@ enum DesktopIdentityScripts {
                     window.Worker.prototype = OrigWorker.prototype;
                 }
 
-                // Also wrap legacy RTCRtpSender.prototype.createEncodedStreams if ever used
-                if (typeof RTCRtpSender !== "undefined" && RTCRtpSender.prototype && typeof RTCRtpSender.prototype.createEncodedStreams === "function") {
-                    const origCES = RTCRtpSender.prototype.createEncodedStreams;
-                    const mainQueue = [];
-                    window.__landerShakazMainQueue = mainQueue;
-                    RTCRtpSender.prototype.createEncodedStreams = function (...args) {
-                        const streams = origCES.apply(this, args);
-                        try {
-                            if (this && this.track && this.track.kind === "audio" && streams && streams.readable) {
-                                const piped = streams.readable.pipeThrough(new TransformStream({
-                                    transform(frame, ctrl) {
-                                        try {
-                                            if (isActive && mainQueue.length > 0 && typeof frame.type === "undefined") {
-                                                while (mainQueue.length > 3) mainQueue.shift();
-                                                const buf = mainQueue.shift();
-                                                if (buf && buf.byteLength > 0) {
-                                                    frame.data = buf;
-                                                    packetsReplaced++;
-                                                }
-                                            }
-                                        } catch (_) {}
-                                        ctrl.enqueue(frame);
-                                    }
-                                }));
-                                return { readable: piped, writable: streams.writable };
-                            }
-                        } catch (_) {}
-                        return streams;
-                    };
-                }
-
-                function attachDirectFallbackIfNeeded(pc) {
-                    if (!pc || typeof pc.getSenders !== "function" || !OrigRTCRtpScriptTransform) return;
-                    try {
-                        const senders = pc.getSenders();
-                        for (const s of senders) {
-                            if (!s || !s.track || s.track.kind !== "audio" || s.__landerShakazAttached) continue;
-                            if (s.transform) {
-                                // Discord already attached DAVE RTCRtpScriptTransform (wrapped pre-DAVE via Worker shim!)
-                                s.__landerShakazAttached = true;
-                                attachedSenders++;
-                                continue;
-                            }
-                            try {
-                                const dw = buildDirectWorker();
-                                s.transform = new OrigRTCRtpScriptTransform(dw, { role: "shakaz-direct" });
-                                s.__landerShakazAttached = true;
-                                attachedSenders++;
-                            } catch (_) {}
-                        }
-                    } catch (_) {}
-                }
+                // NEVER hijack sender.transform before DAVE E2EE negotiates (no shakaz-direct overwrite).
+                function attachDirectFallbackIfNeeded(_pc) {}
                 window.__landerAttachDirectShakazNow = attachDirectFallbackIfNeeded;
-
-                window.__landerAttachShakazToPC = function (pc) {
-                    if (!pc) return;
-                    try {
-                        const onState = function () {
-                            if (pc.connectionState === "connecting" || pc.connectionState === "connected" ||
-                                pc.iceConnectionState === "checking" || pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
-                                attachDirectFallbackIfNeeded(pc);
-                            }
-                        };
-                        if (typeof pc.addEventListener === "function") {
-                            pc.addEventListener("connectionstatechange", onState);
-                            pc.addEventListener("iceconnectionstatechange", onState);
-                        }
-                    } catch (_) {}
-                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 60);
-                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 350);
-                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 1200);
-                    setTimeout(() => attachDirectFallbackIfNeeded(pc), 3000);
-                };
+                window.__landerAttachShakazToPC = function (_pc) {};
 
                 window.__landerSetShakazOpusActive = function (on) {
                     isActive = Boolean(on);
                     ports.forEach((p) => {
                         try { p.postMessage({ type: "active", active: isActive }); } catch (_) {}
                     });
-                    if (!isActive && window.__landerShakazMainQueue) {
-                        window.__landerShakazMainQueue.length = 0;
-                    }
                 };
 
                 window.__landerPushShakazOpusPacket = function (u8) {
                     if (!isActive || !u8 || !u8.byteLength) return;
                     framesPushed++;
-                    if (window.__landerShakazMainQueue) {
-                        while (window.__landerShakazMainQueue.length >= 4) window.__landerShakazMainQueue.shift();
-                        window.__landerShakazMainQueue.push(u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength));
-                    }
                     const portList = Array.from(ports);
                     for (let i = 0; i < portList.length; i++) {
                         try {
@@ -5898,6 +5821,104 @@ enum DesktopIdentityScripts {
                 if (typeof window.__landerSetRemoteVoiceBoost === "function") {
                     window.__landerSetRemoteVoiceBoost(\(formatted));
                 }
+            } catch (_) {}
+        })();
+        """
+    }
+
+    static func updateDiscordThemeJS(
+        enabled: Bool,
+        isBannerMode: Bool,
+        bannerHeight: Double,
+        panelOpacity: Double,
+        cardOpacity: Double,
+        baseHex: String,
+        accentHex: String,
+        borderHex: String,
+        glassBorderOpacity: Double
+    ) -> String {
+        let onJS = enabled ? "true" : "false"
+        let bannerJS = isBannerMode ? "true" : "false"
+        let fmt: (Double) -> String = { String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), $0) }
+        let pOp = fmt(min(max(panelOpacity, 0.08), 0.96))
+        let cOp = fmt(min(max(cardOpacity, 0.06), 0.92))
+        let bOp = fmt(min(max(glassBorderOpacity, 0.0), 0.5))
+        let bh = fmt(min(max(bannerHeight, 100.0), 460.0))
+        let baseLit = jsonEncodedString(baseHex)
+        let accLit = jsonEncodedString(accentHex)
+        let bdrLit = jsonEncodedString(borderHex)
+        return """
+        (() => {
+            try {
+                const cfg = {
+                    enabled: \(onJS),
+                    bannerMode: \(bannerJS),
+                    bannerHeight: \(bh),
+                    panelOpacity: \(pOp),
+                    cardOpacity: \(cOp),
+                    baseHex: \(baseLit),
+                    accentHex: \(accLit),
+                    borderHex: \(bdrLit),
+                    borderOpacity: \(bOp)
+                };
+                window.__landerDiscordThemeCfg = cfg;
+                const hexToRgb = (hex, fb) => {
+                    const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+                    if (!m) return fb;
+                    const n = parseInt(m[1], 16);
+                    return ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255);
+                };
+                const id = "lander-discord-theme-sheet";
+                let st = document.getElementById(id);
+                if (!cfg.enabled) {
+                    if (st) st.remove();
+                    if (document.documentElement) document.documentElement.classList.remove("lander-has-bg");
+                    return;
+                }
+                if (!st) {
+                    st = document.createElement("style");
+                    st.id = id;
+                    (document.head || document.documentElement).appendChild(st);
+                }
+                if (document.documentElement) document.documentElement.classList.add("lander-has-bg");
+                const baseRgb = hexToRgb(cfg.baseHex, "15,17,24");
+                const accRgb = hexToRgb(cfg.accentHex, "88,101,242");
+                const bdrRgb = hexToRgb(cfg.borderHex, "255,255,255");
+                const p0 = cfg.panelOpacity;
+                const p1 = Math.max(0.05, +(p0 * 0.78).toFixed(3));
+                const p2 = Math.max(0.04, +(p0 * 0.62).toFixed(3));
+                const pBar = Math.min(0.92, +(p0 * 0.92).toFixed(3));
+                const cOp = cfg.cardOpacity;
+                st.textContent = [
+                    "html.lander-has-bg, html.lander-has-bg body, html.lander-has-bg #app-mount { background: transparent !important; }",
+                    "html.lander-has-bg #app-mount > div,",
+                    "html.lander-has-bg [class*='appAsidePanelWrapper_'],",
+                    "html.lander-has-bg [class*='notAppAsidePanel_'],",
+                    "html.lander-has-bg [class*='layers_'],",
+                    "html.lander-has-bg [class*='layer_'],",
+                    "html.lander-has-bg [class*='bg_'] { background: transparent !important; background-color: transparent !important; }",
+                    "html.lander-has-bg [class*='guilds_'],",
+                    "html.lander-has-bg [class*='wrapper_'][aria-label] { background-color: rgba(" + baseRgb + "," + p2 + ") !important; }",
+                    "html.lander-has-bg [class*='sidebar_'],",
+                    "html.lander-has-bg [class*='container_'][class*='panels_'],",
+                    "html.lander-has-bg [class*='members_'],",
+                    "html.lander-has-bg [class*='privateChannels_'] { background-color: rgba(" + baseRgb + "," + p1 + ") !important; }",
+                    "html.lander-has-bg [class*='chat_'],",
+                    "html.lander-has-bg [class*='chatContent_'],",
+                    "html.lander-has-bg [class*='callContainer_'],",
+                    "html.lander-has-bg [class*='page_'],",
+                    "html.lander-has-bg [class*='standardSidebarView_'] { background-color: rgba(" + baseRgb + "," + p0 + ") !important; }",
+                    "html.lander-has-bg [class*='title_'][class*='container_'],",
+                    "html.lander-has-bg [class*='channelTextArea_'],",
+                    "html.lander-has-bg [class*='scrollableContainer_'] { background-color: rgba(" + baseRgb + "," + pBar + ") !important; border-color: rgba(" + bdrRgb + "," + cfg.borderOpacity + ") !important; }",
+                    "html.lander-has-bg [class*='scroller_'],",
+                    "html.lander-has-bg [class*='content_'] { background-color: transparent !important; }",
+                    "html.lander-has-bg [class*='message_']:hover,",
+                    "html.lander-has-bg [class*='card_'] { background-color: rgba(" + baseRgb + "," + cOp + ") !important; border-color: rgba(" + bdrRgb + "," + cfg.borderOpacity + ") !important; }",
+                    "html.lander-has-bg [class*='selected_'][class*='link_'],",
+                    "html.lander-has-bg [class*='modeSelected_'] [class*='link_'] { background-color: rgba(" + accRgb + ",0.28) !important; box-shadow: inset 2px 0 0 rgba(" + accRgb + ",0.95) !important; }",
+                    "html.lander-has-bg { --brand-experiment: rgb(" + accRgb + ") !important; --brand-500: rgb(" + accRgb + ") !important; }"
+                ].join("\\n");
             } catch (_) {}
         })();
         """
