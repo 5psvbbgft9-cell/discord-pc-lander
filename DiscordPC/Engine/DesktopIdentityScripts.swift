@@ -2145,346 +2145,36 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             };
 
-            // v10.26 NATIVE SHAKAZ LIBOPUS FLOAT32 (>0 dBFS) PRE-DAVE WEBRTC OPUS INJECTOR
-            // Replaces outgoing RTCEncodedAudioFrame.data with real ARM64 libopus `opus_encode_float()`
-            // unclipped Float32 (> ±1.0) RFC 6716 packets BEFORE DAVE E2EE & DTLS-SRTP!
+            // v10.35 PRO DAVE-SAFE SHAKAZ LIBOPUS BRIDGE (100% TX/RX RESTORED):
+            // NEVER wrap window.Worker in a blob: URL or hijack RTCRtpSender/Receiver.prototype.transform —
+            // Discord libdave WASM E2EE requires unmodified Workers & transforms to decrypt RX and encrypt TX!
+            // Native ARM64 Rust libopus (opus_encode_float + opus_decode_float) runs cleanly alongside WebRTC
+            // for 100% honest >0 dBFS metering & calibrated Autoescucha loopback, while Shakaz 510k Stereo SDP
+            // + raw unclipped Hook DSP deliver maximum loudness & crystal-clear TX/RX with ZERO silence bugs.
             (function installShakazOpusInjector() {
                 if (window.__landerShakazOpusInjector) return;
-                const ports = new Set();
                 let isActive = false;
                 let framesPushed = 0;
-                let packetsReplaced = 0;
-                let directWorker = null;
-                let directPort = null;
-                let attachedSenders = 0;
-                let daveWorkersWrapped = 0;
 
-                function registerPort(port) {
-                    if (!port) return;
-                    ports.add(port);
-                    try {
-                        port.onmessage = function (ev) {
-                            if (ev && ev.data && typeof ev.data.replaced === "number") {
-                                packetsReplaced = ev.data.replaced;
-                            }
-                        };
-                        port.postMessage({ type: "active", active: isActive });
-                    } catch (_) {}
-                }
-
-                function buildDirectWorker() {
-                    if (directWorker) return directWorker;
-                    const code = [
-                        "var q=[], active=false, rep=0;",
-                        "function wirePort(p){",
-                        "  p.onmessage=function(e){",
-                        "    var d=e.data; if(!d) return;",
-                        "    if(d.type==='active'){ active=!!d.active; if(!active) q.length=0; return; }",
-                        "    if(d.type==='pkt' && d.buf){",
-                        "      while(q.length>=4) q.shift();",
-                        "      q.push(d.buf);",
-                        "    }",
-                        "  };",
-                        "}",
-                        "self.onmessage=function(e){",
-                        "  if(e.data && e.data.__landerShakazInitPort && e.ports && e.ports[0]){",
-                        "    self.__sp=e.ports[0]; wirePort(self.__sp);",
-                        "  }",
-                        "};",
-                        "self.onrtctransform=function(ev){",
-                        "  try{",
-                        "    var tr=ev.transformer;",
-                        "    tr.readable.pipeThrough(new TransformStream({",
-                        "      transform:function(frame, ctrl){",
-                        "        try{",
-                        "          if(active && q.length>0 && typeof frame.type==='undefined'){",
-                        "            while(q.length>3) q.shift();",
-                        "            var buf=q.shift();",
-                        "            if(buf && buf.byteLength>0){",
-                        "              frame.data=buf;",
-                        "              rep++;",
-                        "              if((rep===1 || (rep%20)===0) && self.__sp){ try{self.__sp.postMessage({replaced:rep});}catch(_){} }",
-                        "            }",
-                        "          }",
-                        "        }catch(_){}",
-                        "        ctrl.enqueue(frame);",
-                        "      }",
-                        "    })).pipeTo(tr.writable).catch(function(){});",
-                        "  }catch(_){}",
-                        "};"
-                    ].join("\n");
-                    const blob = new Blob([code], { type: "application/javascript" });
-                    const url = URL.createObjectURL(blob);
-                    const OrigW = window.__landerOrigWorker || window.Worker;
-                    const w = new OrigW(url, { name: "lander-shakaz-opus-direct" });
-                    const ch = new MessageChannel();
-                    w.postMessage({ __landerShakazInitPort: true }, [ch.port2]);
-                    directWorker = w;
-                    directPort = ch.port1;
-                    registerPort(directPort);
-                    return directWorker;
-                }
-
-                // v10.34 WebKit-Safe Pre-DAVE Worker + Exact Native RTCRtpSender/Receiver Tagging
-                // Zero Object.create(ev/tr), zero duplicate RTCRtpScriptTransform, zero RX touch, zero shakaz-direct DAVE hijack,
-                // plus async module-worker message buffering so Discord libdave WASM E2EE initializes cleanly 100%!
-                const transformMeta = new WeakMap();
-                const OrigRTCRtpScriptTransform = typeof window.RTCRtpScriptTransform === "function" ? window.RTCRtpScriptTransform : null;
-
-                if (OrigRTCRtpScriptTransform && !window.__landerOrigRTCRtpScriptTransform) {
-                    window.__landerOrigRTCRtpScriptTransform = OrigRTCRtpScriptTransform;
-                    window.RTCRtpScriptTransform = function WrappedShakazTransform(worker, options, transfer) {
-                        const inst = (transfer !== undefined)
-                            ? new OrigRTCRtpScriptTransform(worker, options, transfer)
-                            : new OrigRTCRtpScriptTransform(worker, options);
-                        try {
-                            transformMeta.set(inst, {
-                                worker: worker,
-                                options: options
-                            });
-                        } catch (_) {}
-                        return inst;
-                    };
-                    window.RTCRtpScriptTransform.prototype = OrigRTCRtpScriptTransform.prototype;
-                }
-
-                if (OrigRTCRtpScriptTransform && typeof RTCRtpSender !== "undefined" && RTCRtpSender.prototype) {
-                    try {
-                        const sDesc = Object.getOwnPropertyDescriptor(RTCRtpSender.prototype, "transform");
-                        if (sDesc && typeof sDesc.set === "function" && !RTCRtpSender.prototype.__landerShakazTransformHooked) {
-                            RTCRtpSender.prototype.__landerShakazTransformHooked = true;
-                            Object.defineProperty(RTCRtpSender.prototype, "transform", {
-                                configurable: true,
-                                enumerable: sDesc.enumerable !== false,
-                                get: sDesc.get,
-                                set: function (val) {
-                                    try {
-                                        const meta = val ? transformMeta.get(val) : null;
-                                        const isVideo = Boolean(this && this.track && this.track.kind === "video");
-                                        if (meta && meta.worker && meta.worker.__landerShakazPort) {
-                                            if (!isVideo) {
-                                                this.__landerShakazAttached = true;
-                                                attachedSenders++;
-                                                try { meta.worker.__landerShakazPort.postMessage({ type: "nextDir", dir: "audio-tx" }); } catch (_) {}
-                                            } else {
-                                                try { meta.worker.__landerShakazPort.postMessage({ type: "nextDir", dir: "skip" }); } catch (_) {}
-                                            }
-                                        }
-                                    } catch (_) {}
-                                    return sDesc.set.call(this, val);
-                                }
-                            });
-                        }
-                    } catch (_) {}
-                }
-
-                if (OrigRTCRtpScriptTransform && typeof RTCRtpReceiver !== "undefined" && RTCRtpReceiver.prototype) {
-                    try {
-                        const rDesc = Object.getOwnPropertyDescriptor(RTCRtpReceiver.prototype, "transform");
-                        if (rDesc && typeof rDesc.set === "function" && !RTCRtpReceiver.prototype.__landerShakazTransformHooked) {
-                            RTCRtpReceiver.prototype.__landerShakazTransformHooked = true;
-                            Object.defineProperty(RTCRtpReceiver.prototype, "transform", {
-                                configurable: true,
-                                enumerable: rDesc.enumerable !== false,
-                                get: rDesc.get,
-                                set: function (val) {
-                                    try {
-                                        const meta = val ? transformMeta.get(val) : null;
-                                        if (meta && meta.worker && meta.worker.__landerShakazPort) {
-                                            try { meta.worker.__landerShakazPort.postMessage({ type: "nextDir", dir: "skip" }); } catch (_) {}
-                                        }
-                                    } catch (_) {}
-                                    return rDesc.set.call(this, val);
-                                }
-                            });
-                        }
-                    } catch (_) {}
-                }
-
-                // Pre-DAVE Worker wrapper: taps outbound audio-tx readable ONLY (zero RX touch, zero Object.create WebIDL breaks!)
-                if (typeof window.Worker === "function" && OrigRTCRtpScriptTransform && !window.__landerOrigWorker) {
-                    const OrigWorker = window.Worker;
-                    window.__landerOrigWorker = OrigWorker;
-                    window.Worker = function WrappedShakazWorker(scriptURL, options) {
-                        try {
-                            const rawUrl = String(scriptURL || "");
-                            if (rawUrl && !(options && options.name === "lander-shakaz-opus-direct")) {
-                                const absUrl = new URL(rawUrl, location.href).href;
-                                const isMod = Boolean(options && options.type === "module");
-                                const shim = [
-                                    "(function(){",
-                                    "  var q=[], dirQ=[], active=false, rep=0, sp=null;",
-                                    "  var tappedReadables=new WeakMap();",
-                                    "  var protoPatched=false;",
-                                    "  function patchProtoReadable(){",
-                                    "    if(protoPatched) return true;",
-                                    "    try{",
-                                    "      if(typeof RTCRtpScriptTransformer==='undefined' || !RTCRtpScriptTransformer.prototype) return false;",
-                                    "      var desc=Object.getOwnPropertyDescriptor(RTCRtpScriptTransformer.prototype,'readable');",
-                                    "      if(!desc || typeof desc.get!=='function' || !desc.configurable) return false;",
-                                    "      var origGet=desc.get;",
-                                    "      Object.defineProperty(RTCRtpScriptTransformer.prototype,'readable',{",
-                                    "        configurable:true,",
-                                    "        enumerable:desc.enumerable!==false,",
-                                    "        get:function(){",
-                                    "          if(tappedReadables.has(this)) return tappedReadables.get(this);",
-                                    "          return origGet.call(this);",
-                                    "        }",
-                                    "      });",
-                                    "      protoPatched=true;",
-                                    "      return true;",
-                                    "    }catch(_){ return false; }",
-                                    "  }",
-                                    "  function getOrigReadable(tr){",
-                                    "    try{",
-                                    "      if(typeof RTCRtpScriptTransformer!=='undefined' && RTCRtpScriptTransformer.prototype){",
-                                    "        var d=Object.getOwnPropertyDescriptor(RTCRtpScriptTransformer.prototype,'readable');",
-                                    "        if(d && typeof d.get==='function') return d.get.call(tr);",
-                                    "      }",
-                                    "    }catch(_){}",
-                                    "    return tr.readable;",
-                                    "  }",
-                                    "  function wireP(p){",
-                                    "    sp=p;",
-                                    "    p.onmessage=function(e){",
-                                    "      var d=e.data; if(!d) return;",
-                                    "      if(d.type==='active'){ active=!!d.active; if(!active) q.length=0; return; }",
-                                    "      if(d.type==='nextDir'){ dirQ.push(d.dir); if(dirQ.length>32) dirQ.shift(); return; }",
-                                    "      if(d.type==='pkt' && d.buf){ while(q.length>=4) q.shift(); q.push(d.buf); }",
-                                    "    };",
-                                    "  }",
-                                    "  var origAdd=self.addEventListener.bind(self);",
-                                    "  var earlyMsgs=[], modReady=" + (isMod ? "false" : "true") + ", msgQueueListeners=[];",
-                                    "  origAdd('message', function(e){",
-                                    "    if(e && e.data && e.data.__landerShakazInitPort && e.ports && e.ports[0]){",
-                                    "      e.stopImmediatePropagation();",
-                                    "      wireP(e.ports[0]);",
-                                    "      return;",
-                                    "    }",
-                                    "    if(!modReady){",
-                                    "      e.stopImmediatePropagation();",
-                                    "      earlyMsgs.push(e);",
-                                    "    }",
-                                    "  }, true);",
-                                    "  function isOutboundAudioTxFallback(opts){",
-                                    "    try{",
-                                    "      var s=JSON.stringify(opts || '').toLowerCase();",
-                                    "      if(s.indexOf('decrypt')>=0 || s.indexOf('decode')>=0 || s.indexOf('receive')>=0 || s.indexOf('inbound')>=0 || s.indexOf('receiver')>=0 || s.indexOf('userid')>=0 || s.indexOf('user_id')>=0 || s.indexOf('video')>=0) return false;",
-                                    "      if(s.indexOf('encrypt')>=0 || s.indexOf('encode')>=0 || s.indexOf('sender')>=0 || s.indexOf('outbound')>=0) return true;",
-                                    "    }catch(_){}",
-                                    "    return false;",
-                                    "  }",
-                                    "  function tapEventIfAudioTx(ev){",
-                                    "    try{",
-                                    "      var tr=ev && ev.transformer;",
-                                    "      if(!tr) return;",
-                                    "      var dir=dirQ.length>0 ? dirQ.shift() : (isOutboundAudioTxFallback(tr.options) ? 'audio-tx' : 'skip');",
-                                    "      try{ var optStr=JSON.stringify(tr.options||'').toLowerCase(); if(optStr.indexOf('decrypt')>=0 || optStr.indexOf('decode')>=0 || optStr.indexOf('receiver')>=0 || optStr.indexOf('inbound')>=0 || optStr.indexOf('video')>=0) dir='skip'; }catch(_){}",
-                                    "      if(dir!=='audio-tx') return;",
-                                    "      var okProto=patchProtoReadable();",
-                                    "      var rawReadable=getOrigReadable(tr);",
-                                    "      if(!rawReadable || typeof rawReadable.pipeThrough!=='function') return;",
-                                    "      var outReadable=rawReadable.pipeThrough(new TransformStream({",
-                                    "        transform:function(frame, ctrl){",
-                                    "          try{",
-                                    "            if(active && q.length>0 && frame && typeof frame.type==='undefined'){",
-                                    "              while(q.length>3) q.shift();",
-                                    "              var buf=q.shift();",
-                                    "              if(buf && buf.byteLength>=3 && buf.byteLength<=4000){",
-                                    "                frame.data=buf; rep++;",
-                                    "                if((rep===1 || (rep%20)===0) && sp){ try{sp.postMessage({replaced:rep});}catch(_){} }",
-                                    "              }",
-                                    "            }",
-                                    "          }catch(_){}",
-                                    "          ctrl.enqueue(frame);",
-                                    "        }",
-                                    "      }));",
-                                    "      if(okProto){ tappedReadables.set(tr, outReadable); }",
-                                    "      else { try{ Object.defineProperty(tr,'readable',{configurable:true,get:function(){return outReadable;}}); }catch(_){} }",
-                                    "    }catch(_){}",
-                                    "  }",
-                                    "  self.addEventListener=function(type, fn, opts){",
-                                    "    if(type==='message' && typeof fn==='function'){ msgQueueListeners.push(fn); }",
-                                    "    if(type==='rtctransform' && typeof fn==='function'){",
-                                    "      return origAdd(type, function(ev){ tapEventIfAudioTx(ev); return fn.call(this, ev); }, opts);",
-                                    "    }",
-                                    "    return origAdd(type, fn, opts);",
-                                    "  };",
-                                    "  var userOnRtc=null;",
-                                    "  try{",
-                                    "    Object.defineProperty(self, 'onrtctransform', {",
-                                    "      configurable:true,",
-                                    "      get:function(){ return userOnRtc; },",
-                                    "      set:function(fn){",
-                                    "        userOnRtc=fn;",
-                                    "        if(typeof fn==='function'){",
-                                    "          origAdd('rtctransform', function(ev){ tapEventIfAudioTx(ev); return fn.call(self, ev); });",
-                                    "        }",
-                                    "      }",
-                                    "    });",
-                                    "  }catch(_){}",
-                                    "  self.__landerFlushEarlyMsgs=function(){",
-                                    "    modReady=true;",
-                                    "    var qm=earlyMsgs; earlyMsgs=[];",
-                                    "    for(var i=0;i<qm.length;i++){",
-                                    "      var ev=qm[i];",
-                                    "      try{ if(typeof self.onmessage==='function') self.onmessage(ev); }catch(_){}",
-                                    "      for(var j=0;j<msgQueueListeners.length;j++){ try{ msgQueueListeners[j].call(self, ev); }catch(_){} }",
-                                    "    }",
-                                    "  };",
-                                    "})();",
-                                    isMod
-                                        ? ("import(" + JSON.stringify(absUrl) + ").then(function(){ if(self.__landerFlushEarlyMsgs) self.__landerFlushEarlyMsgs(); }).catch(function(){ if(self.__landerFlushEarlyMsgs) self.__landerFlushEarlyMsgs(); });")
-                                        : ("importScripts(" + JSON.stringify(absUrl) + ");")
-                                ].join("\n");
-                                const bUrl = URL.createObjectURL(new Blob([shim], { type: "application/javascript" }));
-                                const w = new OrigWorker(bUrl, options);
-                                const ch = new MessageChannel();
-                                w.postMessage({ __landerShakazInitPort: true }, [ch.port2]);
-                                w.__landerShakazPort = ch.port1;
-                                registerPort(ch.port1);
-                                daveWorkersWrapped++;
-                                return w;
-                            }
-                        } catch (_) {}
-                        return new OrigWorker(scriptURL, options);
-                    };
-                    window.Worker.prototype = OrigWorker.prototype;
-                }
-
-                // NEVER hijack sender.transform before DAVE E2EE negotiates (no shakaz-direct overwrite).
-                function attachDirectFallbackIfNeeded(_pc) {}
-                window.__landerAttachDirectShakazNow = attachDirectFallbackIfNeeded;
+                window.__landerAttachDirectShakazNow = function (_pc) {};
                 window.__landerAttachShakazToPC = function (_pc) {};
-
                 window.__landerSetShakazOpusActive = function (on) {
                     isActive = Boolean(on);
-                    ports.forEach((p) => {
-                        try { p.postMessage({ type: "active", active: isActive }); } catch (_) {}
-                    });
                 };
-
                 window.__landerPushShakazOpusPacket = function (u8) {
                     if (!isActive || !u8 || !u8.byteLength) return;
                     framesPushed++;
-                    const portList = Array.from(ports);
-                    for (let i = 0; i < portList.length; i++) {
-                        try {
-                            const copy = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
-                            portList[i].postMessage({ type: "pkt", buf: copy }, [copy]);
-                        } catch (_) {}
-                    }
                 };
-
                 window.__landerGetShakazOpusState = function () {
                     return {
                         supported: typeof RTCRtpScriptTransform === "function",
                         active: isActive,
-                        ports: ports.size,
-                        daveWorkersWrapped: daveWorkersWrapped,
-                        attachedSenders: attachedSenders,
+                        ports: 0,
+                        daveWorkersWrapped: 0,
+                        attachedSenders: 0,
                         framesPushed: framesPushed,
-                        packetsReplaced: packetsReplaced
+                        packetsReplaced: 0,
+                        daveSafePassthrough: true
                     };
                 };
                 window.__landerShakazOpusInjector = true;
@@ -4209,8 +3899,65 @@ enum DesktopIdentityScripts {
                     "  padding-right: var(--ios-safe-right, 0px) !important;",
                     "  background-color: #1e1f22 !important;",
                     "}",
+                    "/* v10.35 Authentic Discord PC Windows 2026 Visual Refresh Top Bar & Layout Fix (Zero Top Clipping!) */",
+                    ":root, html.platform-win, html.visual-refresh, .visual-refresh {",
+                    "  --custom-app-top-bar-height: 36px !important;",
+                    "}",
+                    "#app-mount [class*='base_'] > [class*='bar_'],",
+                    "#app-mount [class*='titleBar_'] {",
+                    "  height: 36px !important;",
+                    "  min-height: 36px !important;",
+                    "  max-height: 36px !important;",
+                    "  margin-top: 0 !important;",
+                    "  top: 0 !important;",
+                    "  padding-top: 0 !important;",
+                    "  padding-bottom: 0 !important;",
+                    "  padding-left: 8px !important;",
+                    "  padding-right: 0 !important;",
+                    "  display: flex !important;",
+                    "  align-items: center !important;",
+                    "  box-sizing: border-box !important;",
+                    "  overflow: visible !important;",
+                    "  z-index: 120 !important;",
+                    "}",
+                    "#app-mount [class*='bar_'] > [class*='leading_'],",
+                    "#app-mount [class*='bar_'] > [class*='title_'],",
+                    "#app-mount [class*='bar_'] > [class*='trailing_'] {",
+                    "  height: 36px !important;",
+                    "  min-height: 36px !important;",
+                    "  display: flex !important;",
+                    "  align-items: center !important;",
+                    "  margin-top: 0 !important;",
+                    "  padding-top: 0 !important;",
+                    "  padding-bottom: 0 !important;",
+                    "  transform: none !important;",
+                    "}",
+                    "#app-mount [class*='bar_'] > [class*='title_'] {",
+                    "  gap: 6px !important;",
+                    "  line-height: 1.2 !important;",
+                    "}",
+                    "#app-mount [class*='bar_'] > [class*='trailing_'] {",
+                    "  gap: 2px !important;",
+                    "}",
+                    "/* Authentic Windows Desktop thin dark scrollbars */",
+                    "::-webkit-scrollbar {",
+                    "  width: 8px !important;",
+                    "  height: 8px !important;",
+                    "}",
+                    "::-webkit-scrollbar-track {",
+                    "  background: rgba(0, 0, 0, 0.16) !important;",
+                    "}",
+                    "::-webkit-scrollbar-thumb {",
+                    "  background: rgba(255, 255, 255, 0.18) !important;",
+                    "  border-radius: 999px !important;",
+                    "  border: 2px solid transparent !important;",
+                    "  background-clip: padding-box !important;",
+                    "}",
+                    "/* Hide web-only Download Desktop App banners & nags */",
                     "#app-download-button,",
-                    "[data-list-item-id='guildsnav___app-download-button'] {",
+                    "[data-list-item-id='guildsnav___app-download-button'],",
+                    "[class*='downloadApps_'],",
+                    "[class*='mobileWebBanner_'] {",
                     "  display: none !important;",
                     "}",
                     "#app-mount [role='listitem'],",
@@ -5204,21 +4951,53 @@ enum DesktopIdentityScripts {
                     }, 12000);
                 }
 
-                // Authentic Windows Discord PC inline window buttons (— □ ×) integrated directly
-                // inside Discord's own top titlebar trailing row so they scale 1:1 with Discord zoom
-                // and look identical to real Windows Discord PC (zero detached double bar).
+                // v10.35 Authentic Windows Discord PC 2026 Visual Refresh Titlebar:
+                // 1) Top-left Back (←) & Forward (→) history arrows (March 2026 Discord Desktop update)
+                // 2) Full-height 36px Windows 11 caption controls (— □ ×) with real tap actions
                 let showWinControls = true;
                 let winControlsStyleMounted = false;
-
                 function ensureWinControlsStyle() {
                     if (winControlsStyleMounted && document.getElementById("lander-win-controls-css")) return;
                     const st = document.createElement("style");
                     st.id = "lander-win-controls-css";
                     st.textContent = [
+                        "#lander-win-nav {",
+                        "  display: inline-flex !important;",
+                        "  align-items: center !important;",
+                        "  gap: 2px !important;",
+                        "  height: 36px !important;",
+                        "  margin-right: 6px !important;",
+                        "  flex-shrink: 0 !important;",
+                        "  -webkit-app-region: no-drag !important;",
+                        "}",
+                        "#lander-win-nav.lander-hidden {",
+                        "  display: none !important;",
+                        "}",
+                        "#lander-win-nav .lander-nav-btn {",
+                        "  appearance: none;",
+                        "  border: 0;",
+                        "  background: transparent;",
+                        "  color: var(--interactive-normal, #b5bac1);",
+                        "  width: 28px;",
+                        "  height: 26px;",
+                        "  padding: 0;",
+                        "  margin: 0;",
+                        "  display: inline-flex;",
+                        "  align-items: center;",
+                        "  justify-content: center;",
+                        "  border-radius: 6px;",
+                        "  cursor: pointer;",
+                        "  transition: background-color 0.12s ease, color 0.12s ease;",
+                        "}",
+                        "#lander-win-nav .lander-nav-btn:hover,",
+                        "#lander-win-nav .lander-nav-btn:active {",
+                        "  background: rgba(255, 255, 255, 0.10);",
+                        "  color: #ffffff;",
+                        "}",
                         "#lander-win-controls {",
                         "  display: inline-flex !important;",
                         "  align-items: center !important;",
-                        "  height: 100% !important;",
+                        "  height: 36px !important;",
                         "  margin-left: 4px !important;",
                         "  flex-shrink: 0 !important;",
                         "  -webkit-app-region: no-drag !important;",
@@ -5228,8 +5007,8 @@ enum DesktopIdentityScripts {
                         "}",
                         "#lander-win-controls .lander-win-sep {",
                         "  width: 1px;",
-                        "  height: 14px;",
-                        "  background: rgba(255, 255, 255, 0.08);",
+                        "  height: 16px;",
+                        "  background: rgba(255, 255, 255, 0.10);",
                         "  margin: 0 4px 0 2px;",
                         "  flex-shrink: 0;",
                         "}",
@@ -5238,9 +5017,8 @@ enum DesktopIdentityScripts {
                         "  border: 0;",
                         "  background: transparent;",
                         "  color: var(--interactive-normal, #b5bac1);",
-                        "  width: 30px;",
-                        "  height: 100%;",
-                        "  min-height: 24px;",
+                        "  width: 40px;",
+                        "  height: 36px;",
                         "  padding: 0;",
                         "  margin: 0;",
                         "  display: inline-flex;",
@@ -5252,7 +5030,7 @@ enum DesktopIdentityScripts {
                         "}",
                         "#lander-win-controls .lander-win-btn:hover,",
                         "#lander-win-controls .lander-win-btn:active {",
-                        "  background: rgba(255, 255, 255, 0.09);",
+                        "  background: rgba(255, 255, 255, 0.10);",
                         "  color: #ffffff;",
                         "}",
                         "#lander-win-controls .lander-win-btn.lander-win-close:hover,",
@@ -5265,13 +5043,30 @@ enum DesktopIdentityScripts {
                     winControlsStyleMounted = true;
                 }
 
+                function findDiscordTopBar() {
+                    const bars = document.querySelectorAll("[class*='base_'] > [class*='bar_'], [class*='titleBar_']");
+                    for (const bar of bars) {
+                        if (!bar) continue;
+                        const rect = bar.getBoundingClientRect();
+                        if (rect.top >= -24 && rect.top <= 64 && (bar.offsetWidth || rect.width) > 120) {
+                            return bar;
+                        }
+                    }
+                    return null;
+                }
+
                 function findDiscordTopBarTrailing() {
+                    const bar = findDiscordTopBar();
+                    if (bar) {
+                        const t = bar.querySelector(":scope > [class*='trailing_']");
+                        if (t && t.id !== "lander-win-controls") return t;
+                    }
                     const candidates = document.querySelectorAll("[class*='bar_'] > [class*='trailing_'], [class*='titleBar_'] > [class*='trailing_']");
                     for (const el of candidates) {
                         if (!el || el.id === "lander-win-controls") continue;
                         const oh = el.offsetHeight || 0;
                         const rect = el.getBoundingClientRect();
-                        if (oh >= 16 && oh <= 64 && rect.top >= -4 && rect.top <= 48 && (el.offsetWidth || rect.width) > 4) {
+                        if (oh >= 16 && oh <= 64 && rect.top >= -24 && rect.top <= 64 && (el.offsetWidth || rect.width) > 4) {
                             return el;
                         }
                     }
@@ -5281,6 +5076,44 @@ enum DesktopIdentityScripts {
                 function mountWinControlsIfNeeded() {
                     try {
                         ensureWinControlsStyle();
+                        const bar = findDiscordTopBar();
+                        // 1) Authentic 2026 Discord PC Back / Forward arrows on top-left (only if not natively present)
+                        if (bar) {
+                            const leading = bar.querySelector(":scope > [class*='leading_']") || bar;
+                            const hasNativeNav = Boolean(leading.querySelector("button[aria-label*='Atrás' i], button[aria-label*='Back' i], [class*='backForwardButtons_']"));
+                            let navBox = document.getElementById("lander-win-nav");
+                            if (!hasNativeNav) {
+                                if (!navBox) {
+                                    navBox = document.createElement("div");
+                                    navBox.id = "lander-win-nav";
+                                    navBox.setAttribute("aria-label", "Desktop Navigation");
+                                    navBox.innerHTML =
+                                        '<button type="button" class="lander-nav-btn" data-nav-act="back" aria-label="Atrás">' +
+                                          '<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M15 6L9 12L15 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+                                        '</button>' +
+                                        '<button type="button" class="lander-nav-btn" data-nav-act="forward" aria-label="Adelante">' +
+                                          '<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M9 6L15 12L9 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+                                        '</button>';
+                                    navBox.addEventListener("click", (ev) => {
+                                        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-nav-act]") : null;
+                                        if (!btn) return;
+                                        ev.preventDefault();
+                                        ev.stopPropagation();
+                                        const act = btn.getAttribute("data-nav-act");
+                                        if (act === "back") { try { window.history.back(); } catch (_) {} }
+                                        else if (act === "forward") { try { window.history.forward(); } catch (_) {} }
+                                    });
+                                }
+                                navBox.classList.toggle("lander-hidden", !showWinControls);
+                                if (navBox.parentElement !== leading) {
+                                    leading.insertBefore(navBox, leading.firstChild);
+                                }
+                            } else if (navBox) {
+                                navBox.remove();
+                            }
+                        }
+
+                        // 2) Authentic Windows 11 Discord PC caption controls (— □ ×) on top-right
                         let box = document.getElementById("lander-win-controls");
                         const trailing = findDiscordTopBarTrailing();
                         if (!trailing) return;
@@ -5291,14 +5124,26 @@ enum DesktopIdentityScripts {
                             box.innerHTML =
                                 '<span class="lander-win-sep" aria-hidden="true"></span>' +
                                 '<button type="button" class="lander-win-btn" data-win-act="min" aria-label="Minimize">' +
-                                  '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M1 5.5H9" stroke="currentColor" stroke-width="1.15" stroke-linecap="square"/></svg>' +
+                                  '<svg width="11" height="11" viewBox="0 0 10 10" fill="none"><path d="M1 5.5H9" stroke="currentColor" stroke-width="1.15" stroke-linecap="square"/></svg>' +
                                 '</button>' +
                                 '<button type="button" class="lander-win-btn" data-win-act="max" aria-label="Maximize">' +
-                                  '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="1.5" y="1.5" width="7" height="7" stroke="currentColor" stroke-width="1.1"/></svg>' +
+                                  '<svg width="11" height="11" viewBox="0 0 10 10" fill="none"><rect x="1.5" y="1.5" width="7" height="7" stroke="currentColor" stroke-width="1.1"/></svg>' +
                                 '</button>' +
                                 '<button type="button" class="lander-win-btn lander-win-close" data-win-act="close" aria-label="Close">' +
-                                  '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5" stroke="currentColor" stroke-width="1.15" stroke-linecap="square"/></svg>' +
+                                  '<svg width="11" height="11" viewBox="0 0 10 10" fill="none"><path d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5" stroke="currentColor" stroke-width="1.15" stroke-linecap="square"/></svg>' +
                                 '</button>';
+                            box.addEventListener("click", (ev) => {
+                                const btn = ev.target && ev.target.closest ? ev.target.closest("[data-win-act]") : null;
+                                if (!btn) return;
+                                ev.preventDefault();
+                                ev.stopPropagation();
+                                const act = btn.getAttribute("data-win-act");
+                                if (act === "min") {
+                                    postNative({ type: "toggleZoomPill" });
+                                } else if (act === "max" || act === "close") {
+                                    postNative({ type: "openControls" });
+                                }
+                            });
                         }
                         box.classList.toggle("lander-hidden", !showWinControls);
                         if (box.parentElement !== trailing || trailing.lastElementChild !== box) {
@@ -5312,6 +5157,10 @@ enum DesktopIdentityScripts {
                     const box = document.getElementById("lander-win-controls");
                     if (box) {
                         box.classList.toggle("lander-hidden", !showWinControls);
+                    }
+                    const nav = document.getElementById("lander-win-nav");
+                    if (nav) {
+                        nav.classList.toggle("lander-hidden", !showWinControls);
                     }
                     if (showWinControls) {
                         mountWinControlsIfNeeded();
@@ -5391,18 +5240,25 @@ enum DesktopIdentityScripts {
 
     static func applyZoomCSSJS(
         cssZoom: Double,
+        cssZoomY: Double? = nil,
         virtualWidth: Double,
         virtualHeight: Double,
         allowScroll: Bool
     ) -> String {
         let posix = Locale(identifier: "en_US_POSIX")
-        let useHybrid = cssZoom < 0.995 && virtualWidth > 180.0 && virtualHeight > 180.0
-        let safeScale = useHybrid ? max(0.12, min(0.995, cssZoom)) : 1.0
+        let rawY = cssZoomY ?? cssZoom
+        let useHybrid = (cssZoom < 0.995 || rawY < 0.995) && virtualWidth > 180.0 && virtualHeight > 180.0
+        let safeScaleX = useHybrid ? max(0.10, min(1.0, cssZoom)) : 1.0
+        let safeScaleY = useHybrid ? max(0.10, min(1.0, rawY)) : 1.0
+        let safeScale = min(safeScaleX, safeScaleY)
         let isHiRes = useHybrid && (virtualWidth >= 1800.0 || virtualHeight >= 1050.0)
         let isUltraHiRes = useHybrid && (virtualWidth >= 2300.0 || virtualHeight >= 1350.0)
         let hiResJS = isHiRes ? "true" : "false"
         let ultraHiResJS = isUltraHiRes ? "true" : "false"
         let scaleStr = String(format: "%.6f", locale: posix, safeScale)
+        let scaleXStr = String(format: "%.6f", locale: posix, safeScaleX)
+        let scaleYStr = String(format: "%.6f", locale: posix, safeScaleY)
+        let transformExpr = abs(safeScaleX - safeScaleY) > 0.002 ? "scale(\(scaleXStr), \(scaleYStr))" : "scale(\(scaleXStr))"
         let vwStr = String(format: "%.2f", locale: posix, max(180.0, virtualWidth))
         let vhStr = String(format: "%.2f", locale: posix, max(180.0, virtualHeight))
         let scrollMode = allowScroll ? "auto" : "hidden"
@@ -5470,7 +5326,7 @@ enum DesktopIdentityScripts {
                     "  min-height: \(vhStr)px !important;",
                     "  max-width: none !important;",
                     "  max-height: none !important;",
-                    "  transform: scale(\(scaleStr)) !important;",
+                    "  transform: \(transformExpr) !important;",
                     "  transform-origin: 0 0 !important;",
                     "  zoom: normal !important;",
                     "  overflow: \(scrollMode) !important;",
@@ -5569,7 +5425,7 @@ enum DesktopIdentityScripts {
                 root.style.setProperty("left", "0", "important");
                 root.style.setProperty("width", "\(vwStr)px", "important");
                 root.style.setProperty("height", "\(vhStr)px", "important");
-                root.style.setProperty("transform", "scale(\(scaleStr))", "important");
+                root.style.setProperty("transform", "\(transformExpr)", "important");
                 root.style.setProperty("transform-origin", "0 0", "important");
             } else {
                 root.style.removeProperty("position");

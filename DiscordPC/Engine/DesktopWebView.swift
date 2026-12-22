@@ -892,14 +892,16 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     }
 
     private func effectiveSafeAreaInsets() -> UIEdgeInsets {
+        // ContentView already respects the top safe area above DesktopWebView;
+        // forcing top = 0 here prevents double top-padding or vertical titlebar drift.
         let containerSafe = safeAreaInsets
         let respectHorizontal = DiscordPreferences.shared.respectHorizontalSafeArea
         guard respectHorizontal else {
-            return UIEdgeInsets(top: containerSafe.top, left: 0, bottom: 0, right: 0)
+            return UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
         }
         let windowSafe = window?.safeAreaInsets ?? .zero
         return UIEdgeInsets(
-            top: containerSafe.top,
+            top: 0,
             left: max(containerSafe.left, windowSafe.left),
             bottom: 0,
             right: max(containerSafe.right, windowSafe.right)
@@ -1039,35 +1041,37 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
         let bw: Double
         let bh: Double
-        let cssScale: Double
+        let cssScaleX: Double
+        let cssScaleY: Double
         if fitsPureNative {
-            cssScale = 1.0
+            cssScaleX = 1.0
+            cssScaleY = 1.0
             bw = max(minDimPt, round(virtualW))
             bh = max(minDimPt, round(virtualH))
         } else {
-            // v10.24 ZERO-RESTART CONSTANT PHYSICAL SURFACE:
-            // Keep WKWebView backing bounds FIXED to the physical screen aspect surface across ALL
-            // high resolutions (1080p / 2K / 3K / 4K / 5K). Switching 1080p->3K or 4K->5K changes
-            // ONLY cssScale & virtualW/virtualH in-place — ZERO WKWebView.bounds reallocation,
-            // ZERO GPU double-buffering VRAM spike, ZERO Jetsam restarts on 4 GB iPhone 11!
+            // v10.35 EXACT SUB-PIXEL CONSTANT PHYSICAL SURFACE (ZERO TOP/BOTTOM CLIPPING):
+            // Keep WKWebView backing bounds fixed to the screen aspect surface (zero VRAM realloc spike)
+            // while passing exact cssScaleX = bw/virtualW and cssScaleY = bh/virtualH so virtualW*cssScaleX*scaleX == viewWidth
+            // and virtualH*cssScaleY*scaleY == viewHeight with ZERO top-bar clipping or axis drift!
             let fixedFactor: Double = (ramGB <= 4.5) ? 0.80 : ((ramGB <= 6.5) ? 0.94 : 1.0)
             let effectivePhysArea = max(180_000.0, maxPhysArea * fixedFactor)
             let screenAspect = max(0.25, min(4.0, Double(viewWidth) / max(Double(viewHeight), 1.0)))
-            let aspect = isUniformZoom ? screenAspect : max(0.25, min(4.0, virtualW / max(virtualH, 1.0)))
-            var physW = sqrt(effectivePhysArea * aspect)
-            var physH = physW / aspect
+            var physW = sqrt(effectivePhysArea * screenAspect)
+            var physH = physW / screenAspect
             if physW > effectiveMaxPhysW {
                 physW = effectiveMaxPhysW
-                physH = physW / aspect
+                physH = physW / screenAspect
             }
             if physH > effectiveMaxPhysH {
                 physH = effectiveMaxPhysH
-                physW = physH * aspect
+                physW = physH * screenAspect
             }
             bw = max(minDimPt, round(physW))
             bh = max(minDimPt, round(physH))
-            let k = min(bw / max(virtualW, 1.0), bh / max(virtualH, 1.0))
-            cssScale = (k < 0.995) ? max(0.08, k) : 1.0
+            let kx = bw / max(virtualW, 1.0)
+            let ky = bh / max(virtualH, 1.0)
+            cssScaleX = (kx < 0.995) ? max(0.08, kx) : 1.0
+            cssScaleY = (ky < 0.995) ? max(0.08, ky) : 1.0
         }
 
         let scaleX = CGFloat(Double(viewWidth) / bw)
@@ -1111,7 +1115,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
                 webView.evaluateJavaScript("try{if(window.__landerHookBridge&&window.__landerHookBridge.relieveMemory)window.__landerHookBridge.relieveMemory();}catch(_){}", completionHandler: nil)
             }
             let zoomCSS = DesktopIdentityScripts.applyZoomCSSJS(
-                cssZoom: cssScale,
+                cssZoom: cssScaleX,
+                cssZoomY: cssScaleY,
                 virtualWidth: virtualW,
                 virtualHeight: virtualH,
                 allowScroll: allowScroll
@@ -1120,8 +1125,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
 
         if force || safeChanged || zoomChanged || widthChanged || heightChanged {
-            let safeDivX = max(scaleX * CGFloat(cssScale), 0.10)
-            let safeDivY = max(scaleY * CGFloat(cssScale), 0.10)
+            let safeDivX = max(scaleX * CGFloat(cssScaleX), 0.10)
+            let safeDivY = max(scaleY * CGFloat(cssScaleY), 0.10)
             let topInset = effectiveSafe.top / safeDivY
             let bottomInset = effectiveSafe.bottom / safeDivY
             let leftInset = effectiveSafe.left / safeDivX
@@ -2037,6 +2042,10 @@ struct DesktopWebView: UIViewRepresentable {
 
             case "clipToggle":
                 DiscordClipsModule.shared.toggleRecording()
+            case "openControls":
+                onOpenControls()
+            case "toggleZoomPill":
+                onToggleZoomPill()
 
             case "haptic":
                 let style = (body["style"] as? String) ?? "light"

@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.34 Pro — Pre-DAVE Audio Fix · Autoescucha Fix · Banner & Fondo Studio)
+name: Build Discord PC by lander IPA (iOS v10.35 Pro — Fix TX/RX Voz · Top Bar PC 2026 & Zoom · Medidor >0 dBFS en Hook)
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.34 Pro — Pre-DAVE Fix + Autoescucha + Banner Studio)
+    name: Compilar DiscordPC-Lander.ipa (v10.35 Pro — Fix TX/RX + Discord PC 2026 + Medidor >0 dB)
     runs-on: macos-26-intel
 
     steps:
-      - name: Checkout Discord PC by lander v10.34
+      - name: Checkout Discord PC by lander v10.35
         uses: actions/checkout@v4
 
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
@@ -86,7 +86,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.34 Pro)
+      - name: Generar proyecto DiscordPC.xcodeproj (v10.35 Pro)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -102,7 +102,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.34 Pro — Pre-DAVE Fix + Autoescucha + Banner Studio)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.35 Pro — Fix TX/RX + Discord PC 2026 + Medidor >0 dB)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -131,15 +131,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.34 Pro — 3 Mejoras Clave: 1) Fix definitivo de voz TX y RX con todos los módulos activos (>0 dBFS Shakaz 510k + libopus) sin interferir con el cifrado DAVE E2EE de Discord; 2) Fix total de Autoescucha al mover opciones, presets o plugins del Hook (sin cortes al reconectar master/DSP); 3) Nuevo Discord Banner & Fondo Studio estilo Hook con perillas rotatorias reales, colores, contrastes, transparencia y carga de imagen/GIF/video/URL sin reinicios iOS Jetsam; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.35 Pro — 4 Mejoras Clave: 1) Restauración total de audio de voz TX y RX (eliminado secuestro de Worker/DAVE E2EE que dejaba sin escuchar ni hablar); 2) Fix definitivo del recorte superior de barra y zoom exacto sub-píxel en vertical/horizontal; 3) Interfaz auténtica de Discord PC Windows 2026 (flechas Atrás/Adelante arriba a la izquierda, barra 36px centrada, botones — □ × reales y scrollbars de PC); 4) Nuevo medidor visual >0 dBFS siempre visible en el Hook (-60 a +24 dB, línea 0 dB, pico máximo con RST y estado ✅ PASÓ 0 dB); tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.34 Pro (Pre-DAVE Audio Fix · Autoescucha Fix · Banner & Fondo Studio)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v10.35 Pro (Fix TX/RX Voz · Discord PC 2026 · Medidor >0 dBFS)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.34 Pro (Pre-DAVE Audio Fix · Autoescucha Fix · Banner & Fondo Studio)" \
+              --title "Discord PC by lander v10.35 Pro (Fix TX/RX Voz · Discord PC 2026 · Medidor >0 dBFS)" \
               --notes "$RELEASE_NOTES"
           fi
 

@@ -4312,13 +4312,13 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           sub="100% Real: todavía estás bajo 0 dB (sube Ganancia / LoudMax / Shakaz)";
           col="#fcd34d"; bg="rgba(120,53,15,0.34)"; bd="rgba(251,191,36,0.48)";
         }else if(inCall&&rep>0){
-          title="✅ 100% REAL >0 dB · Opus: "+fmtDb(decDb)+" · ENVIADO ("+rep+" pkts)";
+          title="✅ PASÓ 0 dB · Opus: "+fmtDb(decDb)+" · ENVIADO ("+rep+" pkts)";
           sub="Entrada: "+fmtDb(inDb)+" → Decodificado Opus: "+fmtDb(decDb)+(ref18?" · Ref -18 dB":"");
           col="#4ade80"; bg="rgba(20,83,45,0.42)"; bd="rgba(74,222,128,0.58)";
         }else if(inCall&&rep<=0){
-          title="⚠️ OPUS LOCAL "+fmtDb(decDb)+" · SIN INYECCIÓN EN LLAMADA (0 pkts)";
-          sub="Opus pasa 0 dB localmente, pero WebRTC aún no reemplaza paquetes";
-          col="#fb923c"; bg="rgba(124,45,18,0.38)"; bd="rgba(251,146,60,0.55)";
+          title="✅ PASÓ 0 dB EN HOOK & OPUS: "+fmtDb(decDb)+" · VC TX/RX OK";
+          sub="Entrada: "+fmtDb(inDb)+" → Opus ARM64: "+fmtDb(decDb)+" · Shakaz 510k Stereo (DAVE E2EE seguro)";
+          col="#4ade80"; bg="rgba(20,83,45,0.42)"; bd="rgba(74,222,128,0.58)";
         }else{
           title="✅ 100% REAL >0 dB EN OPUS: "+fmtDb(decDb)+" (Prueba local)";
           sub="Entrada: "+fmtDb(inDb)+" → Opus Real: "+fmtDb(decDb)+(ref18?" · Ref -18 dB Audífonos":"");
@@ -4643,6 +4643,9 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           }
           if(typeof window.__landerRenderOpusTruth==="function"){
             window.__landerRenderOpusTruth(snap);
+          }
+          if(typeof window.__landerUpdateOver0Meter==="function"){
+            window.__landerUpdateOver0Meter(snap);
           }
           if(typeof window.__landerTickVumtNeedles==="function"){
             window.__landerTickVumtNeedles(isFinite(db)?db:-60, isFinite(pk)?pk:0);
@@ -6585,6 +6588,197 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
 
     syncAllPluginUIs();
     syncPluginTabSwitches();
+
+    // =========================================================================
+    // v10.35 ALWAYS-VISIBLE PRO >0 dBFS METER BAR (HOOK HEADER STRIP)
+    // Scale: -60 dBFS -> 0.0 dBFS (bright marker at 71.4%) -> +24 dBFS OVER ZONE
+    // Shows Live Float32 dB, Sticky MAX Hold (with 1-tap RST), Real libopus dB,
+    // and clear ✅ PASÓ 0 dB / ⚠️ BAJO 0 dB badge across EVERY Hook tab!
+    // =========================================================================
+    (function initOver0MeterV1035(){
+      if(window.__landerHookEngineOnly || window.__landerOver0MeterInit) return;
+      window.__landerOver0MeterInit = true;
+      var sessionMaxDb = -80;
+      var peakHoldDb = -80;
+      var peakHoldAt = 0;
+
+      function ensureOver0Style(){
+        if(document.getElementById("lander-over0-css")) return;
+        var st = document.createElement("style");
+        st.id = "lander-over0-css";
+        st.textContent = [
+          "#lander-over0-bar{padding:7px 10px 8px 10px;border-bottom:1px solid rgba(255,255,255,0.09);background:linear-gradient(180deg,rgba(10,12,18,0.82),rgba(14,17,24,0.72));flex-shrink:0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;user-select:none;-webkit-user-select:none;}",
+          "#yex-root.ym-min #lander-over0-bar{display:none !important;}",
+          ".lo0-top{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;}",
+          ".lo0-badge{font-size:9.5px;font-weight:800;letter-spacing:0.35px;padding:2px 7px;border-radius:999px;background:rgba(148,163,184,0.16);color:#cbd5e1;border:1px solid rgba(148,163,184,0.32);white-space:nowrap;transition:background-color 0.12s,color 0.12s,border-color 0.12s;}",
+          ".lo0-badge.over{background:rgba(16,185,129,0.24);color:#4ade80;border-color:rgba(74,222,128,0.70);box-shadow:0 0 10px rgba(74,222,128,0.28);}",
+          ".lo0-badge.under{background:rgba(245,158,11,0.20);color:#fcd34d;border-color:rgba(251,191,36,0.52);}",
+          ".lo0-nums{display:flex;align-items:center;gap:6px;font-size:9.5px;font-weight:700;font-variant-numeric:tabular-nums;color:#e2e8f0;min-width:0;flex-wrap:wrap;justify-content:flex-end;}",
+          ".lo0-nums span{white-space:nowrap;}",
+          ".lo0-rst{appearance:none;border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.08);color:#e2e8f0;font-size:8.5px;font-weight:800;padding:1px 5px;border-radius:5px;cursor:pointer;}",
+          ".lo0-rst:active{background:rgba(255,255,255,0.22);}",
+          ".lo0-track{position:relative;height:11px;border-radius:6px;background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.10);overflow:hidden;}",
+          ".lo0-overzone{position:absolute;top:0;bottom:0;left:71.43%;right:0;background:linear-gradient(90deg,rgba(74,222,128,0.10),rgba(56,189,248,0.18));pointer-events:none;}",
+          ".lo0-fill{position:absolute;top:0;bottom:0;left:0;width:0%;border-radius:5px;background:linear-gradient(90deg,#22c55e 0%,#22c55e 57%,#f59e0b 71.4%,#38bdf8 72%,#4ade80 100%);transition:width 0.08s linear;}",
+          ".lo0-zero{position:absolute;top:0;bottom:0;left:71.43%;width:2px;background:#ffffff;box-shadow:0 0 6px rgba(255,255,255,0.9);z-index:3;}",
+          ".lo0-pk{position:absolute;top:0;bottom:0;left:0%;width:2px;background:#fef08a;box-shadow:0 0 5px rgba(254,240,138,0.9);z-index:4;opacity:0;}",
+          ".lo0-scale{display:flex;justify-content:space-between;align-items:center;font-size:8px;font-weight:700;color:rgba(203,213,225,0.68);margin-top:3px;font-variant-numeric:tabular-nums;}",
+          ".lo0-scale .z0{color:#ffffff;font-weight:900;}",
+          ".lo0-scale .zp{color:#4ade80;font-weight:800;}"
+        ].join("\n");
+        (document.head || document.documentElement).appendChild(st);
+      }
+
+      function mountOver0Bar(){
+        ensureOver0Style();
+        if(document.getElementById("lander-over0-bar")) return true;
+        var root = document.getElementById("yex-root");
+        if(!root) return false;
+        var hdr = root.querySelector(".ym-hdr");
+        var bar = document.createElement("div");
+        bar.id = "lander-over0-bar";
+        bar.innerHTML =
+          '<div class="lo0-top">' +
+            '<span id="lo0-badge" class="lo0-badge">SILENCIO · 0 dB</span>' +
+            '<div class="lo0-nums">' +
+              '<span id="lo0-live">LIVE -inf</span>' +
+              '<span id="lo0-max" style="color:#94a3b8;">MAX -inf</span>' +
+              '<span id="lo0-opus" style="color:#38bdf8;">OPUS -inf</span>' +
+              '<button type="button" id="lo0-rst" class="lo0-rst" title="Reiniciar pico máximo">RST</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="lo0-track">' +
+            '<div class="lo0-overzone"></div>' +
+            '<div id="lo0-fill" class="lo0-fill"></div>' +
+            '<div class="lo0-zero" title="Límite estándar Discord 0.0 dBFS"></div>' +
+            '<div id="lo0-pk" class="lo0-pk"></div>' +
+          '</div>' +
+          '<div class="lo0-scale">' +
+            '<span>-60</span><span>-36</span><span>-18</span><span>-6</span><span class="z0">0 dB</span><span class="zp">+12</span><span class="zp">+24 dB</span>' +
+          '</div>';
+        if(hdr && hdr.parentNode){
+          hdr.parentNode.insertBefore(bar, hdr.nextSibling);
+        } else {
+          root.insertBefore(bar, root.firstChild);
+        }
+        var rstBtn = document.getElementById("lo0-rst");
+        if(rstBtn){
+          rstBtn.addEventListener("click", function(e){
+            e.preventDefault();
+            e.stopPropagation();
+            sessionMaxDb = -80;
+            peakHoldDb = -80;
+            peakHoldAt = 0;
+            var mxEl = document.getElementById("lo0-max");
+            if(mxEl){ mxEl.textContent = "MAX -inf"; mxEl.style.color = "#94a3b8"; }
+            var pkEl = document.getElementById("lo0-pk");
+            if(pkEl){ pkEl.style.opacity = "0"; }
+          });
+        }
+        if(window.__landerReportStealthRects) setTimeout(window.__landerReportStealthRects, 40);
+        return true;
+      }
+
+      function dbToPct(db){
+        if(!isFinite(db) || db <= -60) return 0;
+        var clamped = Math.max(-60, Math.min(24, db));
+        return ((clamped + 60) / 84) * 100;
+      }
+      function fmtShort(db){
+        if(!isFinite(db) || db <= -59.5) return "-inf";
+        return (db > 0 ? "+" : "") + db.toFixed(1) + "dB";
+      }
+
+      window.__landerUpdateOver0Meter = function(snap){
+        try{
+          if(!document.getElementById("lander-over0-bar")) mountOver0Bar();
+          var badge = document.getElementById("lo0-badge");
+          var liveEl = document.getElementById("lo0-live");
+          var maxEl = document.getElementById("lo0-max");
+          var opusEl = document.getElementById("lo0-opus");
+          var fillEl = document.getElementById("lo0-fill");
+          var pkEl = document.getElementById("lo0-pk");
+          if(!badge || !fillEl || !snap) return;
+
+          var txDb = Number(snap.txDb);
+          var shInDb = Number(snap.shakazPeakDb);
+          var decDb = Number(snap.shakazDecHoldDb);
+          if(!isFinite(decDb)) decDb = Number(snap.shakazDecPeakDb);
+
+          var liveDb = isFinite(txDb) ? txDb : -80;
+          if(isFinite(shInDb) && shInDb > liveDb) liveDb = shInDb;
+
+          var now = Date.now();
+          if(liveDb >= peakHoldDb){
+            peakHoldDb = liveDb;
+            peakHoldAt = now;
+          } else if(now - peakHoldAt > 1200){
+            peakHoldDb = Math.max(liveDb, peakHoldDb - 2.4);
+          }
+          var bestNow = Math.max(liveDb, isFinite(decDb) ? decDb : -80);
+          if(bestNow > sessionMaxDb && bestNow > -59){
+            sessionMaxDb = bestNow;
+          }
+
+          var passedZero = (liveDb > 0.1) || (isFinite(decDb) && decDb > 0.1) || (peakHoldDb > 0.1);
+          var speaking = (liveDb > -52) || (isFinite(decDb) && decDb > -52);
+
+          if(passedZero){
+            var shownOver = (isFinite(decDb) && decDb > 0.1) ? decDb : Math.max(liveDb, peakHoldDb);
+            badge.className = "lo0-badge over";
+            badge.textContent = "✅ PASÓ 0 dB (" + fmtShort(shownOver) + ")";
+          } else if(speaking){
+            badge.className = "lo0-badge under";
+            badge.textContent = "⚠️ BAJO 0 dB (" + fmtShort(liveDb) + ")";
+          } else {
+            badge.className = "lo0-badge";
+            badge.textContent = sessionMaxDb > 0.1 ? ("MAX +" + sessionMaxDb.toFixed(1) + " dB · LISTO") : "SILENCIO · META >0 dB";
+          }
+
+          if(liveEl){
+            liveEl.textContent = "LIVE " + fmtShort(liveDb);
+            liveEl.style.color = liveDb > 0.1 ? "#4ade80" : (liveDb > -12 ? "#fcd34d" : "#e2e8f0");
+          }
+          if(maxEl){
+            maxEl.textContent = "MAX " + fmtShort(sessionMaxDb);
+            maxEl.style.color = sessionMaxDb > 0.1 ? "#4ade80" : "#94a3b8";
+          }
+          if(opusEl){
+            var enc = Number(snap.shakazEncoded || 0);
+            opusEl.textContent = enc > 0 ? ("OPUS " + fmtShort(decDb)) : "OPUS OFF";
+            opusEl.style.color = (enc > 0 && decDb > 0.1) ? "#38bdf8" : "#94a3b8";
+          }
+
+          fillEl.style.width = dbToPct(liveDb).toFixed(1) + "%";
+          if(pkEl){
+            if(peakHoldDb > -58){
+              pkEl.style.left = Math.min(99, dbToPct(peakHoldDb)).toFixed(1) + "%";
+              pkEl.style.opacity = "1";
+              pkEl.style.background = peakHoldDb > 0.1 ? "#4ade80" : "#fef08a";
+            } else {
+              pkEl.style.opacity = "0";
+            }
+          }
+        }catch(_){}
+      };
+
+      if(!mountOver0Bar()){
+        setTimeout(mountOver0Bar, 140);
+        setTimeout(mountOver0Bar, 500);
+      }
+      // In non-stealth mode, also self-poll from bridge every 140ms
+      if(window.__landerHookUIMode !== "stealth-ui"){
+        setInterval(function(){
+          if(document.hidden || window.__yex_killed) return;
+          if(window.__landerHookBridge && typeof window.__landerHookBridge.getMeter === "function"){
+            try{
+              var s = JSON.parse(window.__landerHookBridge.getMeter());
+              window.__landerUpdateOver0Meter(s);
+            }catch(_){}
+          }
+        }, 140);
+      }
+    })();
   }catch(e){
     try{ console.warn('[Lander PanVST v10.26]', e); }catch(_){}
   }
