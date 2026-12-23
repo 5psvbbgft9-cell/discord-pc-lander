@@ -805,7 +805,7 @@ this.update();
 }
 },
 _isProtectedMasterNode:function(n){
-  return !n||n===this._persistentMicSrc||n===this._masterDest||n===this._masterOutBus||n===this._masterSelfMonDC||n===this._masterSelfMonLP||n===this._masterSelfMonOpusCeil||n===this._masterSelfMonTxGate||n===this._masterSelfMonListenerCal||n===this._masterSelfMon||n===this._masterSelfMonLimiter||n===this._masterSelfMonFinalClamp||n===this._masterSelfMonDest||n===this._masterSelfMonFb||n===this._masterAnchor||n===this._masterProbe;
+  return !n||n===this._persistentMicSrc||n===this._masterDest||n===this._masterOutBus||n===this._masterSelfMonDC||n===this._masterSelfMonOpusCeil||n===this._masterSelfMonTxGate||n===this._masterSelfMonListenerCal||n===this._masterSelfMon||n===this._masterSelfMonFinalClamp||n===this._masterSelfMonDest||n===this._masterSelfMonFb||n===this._masterAnchor||n===this._masterProbe;
 },
 _acquireInputSource:function(ctx,stream){
   if(stream&&stream.__landerIsNativeMicStream&&typeof window.__landerCreateNativeMicNode==='function'){
@@ -1154,54 +1154,39 @@ _ensureMasterDest:function(ctx){
   //    (0.50 = -6.0 dB midpoint of Discord's 0-200% per-user volume scale * Discord Output Volume)
   //    so you hear yourself at the EXACT same dB balance as your friend hears you (never louder than VC!).
   // 4) `selfMon`: user slider (1.0 = exact 100% listener perspective, 2.0 = 200% listener perspective).
-  // v10.36 ANTI-PITIDO SELF-MONITOR CHAIN (STRICTLY ON MONITOR TAP — ZERO TOUCH TO OUTBOUND TX `dest`!):
-  // 1) selfMonDC: 50 Hz highpass removes DC offset produced by extreme asymmetric saturation.
-  // 2) selfMonLP: 12.5 kHz gentle lowpass removes ultrasonic aliasing & high-pitched Larsen/ringing whistle.
-  // 3) selfMonOpusCeil: 2x-oversampled soft-knee tanh ceiling strictly inside [-0.88, +0.88] so +60 dB bus
-  //    peaks NEVER overload iOS CoreAudio DAC / AURemoteIO (which caused the local-only pitido!).
-  // 4) selfMonLimiter + selfMonFinalClamp: post-slider brickwall guard preventing acoustic feedback runaway
-  //    and guaranteeing |sample| <= 0.92 into ctx.destination even at selfMonitorVol = 2.0.
+  // v10.37 1:1 REAL LOUDTEST SELF-MONITOR (STRICTLY ON MONITOR TAP — ZERO LIMITER ON OUTBOUND TX `dest`!):
+  // 1) selfMonDC: transparent 20 Hz DC blocker (zero treble loss, removes asymmetric saturation DC offset).
+  // 2) selfMonOpusCeil: exact 1:1 linear WebRTC 0.0 dBFS hard-wall [-0.995, +0.995] (NO compressor, NO lowpass, NO tanh!)
+  //    Matches WebKit WebRTC Float32->Int16 ceiling bit-for-bit so loudtest NEVER lies & CoreAudio DAC NEVER whistles.
+  // 3) selfMonListenerCal: exact 1:1 volume match against Discord Web incoming VC rivals (1.0 * outVol * remoteBoost).
+  // 4) selfMonFinalClamp: transparent [-0.995, +0.995] post-slider guard so even at selfMonitorVol=2.0, CoreAudio NEVER overloads.
   var selfMonDC=st2(ctx.createBiquadFilter());
-  selfMonDC.type='highpass';selfMonDC.frequency.value=50;selfMonDC.Q.value=0.707;
-  var selfMonLP=st2(ctx.createBiquadFilter());
-  selfMonLP.type='lowpass';selfMonLP.frequency.value=12500;selfMonLP.Q.value=0.65;
+  selfMonDC.type='highpass';selfMonDC.frequency.value=20;selfMonDC.Q.value=0.707;
   var selfMonOpusCeil=st2(ctx.createWaveShaper());
   try{
     var ocLen=4096,ocCurve=new Float32Array(ocLen);
     for(var oci=0;oci<ocLen;oci++){
       var ox=(oci*2)/(ocLen-1)-1;
-      var ax=Math.abs(ox);
-      var sg=ox<0?-1:1;
-      ocCurve[oci]=ax<=0.72?ox:sg*(0.72+0.16*Math.tanh((ax-0.72)/0.16));
+      ocCurve[oci]=ox>0.995?0.995:(ox<-0.995?-0.995:ox);
     }
     selfMonOpusCeil.curve=ocCurve;
-    selfMonOpusCeil.oversample='2x';
+    selfMonOpusCeil.oversample='none';
   }catch(_){}
   var selfMonTxGate=st2(ctx.createGain());selfMonTxGate.gain.value=this._isSelfMonitorTxOpen()?1.0:0.0;
   var initOutVol=(typeof window.__landerDiscordOutputVol==='number'&&isFinite(window.__landerDiscordOutputVol))?Math.max(0,Math.min(2.0,window.__landerDiscordOutputVol)):1.0;
-  var initRefScale=(P&&P.opusHeadroom18===true)?0.125:0.50;
-  var selfMonListenerCal=st2(ctx.createGain());selfMonListenerCal.gain.value=initRefScale*initOutVol;
+  var initRemScale=(typeof window.__landerRemoteVoiceBoostPct==='number'&&isFinite(window.__landerRemoteVoiceBoostPct))?Math.max(0.5,Math.min(2.0,window.__landerRemoteVoiceBoostPct/100.0)):1.0;
+  var initRefScale=(P&&P.opusHeadroom18===true)?0.125:1.0;
+  var selfMonListenerCal=st2(ctx.createGain());selfMonListenerCal.gain.value=initRefScale*initOutVol*initRemScale;
   var selfMon=st2(ctx.createGain());selfMon.gain.value=P.selfMonitor?Math.max(0,Math.min(2,Number(P.selfMonitorVol!==undefined?P.selfMonitorVol:1))):0;
-  var selfMonLimiter=null;
-  try{
-    selfMonLimiter=st2(ctx.createDynamicsCompressor());
-    selfMonLimiter.threshold.value=-4;
-    selfMonLimiter.knee.value=6;
-    selfMonLimiter.ratio.value=16;
-    selfMonLimiter.attack.value=0.002;
-    selfMonLimiter.release.value=0.065;
-  }catch(_){selfMonLimiter=st2(ctx.createGain());}
   var selfMonFinalClamp=st2(ctx.createWaveShaper());
   try{
     var fcLen=2048,fcCurve=new Float32Array(fcLen);
     for(var fci=0;fci<fcLen;fci++){
       var fx=(fci*2)/(fcLen-1)-1;
-      var afx=Math.abs(fx);
-      var fsg=fx<0?-1:1;
-      fcCurve[fci]=afx<=0.78?fx:fsg*(0.78+0.14*Math.tanh((afx-0.78)/0.14));
+      fcCurve[fci]=fx>0.995?0.995:(fx<-0.995?-0.995:fx);
     }
     selfMonFinalClamp.curve=fcCurve;
-    selfMonFinalClamp.oversample='2x';
+    selfMonFinalClamp.oversample='none';
   }catch(_){}
   var selfMonDest=st2(ctx.createMediaStreamDestination());
   var selfMonFb=st2(ctx.createGain());selfMonFb.gain.value=P.selfMonitor?1:0;
@@ -1209,13 +1194,11 @@ _ensureMasterDest:function(ctx){
   var probe=ctx.createAnalyser();probe.fftSize=256;
   bus.connect(dest);
   bus.connect(selfMonDC);
-  selfMonDC.connect(selfMonLP);
-  selfMonLP.connect(selfMonOpusCeil);
+  selfMonDC.connect(selfMonOpusCeil);
   selfMonOpusCeil.connect(selfMonTxGate);
   selfMonTxGate.connect(selfMonListenerCal);
   selfMonListenerCal.connect(selfMon);
-  selfMon.connect(selfMonLimiter);
-  selfMonLimiter.connect(selfMonFinalClamp);
+  selfMon.connect(selfMonFinalClamp);
   selfMonFinalClamp.connect(selfMonFb);
   selfMonFb.connect(ctx.destination);
   bus.connect(anchor);
@@ -1365,12 +1348,10 @@ _ensureMasterDest:function(ctx){
   this._masterOutBus=bus;
   this._masterDest=dest;
   this._masterSelfMonDC=selfMonDC;
-  this._masterSelfMonLP=selfMonLP;
   this._masterSelfMonOpusCeil=selfMonOpusCeil;
   this._masterSelfMonTxGate=selfMonTxGate;
   this._masterSelfMonListenerCal=selfMonListenerCal;
   this._masterSelfMon=selfMon;
-  this._masterSelfMonLimiter=selfMonLimiter;
   this._masterSelfMonFinalClamp=selfMonFinalClamp;
   this._masterSelfMonDest=selfMonDest;
   this._masterSelfMonFb=selfMonFb;
@@ -1420,8 +1401,9 @@ _syncSelfMonitor:function(){
     }
     if(this._masterSelfMonListenerCal&&this._masterSelfMonListenerCal.gain){
       var outVol=(typeof window.__landerDiscordOutputVol==='number'&&isFinite(window.__landerDiscordOutputVol))?Math.max(0,Math.min(2.0,window.__landerDiscordOutputVol)):1.0;
-      var refScale=(p.opusHeadroom18===true)?0.125:0.50;
-      var calGain=refScale*outVol;
+      var remScale=(typeof window.__landerRemoteVoiceBoostPct==='number'&&isFinite(window.__landerRemoteVoiceBoostPct))?Math.max(0.5,Math.min(2.0,window.__landerRemoteVoiceBoostPct/100.0)):1.0;
+      var refScale=(p.opusHeadroom18===true)?0.125:1.0;
+      var calGain=refScale*outVol*remScale;
       try{
         this._masterSelfMonListenerCal.gain.cancelScheduledValues(t0);
         this._masterSelfMonListenerCal.gain.setTargetAtTime(calGain,t0,0.012);
@@ -4273,7 +4255,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           col="#fca5a5"; bg="rgba(127,29,29,0.28)"; bd="rgba(248,113,113,0.42)";
         }else if(!isFinite(decDb)||decDb<=-52){
           title="🎧 OPUS REAL LISTO · Habla o pon un MP3";
-          sub=(ref18?"Monitor Anti-Pitido activo (-18 dB Ref · 0 ms)":"Monitor Anti-Pitido 1:1 · 0 ms sin feedback");
+          sub=(ref18?"Monitor 1:1 Real (-18 dB Ref · 0 ms · Sin pitido)":"Monitor 1:1 Real Loudtest (0 dBFS WebRTC · 0 ms · Sin pitido)");
           col="#cbd5e1"; bg="rgba(0,0,0,0.42)"; bd="rgba(255,255,255,0.14)";
         }else if(decDb<=0.3){
           title="⚠️ NO PASA DE 0 dB · Opus Real: "+fmtDb(decDb);

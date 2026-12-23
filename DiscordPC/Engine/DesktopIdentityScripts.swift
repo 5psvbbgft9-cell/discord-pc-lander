@@ -1874,6 +1874,9 @@ enum DesktopIdentityScripts {
                 for (const el of Array.from(trackedRemoteAudioEls)) {
                     syncRemoteAudioElement(el);
                 }
+                if (window.__landerHookBridge && typeof window.__landerHookBridge.syncTxGate === "function") {
+                    try { window.__landerHookBridge.syncTxGate(); } catch (_) {}
+                }
             };
 
             function applyX10ToPipeline(pipe) {

@@ -28,7 +28,7 @@ unsafe fn from_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 
 #[no_mangle]
 pub extern "C" fn discord_rs_version() -> *mut c_char {
-    into_c_string("discord-core-rs 10.36.0 (Equibop iOS ARM64 · Shakaz 510k)".to_string())
+    into_c_string("discord-core-rs 10.37.0 (Equibop iOS ARM64 · Shakaz 510k)".to_string())
 }
 
 #[no_mangle]
@@ -178,7 +178,7 @@ pub extern "C" fn discord_rs_engine_stats_json() -> *mut c_char {
     let (entries, bytes) = cache::stats();
     let rpc = arrpc::status();
     let stats = EngineStats {
-        version: "10.36.0",
+        version: "10.37.0",
         arch: std::env::consts::ARCH,
         cache_entries: entries,
         cache_bytes: bytes,
