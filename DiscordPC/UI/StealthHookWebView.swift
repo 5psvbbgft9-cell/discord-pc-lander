@@ -370,6 +370,7 @@ struct StealthHookWebView: UIViewRepresentable {
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            LanderOTAUpdater.shared.recordWebProcessCrash()
             stopMeterSync()
             isMeterInFlight = false
             didCommitInitialLoad = false

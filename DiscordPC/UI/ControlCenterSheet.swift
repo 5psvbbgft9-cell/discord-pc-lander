@@ -1,5 +1,6 @@
 import AVKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ControlCenterSheet: View {
     @ObservedObject var preferences: DiscordPreferences
@@ -32,6 +33,10 @@ struct ControlCenterSheet: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @ObservedObject private var otaUpdater = LanderOTAUpdater.shared
+    @State private var showOTAFileImporter: Bool = false
+    @State private var showOTAAdvancedChannel: Bool = false
 
     @State private var isUpdatingEquicord: Bool = false
     @State private var equicordFeedback: String? = nil
@@ -133,7 +138,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v10.37 Pro")
+                                Text("v10.38 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -182,6 +187,166 @@ struct ControlCenterSheet: View {
                                     .fill(discordGreen.opacity(0.16))
                             )
                     }
+                }
+                .listRowBackground(discordSurface)
+
+                // MARK: Actualizaciones en Caliente (OTA · Sin reinstalar IPA)
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("Motor Hook / Parches", systemImage: "bolt.horizontal.circle.fill")
+                                .font(.caption)
+                                .fontWeight(.semibold)
+                                .foregroundColor(.white)
+                            Spacer()
+                            Text("v\(otaUpdater.activeOTAVersion)")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundColor(otaUpdater.hasOTAOverride ? discordGreen : .white.opacity(0.9))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill((otaUpdater.hasOTAOverride ? discordGreen : discordBlurple).opacity(0.2))
+                                )
+                        }
+
+                        HStack(spacing: 6) {
+                            Text("Origen: \(otaUpdater.activeSourceLabel)")
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.72))
+                            if !otaUpdater.activeShaShort.isEmpty {
+                                Text("· SHA \(otaUpdater.activeShaShort)")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(discordGreen.opacity(0.9))
+                            }
+                            Spacer()
+                            Text("IPA v\(otaUpdater.currentNativeVersion)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.55))
+                        }
+
+                        if !otaUpdater.activeChangelog.isEmpty {
+                            Text(otaUpdater.activeChangelog)
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.78))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if !otaUpdater.lastStatusMessage.isEmpty {
+                            Text(otaUpdater.lastStatusMessage)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(otaUpdater.lastStatusIsError ? discordRed : discordGreen)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    Toggle(isOn: $otaUpdater.autoCheckEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Buscar OTA automático al abrir")
+                                .font(.subheadline)
+                                .foregroundColor(.white)
+                            Text("Descarga mejoras del Hook y parches JS/CSS sin reinstalar la IPA.")
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.62))
+                        }
+                    }
+
+                    Button {
+                        runLanderOTACheck(force: false)
+                    } label: {
+                        HStack {
+                            if otaUpdater.isChecking {
+                                ProgressView()
+                                    .tint(.white)
+                                    .scaleEffect(0.85)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                    .foregroundColor(discordGreen)
+                            }
+                            Text(otaUpdater.isChecking ? "Verificando y validando SHA-256..." : "Buscar y aplicar actualización OTA")
+                                .fontWeight(.semibold)
+                                .foregroundColor(.white)
+                            Spacer()
+                        }
+                    }
+                    .disabled(otaUpdater.isChecking)
+
+                    Button {
+                        runLanderOTACheck(force: true)
+                    } label: {
+                        Label("Forzar descarga completa OTA", systemImage: "arrow.down.circle")
+                            .foregroundColor(.white.opacity(0.9))
+                    }
+                    .disabled(otaUpdater.isChecking)
+
+                    Button {
+                        DiscordUtilsModule.shared.triggerLightHaptic()
+                        showOTAFileImporter = true
+                    } label: {
+                        Label("Importar lander_hook.js desde Archivos", systemImage: "folder.badge.plus")
+                            .foregroundColor(discordBlurple)
+                    }
+
+                    if otaUpdater.nativeIPAUpdateAvailable,
+                       let ipaURL = URL(string: otaUpdater.ipaDownloadURLString) {
+                        Button {
+                            DiscordUtilsModule.shared.triggerLightHaptic()
+                            openURL(ipaURL)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "sparkles")
+                                    .foregroundColor(.yellow)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Nueva IPA nativa v\(otaUpdater.latestNativeVersion) disponible")
+                                        .font(.caption)
+                                        .fontWeight(.bold)
+                                        .foregroundColor(.white)
+                                    Text("Toca para descargar la IPA actualizada (cambios Swift/Rust).")
+                                        .font(.caption2)
+                                        .foregroundColor(.white.opacity(0.72))
+                                }
+                                Spacer()
+                                Image(systemName: "arrow.up.right.square")
+                                    .foregroundColor(.white.opacity(0.8))
+                            }
+                        }
+                    }
+
+                    DisclosureGroup("Canal OTA personalizado", isExpanded: $showOTAAdvancedChannel) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField(
+                                "URL de manifest.json (vacío = GitHub oficial)",
+                                text: $otaUpdater.customManifestURL
+                            )
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .keyboardType(.URL)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.white)
+
+                            Text("Por defecto usa tu repositorio público discord-pc-lander-ota (SHA-256 verificado).")
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.55))
+                        }
+                        .padding(.top, 4)
+                    }
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.8))
+
+                    if otaUpdater.hasOTAOverride {
+                        Button(role: .destructive) {
+                            DiscordUtilsModule.shared.triggerContextMenuHaptic()
+                            otaUpdater.restoreFactoryBundled()
+                        } label: {
+                            Label("Restaurar versión de fábrica (IPA)", systemImage: "arrow.uturn.backward.circle")
+                        }
+                    }
+                } header: {
+                    Text("Actualizaciones en Caliente (OTA · Sin reinstalar IPA)")
+                } footer: {
+                    Text("Actualiza lander_hook.js y parches JS/CSS de Discord Web al instante con verificación SHA-256 y auto-rollback anti-fallos. Solo los cambios nativos Swift/Rust requieren instalar nueva IPA.")
+                        .font(.caption2)
                 }
                 .listRowBackground(discordSurface)
 
@@ -1319,7 +1484,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v10.37 Pro")
+                    Text("Discord PC by lander v10.38 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
@@ -1351,6 +1516,19 @@ struct ControlCenterSheet: View {
         .tint(discordBlurple)
         .sheet(isPresented: $showThemeStudio) {
             DiscordThemeStudioSheet(preferences: preferences)
+        }
+        .fileImporter(
+            isPresented: $showOTAFileImporter,
+            allowedContentTypes: [.javaScript, .sourceCode, .plainText],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                _ = try? otaUpdater.importLocalHookJS(from: url)
+            case .failure:
+                break
+            }
         }
         .onDisappear {
             if draggingZoomW != nil || draggingZoomH != nil {
@@ -1435,6 +1613,14 @@ struct ControlCenterSheet: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    private func runLanderOTACheck(force: Bool) {
+        guard !otaUpdater.isChecking else { return }
+        DiscordUtilsModule.shared.triggerLightHaptic()
+        Task { @MainActor in
+            _ = try? await otaUpdater.checkAndApplyOTA(silent: false, forceRedownload: force)
+        }
     }
 
     private func runEquicordOTAUpdate() {

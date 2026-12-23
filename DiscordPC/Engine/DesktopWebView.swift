@@ -1287,6 +1287,9 @@ struct DesktopWebView: UIViewRepresentable {
                 forMainFrameOnly: true
             )
         )
+        for otaScript in LanderOTAUpdater.shared.otaPatchUserScripts() {
+            userContent.addUserScript(otaScript)
+        }
         if hookEnabled {
             if let hookScript = DiscordUpdaterModule.shared.hookUserScript(
                 streamHiddenInitially: initialStreamHidden,
@@ -2526,6 +2529,7 @@ struct DesktopWebView: UIViewRepresentable {
                 return
             }
 
+            LanderOTAUpdater.shared.recordWebProcessCrash()
             cancelRevealFallback()
             crashRecoveryTask?.cancel()
             crashRecoveryTask = nil

@@ -28,6 +28,7 @@ final class DiscordAppDelegate: NSObject, UIApplicationDelegate {
         )
         application.isIdleTimerDisabled = prefs.keepScreenAwake
         prewarmDiscordConnections()
+        LanderOTAUpdater.shared.scheduleSilentAutoCheckOnLaunch()
         return true
     }
 

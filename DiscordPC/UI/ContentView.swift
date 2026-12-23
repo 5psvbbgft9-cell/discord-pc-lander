@@ -5,6 +5,7 @@ struct ContentView: View {
     @StateObject private var controller = DesktopWebController()
     @ObservedObject private var preferences: DiscordPreferences
     @ObservedObject private var backgroundManager = DiscordBackgroundManager.shared
+    @ObservedObject private var otaUpdater = LanderOTAUpdater.shared
 
     @State private var webViewRevision: Int = 0
     @State private var hookUIRevision: Int = 0
@@ -109,6 +110,40 @@ struct ContentView: View {
                 )
                 .transition(.opacity)
                 .zIndex(20)
+            }
+
+            if otaUpdater.pendingReloadAfterSilentOTA && !controller.isLoading && controller.loadError == nil {
+                VStack {
+                    Button {
+                        DiscordUtilsModule.shared.triggerLightHaptic()
+                        otaUpdater.applyPendingSilentUpdateNow()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(discordGreen)
+                            Text("OTA v\(otaUpdater.pendingReloadVersion) lista · Tocar para aplicar")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(discordSurface.opacity(0.95))
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .stroke(discordGreen.opacity(0.55), lineWidth: 1)
+                                )
+                        )
+                        .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 10)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(55)
             }
 
             if let errorMessage = controller.loadError {
@@ -234,6 +269,10 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .discordDeviceDidShake)) { _ in
             openControlsSheet()
         }
+        .onChange(of: otaUpdater.otaRevision) { _, _ in
+            webViewRevision += 1
+            hookUIRevision += 1
+        }
         .sheet(isPresented: popupSheetPresented) {
             if let popup = controller.popupWebView {
                 NavigationStack {
@@ -314,6 +353,7 @@ struct ContentView: View {
                         controller: controller,
                         onRequireWebViewReload: {
                             webViewRevision += 1
+                            hookUIRevision += 1
                         },
                         onClose: {
                             closeControlsSheet()
@@ -768,7 +808,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v10.37")
+                    Text("Discord PC · v10.38")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }

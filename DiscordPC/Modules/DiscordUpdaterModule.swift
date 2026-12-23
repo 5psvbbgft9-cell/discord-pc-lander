@@ -253,8 +253,7 @@ final class DiscordUpdaterModule: ObservableObject {
 
     @MainActor
     func hookUserScript(streamHiddenInitially: Bool, userVisibleInitially: Bool, engineOnly: Bool = false) -> WKUserScript? {
-        guard let hookURL = Bundle.main.url(forResource: "lander_hook", withExtension: "js", subdirectory: "Hook"),
-              let rawJS = try? String(contentsOf: hookURL, encoding: .utf8),
+        guard let rawJS = LanderOTAUpdater.shared.activeHookJavaScript(),
               rawJS.utf8.count > 10_000 else {
             return nil
         }
@@ -295,8 +294,7 @@ final class DiscordUpdaterModule: ObservableObject {
 
     @MainActor
     func stealthHookUIUserScript() -> WKUserScript? {
-        guard let hookURL = Bundle.main.url(forResource: "lander_hook", withExtension: "js", subdirectory: "Hook"),
-              let rawJS = try? String(contentsOf: hookURL, encoding: .utf8),
+        guard let rawJS = LanderOTAUpdater.shared.activeHookJavaScript(),
               rawJS.utf8.count > 10_000 else {
             return nil
         }
