@@ -5,15 +5,16 @@ import WebKit
 /// Hosts the user's EXACT original HTML/CSS/JS Hook UI (`lander_hook.js` / `#yex-root`)
 /// inside a transparent `WKWebView` wrapped by `SecureStealthOverlay` (hardware DRM layer).
 ///
-/// - On the user's iPhone screen: 100% pixel-identical original Hook UI (`by lander`)
-/// - In iOS screenshots, screen recordings, AirPlay, ReplayKit, and Discord Go Live:
-///   100% hardware-invisible (only visible to the user)
-/// - Touches inside `#yex-root` / floating Hook pills interact natively with the Hook;
-///   touches outside pass straight through to Discord underneath via `rectBox`.
+/// v10.36 STABILITY & PERFORMANCE:
+/// - Persists warm across open/close toggles (never tears down & reloads 706 KB JS on toggle)
+/// - Full `webViewWebContentProcessDidTerminate` auto-recovery with backoff
+/// - `didReceiveMemoryWarningNotification` guard pauses meter polling & trims caches
+/// - Non-overlapping 220 ms (~4.5 Hz) meter sync paused whenever hidden, backgrounded, or streaming
 struct StealthHookWebView: UIViewRepresentable {
     @ObservedObject var controller: DesktopWebController
     let rectBox: StealthRectBox
     let hookScale: Double
+    let isVisible: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(controller: controller, rectBox: rectBox)
@@ -21,11 +22,39 @@ struct StealthHookWebView: UIViewRepresentable {
 
     private static let isolatedHookProcessPool = WKProcessPool()
 
+    static func makeBlankHTML() -> String {
+        // v10.36 ANTI-JETSAM VRAM DIET: disable live backdrop-filter blur inside the full-screen
+        // transparent StealthHookWebView (saves ~25-40 MB of Metal IOSurface VRAM on 4 GB iPhones!).
+        let lowRamHookCSS = "#yex-root, #yex-root *, .ym-pop, .ym-pill, .lvst { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }"
+        return """
+        <!doctype html>
+        <html lang="es">
+        <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+        <style>
+          html, body {
+            margin: 0 !important;
+            padding: 0 !important;
+            width: 100% !important;
+            height: 100% !important;
+            background: transparent !important;
+            overflow: hidden !important;
+            -webkit-user-select: none;
+            user-select: none;
+          }
+          \(lowRamHookCSS)
+        </style>
+        </head>
+        <body></body>
+        </html>
+        """
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        // v10.10 ANTI-CRASH ISOLATION: NEVER share DesktopWebView.sharedProcessPool!
-        // Keeping StealthHookWebView in its own lightweight process prevents Hook UI blur/timers
-        // from ever competing with or crashing Discord's WebContent process in a Voice Channel.
+        // Keep StealthHookWebView in its own lightweight process so Hook UI never competes with
+        // or destabilizes Discord's main WebContent process in a Voice Channel.
         config.processPool = Self.isolatedHookProcessPool
         config.preferences.isFraudulentWebsiteWarningEnabled = false
         config.websiteDataStore = .default()
@@ -52,44 +81,20 @@ struct StealthHookWebView: UIViewRepresentable {
         webView.allowsLinkPreview = false
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
+        webView.isHidden = !isVisible
 
         context.coordinator.hookWebView = webView
+        context.coordinator.isVisibleState = isVisible
+        context.coordinator.installMemoryObserver()
 
-        // v10.23 ANTI-JETSAM VRAM DIET: on 4 GB iPhones, disable full-screen transparent backdrop-filter
-        // blur inside StealthHookWebView (saves ~20-35 MB of live IOSurface VRAM while Hook UI is open!).
-        let lowRamHookCSS = ProcessInfo.processInfo.physicalMemory <= 4_831_838_208
-            ? "#yex-root, #yex-root *, .ym-pop, .ym-pill { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }"
-            : ""
-        let blankHTML = """
-        <!doctype html>
-        <html lang="es">
-        <head>
-        <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
-        <style>
-          html, body {
-            margin: 0 !important;
-            padding: 0 !important;
-            width: 100% !important;
-            height: 100% !important;
-            background: transparent !important;
-            overflow: hidden !important;
-            -webkit-user-select: none;
-            user-select: none;
-          }
-          \(lowRamHookCSS)
-        </style>
-        </head>
-        <body></body>
-        </html>
-        """
         // Use discord.com baseURL so localStorage shares yex_params_v1 & saved themes directly
-        webView.loadHTMLString(blankHTML, baseURL: URL(string: "https://discord.com/"))
+        webView.loadHTMLString(Self.makeBlankHTML(), baseURL: URL(string: "https://discord.com/"))
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.hookWebView = uiView
+        context.coordinator.setVisible(isVisible, in: uiView)
         if abs(context.coordinator.lastAppliedHookScale - hookScale) > 0.001 {
             context.coordinator.lastAppliedHookScale = hookScale
             let js = String(format: "if(typeof window.__landerSetHookScale==='function')window.__landerSetHookScale(%.3f);", hookScale)
@@ -98,7 +103,7 @@ struct StealthHookWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        coordinator.stopMeterSync()
+        coordinator.teardown()
         coordinator.rectBox.globalRects = []
         DiscordNativeAudioStreamer.shared.onTrackPicked = nil
         DiscordNativeAudioStreamer.shared.onPickerStatus = nil
@@ -132,13 +137,105 @@ struct StealthHookWebView: UIViewRepresentable {
         let rectBox: StealthRectBox
         weak var hookWebView: WKWebView?
         private var meterTask: Task<Void, Never>?
+        private var crashRecoveryTask: Task<Void, Never>?
+        private var memoryWarningObserver: NSObjectProtocol?
         private var didCommitInitialLoad: Bool = false
+        private var isMeterInFlight: Bool = false
+        private var memoryWarningPauseUntil: CFAbsoluteTime = 0
+        private var consecutiveCrashCount: Int = 0
+        private var lastCrashAt: CFAbsoluteTime = 0
+        var isVisibleState: Bool = false
         var lastAppliedHookScale: Double = -1.0
 
         init(controller: DesktopWebController, rectBox: StealthRectBox) {
             self.controller = controller
             self.rectBox = rectBox
             super.init()
+        }
+
+        func installMemoryObserver() {
+            guard memoryWarningObserver == nil else { return }
+            memoryWarningObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.memoryWarningPauseUntil = CFAbsoluteTimeGetCurrent() + 3.0
+                    URLCache.shared.removeAllCachedResponses()
+                }
+            }
+        }
+
+        func teardown() {
+            stopMeterSync()
+            crashRecoveryTask?.cancel()
+            crashRecoveryTask = nil
+            if let obs = memoryWarningObserver {
+                NotificationCenter.default.removeObserver(obs)
+                memoryWarningObserver = nil
+            }
+        }
+
+        func setVisible(_ visible: Bool, in webView: WKWebView) {
+            let changed = (isVisibleState != visible)
+            isVisibleState = visible
+            if webView.isHidden == visible {
+                webView.isHidden = !visible
+            }
+            guard changed else { return }
+
+            if !visible {
+                rectBox.globalRects = []
+                stopMeterSync()
+                webView.evaluateJavaScript("window.__landerStealthVisible=false;", completionHandler: nil)
+                return
+            }
+
+            // Re-opened warm Hook UI instantly without reloading JS!
+            let currentHookScale = DiscordPreferences.shared.hookScale
+            lastAppliedHookScale = currentHookScale
+            let revealJS = String(format: """
+            (() => {
+                try {
+                    window.__landerStealthVisible = true;
+                    if (document.documentElement) {
+                        document.documentElement.classList.remove('lander-hook-hidden', 'lander-hook-stealth');
+                    }
+                    const root = document.getElementById('yex-root');
+                    if (root) {
+                        root.classList.remove('ym-min');
+                        root.style.display = 'flex';
+                        root.style.visibility = 'visible';
+                        root.style.opacity = '1';
+                    }
+                    if (typeof window.__landerSetHookScale === 'function') {
+                        window.__landerSetHookScale(%.3f);
+                    }
+                    if (typeof window.__landerReportStealthRects === 'function') {
+                        window.__landerReportStealthRects();
+                        setTimeout(window.__landerReportStealthRects, 80);
+                    }
+                } catch (_) {}
+            })();
+            """, currentHookScale)
+            webView.evaluateJavaScript(revealJS, completionHandler: nil)
+            syncEngineParamsIntoStealth()
+            startMeterSync()
+        }
+
+        private func syncEngineParamsIntoStealth() {
+            controller.evaluateHookJS("window.__landerHookBridge && window.__landerHookBridge.exportParams ? window.__landerHookBridge.exportParams() : null") { [weak self] raw in
+                guard let self, let jsonStr = raw as? String, !jsonStr.isEmpty else { return }
+                self.hookWebView?.callAsyncJavaScript(
+                    "if(window.__landerImportEngineParams)window.__landerImportEngineParams(rawJson);",
+                    arguments: ["rawJson": jsonStr],
+                    in: nil,
+                    in: .page,
+                    completionHandler: nil
+                )
+            }
         }
 
         private func topViewControllerForAlert() -> UIViewController? {
@@ -207,9 +304,8 @@ struct StealthHookWebView: UIViewRepresentable {
                 decisionHandler(.allow)
                 return
             }
-            // Allow the initial loadHTMLString(_, baseURL: "https://discord.com/") unconditionally
-            // (webView.url can already be non-nil on iOS 17/18/26 when decidePolicyFor fires).
-            // Block any subsequent reload/navigation so Reset (R) NEVER stacks a 2nd Discord page!
+            // Allow the initial (or post-crash recovery) loadHTMLString(_, baseURL: "https://discord.com/")
+            // while blocking any subsequent accidental navigation so Reset (R) NEVER stacks a 2nd Discord page!
             if !didCommitInitialLoad && (lower == "https://discord.com/" || lower == "https://discord.com") {
                 decisionHandler(.allow)
                 return
@@ -223,12 +319,14 @@ struct StealthHookWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             didCommitInitialLoad = true
+            isMeterInFlight = false
             let currentHookScale = DiscordPreferences.shared.hookScale
             lastAppliedHookScale = currentHookScale
-            // Guarantee #yex-root is expanded, scaled, & visible inside safe viewport bounds (never stuck minimized/killed/offscreen)
+            let visFlag = isVisibleState ? "true" : "false"
             let ensureVisibleJS = String(format: """
             (() => {
                 try {
+                    window.__landerStealthVisible = %@;
                     try { localStorage.setItem('yex_min_col', '0'); } catch (_) {}
                     if (document.documentElement) {
                         document.documentElement.classList.remove('lander-hook-hidden', 'lander-hook-stealth');
@@ -242,38 +340,58 @@ struct StealthHookWebView: UIViewRepresentable {
                     }
                     if (typeof window.__landerSetHookScale === 'function') {
                         window.__landerSetHookScale(%.3f);
-                        setTimeout(() => window.__landerSetHookScale(%.3f), 120);
-                        setTimeout(() => window.__landerSetHookScale(%.3f), 380);
+                        setTimeout(() => window.__landerSetHookScale(%.3f), 140);
                     }
-                    if (typeof window.__landerReportStealthRects === 'function') {
+                    if (window.__landerStealthVisible && typeof window.__landerReportStealthRects === 'function') {
                         window.__landerReportStealthRects();
-                        setTimeout(window.__landerReportStealthRects, 120);
-                        setTimeout(window.__landerReportStealthRects, 400);
+                        setTimeout(window.__landerReportStealthRects, 140);
+                        setTimeout(window.__landerReportStealthRects, 420);
                     }
                 } catch (_) {}
             })();
-            """, currentHookScale, currentHookScale, currentHookScale)
+            """, visFlag, currentHookScale, currentHookScale)
             webView.evaluateJavaScript(ensureVisibleJS, completionHandler: nil)
 
-            // Pull current live params from main Discord audio engine into Stealth UI
-            controller.evaluateHookJS("window.__landerHookBridge && window.__landerHookBridge.exportParams ? window.__landerHookBridge.exportParams() : null") { [weak self] raw in
-                guard let self, let jsonStr = raw as? String, !jsonStr.isEmpty else { return }
-                self.hookWebView?.callAsyncJavaScript(
-                    "if(window.__landerImportEngineParams)window.__landerImportEngineParams(rawJson);",
-                    arguments: ["rawJson": jsonStr],
-                    in: nil,
-                    in: .page,
-                    completionHandler: nil
-                )
-            }
-            // Re-sync any already-picked native 100MB+ tracks into #mp3Name / #mp3Name2 when Hook reopens
+            syncEngineParamsIntoStealth()
+
+            // Re-sync any already-picked native 100MB+ tracks into #mp3Name / #mp3Name2
             for slot in [1, 2] {
                 if let info = DiscordNativeAudioStreamer.shared.trackInfo(slot: slot) {
                     notifyStealthTrackPicked(info)
                 }
             }
             bindNativeAudioPickerCallbacks()
-            startMeterSync()
+            if isVisibleState {
+                startMeterSync()
+            } else {
+                rectBox.globalRects = []
+                stopMeterSync()
+            }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            stopMeterSync()
+            isMeterInFlight = false
+            didCommitInitialLoad = false
+            rectBox.globalRects = []
+            URLCache.shared.removeAllCachedResponses()
+
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastCrashAt < 12.0 {
+                consecutiveCrashCount = min(6, consecutiveCrashCount + 1)
+            } else {
+                consecutiveCrashCount = 1
+            }
+            lastCrashAt = now
+            let delayNs = UInt64(min(3.0, 0.45 * Double(consecutiveCrashCount)) * 1_000_000_000)
+
+            crashRecoveryTask?.cancel()
+            crashRecoveryTask = Task { @MainActor [weak self, weak webView] in
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled, let self, let wv = webView, wv === self.hookWebView else { return }
+                self.didCommitInitialLoad = false
+                wv.loadHTMLString(StealthHookWebView.makeBlankHTML(), baseURL: URL(string: "https://discord.com/"))
+            }
         }
 
         private func bindNativeAudioPickerCallbacks() {
@@ -328,19 +446,33 @@ struct StealthHookWebView: UIViewRepresentable {
 
         func startMeterSync() {
             stopMeterSync()
+            guard isVisibleState else { return }
             meterTask = Task { @MainActor [weak self] in
                 var lastPayload = ""
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    try? await Task.sleep(nanoseconds: 220_000_000)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
-                    // Save CPU/IPC/RAM while Hook UI is hidden or Go Live screen sharing is active
-                    if hookWV.isHidden || !DiscordPreferences.shared.hookVisible || self.controller.isScreenSharing {
+                    if !self.isVisibleState
+                        || hookWV.isHidden
+                        || !DiscordPreferences.shared.hookVisible
+                        || self.controller.isScreenSharing
+                        || UIApplication.shared.applicationState != .active
+                        || CFAbsoluteTimeGetCurrent() < self.memoryWarningPauseUntil
+                        || self.isMeterInFlight {
                         continue
                     }
-                    self.controller.evaluateHookJS("window.__landerHookBridge && window.__landerHookBridge.getMeter ? window.__landerHookBridge.getMeter() : null") { raw in
-                        guard let jsonStr = raw as? String, !jsonStr.isEmpty, jsonStr != lastPayload else { return }
+                    self.isMeterInFlight = true
+                    self.controller.evaluateHookJS("window.__landerHookBridge && window.__landerHookBridge.getMeter ? window.__landerHookBridge.getMeter() : null") { [weak self] raw in
+                        guard let self else { return }
+                        self.isMeterInFlight = false
+                        guard self.isVisibleState,
+                              let currentHookWV = self.hookWebView,
+                              !currentHookWV.isHidden,
+                              let jsonStr = raw as? String,
+                              !jsonStr.isEmpty,
+                              jsonStr != lastPayload else { return }
                         lastPayload = jsonStr
-                        hookWV.callAsyncJavaScript(
+                        currentHookWV.callAsyncJavaScript(
                             "if(window.__landerUpdateStealthMeter)window.__landerUpdateStealthMeter(rawJson);",
                             arguments: ["rawJson": jsonStr],
                             in: nil,
@@ -355,6 +487,7 @@ struct StealthHookWebView: UIViewRepresentable {
         func stopMeterSync() {
             meterTask?.cancel()
             meterTask = nil
+            isMeterInFlight = false
         }
 
         func userContentController(
@@ -363,8 +496,11 @@ struct StealthHookWebView: UIViewRepresentable {
         ) {
             switch message.name {
             case Self.rectsHandlerName:
-                guard let rawRects = message.body as? [[String: Any]],
-                      let webView = hookWebView else {
+                guard isVisibleState,
+                      let rawRects = message.body as? [[String: Any]],
+                      let webView = hookWebView,
+                      !webView.isHidden else {
+                    if !isVisibleState { rectBox.globalRects = [] }
                     return
                 }
                 let originInWindow = webView.window.map { webView.convert(CGPoint.zero, to: $0) }

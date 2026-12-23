@@ -8,6 +8,7 @@ struct ContentView: View {
 
     @State private var webViewRevision: Int = 0
     @State private var hookUIRevision: Int = 0
+    @State private var hasMountedHook: Bool = false
     @State private var showControls: Bool = false
     @State private var showQuickZoomBar: Bool = false
     @State private var pillOffset: CGSize = .zero
@@ -15,6 +16,10 @@ struct ContentView: View {
     @State private var modalDragOffset: CGFloat = 0
     @State private var stealthHookRectBox = StealthRectBox()
     @State private var draggingQuickZoom: Double? = nil
+
+    private var isHookOverlayVisible: Bool {
+        preferences.hookVisible && !controller.isLoading && controller.loadError == nil
+    }
 
     private let discordDarkBG = Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255)
     private let discordSurface = Color(red: 43 / 255, green: 45 / 255, blue: 49 / 255)
@@ -129,18 +134,24 @@ struct ContentView: View {
                 .zIndex(40)
             }
 
-            if preferences.hookEnabled && preferences.hookVisible && !controller.isLoading && controller.loadError == nil {
+            if preferences.hookEnabled && (hasMountedHook || isHookOverlayVisible) {
                 SecureStealthOverlay(
                     passThroughTransparent: true,
                     isProtected: preferences.streamProofMode,
                     clipAllHitsToRects: true,
                     externalRectBox: stealthHookRectBox
                 ) {
-                    StealthHookWebView(controller: controller, rectBox: stealthHookRectBox, hookScale: preferences.hookScale)
-                        .id("stealth-hook-\(hookUIRevision)")
+                    StealthHookWebView(
+                        controller: controller,
+                        rectBox: stealthHookRectBox,
+                        hookScale: preferences.hookScale,
+                        isVisible: isHookOverlayVisible
+                    )
+                    .id("stealth-hook-\(hookUIRevision)")
                 }
                 .ignoresSafeArea()
-                .transition(.opacity)
+                .opacity(isHookOverlayVisible ? 1 : 0)
+                .allowsHitTesting(isHookOverlayVisible)
                 .zIndex(5000)
             }
 
@@ -191,9 +202,16 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordHookVisibilityDidChange)) { _ in
             if preferences.hookVisible {
-                hookUIRevision += 1
+                hasMountedHook = true
+            } else {
+                stealthHookRectBox.globalRects = []
             }
             controller.pushHookVisibilityUpdate()
+        }
+        .onChange(of: isHookOverlayVisible) { _, visible in
+            if visible {
+                hasMountedHook = true
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordStreamModeDidChange)) { _ in
             controller.pushHookStreamModeUpdate()
@@ -750,7 +768,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v10.35")
+                    Text("Discord PC · v10.36")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }
