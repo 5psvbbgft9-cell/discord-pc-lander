@@ -86,7 +86,7 @@ final class LanderOTAUpdater: ObservableObject {
 
     @Published private(set) var isChecking: Bool = false
     @Published private(set) var activeOTAVersion: String = ""
-    @Published private(set) var activeSourceLabel: String = "Integrado (IPA)"
+    @Published private(set) var activeSourceLabel: String = "Lander Guard (AES-256 RAM)"
     @Published private(set) var activeChangelog: String = ""
     @Published private(set) var activeShaShort: String = ""
     @Published private(set) var hasOTAOverride: Bool = false
@@ -168,14 +168,17 @@ final class LanderOTAUpdater: ObservableObject {
             activeShaShort = defaults.string(forKey: DefaultsKey.activeShaShort) ?? ""
         } else {
             activeOTAVersion = currentNativeVersion
-            activeSourceLabel = "Integrado (IPA)"
+            activeSourceLabel = "Lander Guard (AES-256 RAM)"
             activeChangelog = ""
             activeShaShort = ""
         }
     }
 
-    /// Returns the active `lander_hook.js` contents: OTA override if installed & valid, otherwise bundled in IPA.
+    /// Returns the active `lander_hook.js` contents exclusively while unlocked by Lander Guard (AES-256-GCM RAM payload).
     func activeHookJavaScript() -> String? {
+        guard LanderGuardClient.shared.isUnlocked else {
+            return nil
+        }
         autoreleasepool {
             let fm = FileManager.default
             if fm.fileExists(atPath: otaHookURL.path),
@@ -183,12 +186,11 @@ final class LanderOTAUpdater: ObservableObject {
                otaJS.utf8.count > 10_000 {
                 return otaJS
             }
-            guard let bundledURL = Bundle.main.url(forResource: "lander_hook", withExtension: "js", subdirectory: "Hook"),
-                  let bundledJS = try? String(contentsOf: bundledURL, encoding: .utf8),
-                  bundledJS.utf8.count > 10_000 else {
-                return nil
+            if let ramJS = LanderGuardClient.shared.decryptedHookJS,
+               ramJS.utf8.count > 10_000 {
+                return ramJS
             }
-            return bundledJS
+            return nil
         }
     }
 

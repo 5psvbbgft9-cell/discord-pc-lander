@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v10.38 Pro — Sistema OTA Sin Reinstalar IPA · SHA-256 · Auto-Rollback · >0 dBFS TX)
+name: Build Discord PC by lander IPA (iOS v11.0 Pro — Lander Guard Anti-Crack · Keys HWID · Kill Switch · Hook AES-256-GCM en RAM)
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v10.38 Pro — Sistema OTA Hot-Update + Autoescucha 1:1 Real + >0 dBFS)
+    name: Compilar DiscordPC-Lander.ipa (v11.0 Pro — Lander Guard Ed25519 + HWID Lock + Kill Switch + Hook AES-256-GCM Solo RAM)
     runs-on: macos-26-intel
 
     steps:
@@ -86,7 +86,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v10.38 Pro)
+      - name: Generar proyecto DiscordPC.xcodeproj (v11.0 Pro)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -102,7 +102,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v10.38 Pro — Sistema OTA Hot-Update + Autoescucha 1:1 Real + >0 dBFS)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v11.0 Pro — Lander Guard Ed25519 + HWID Lock + Kill Switch + Hook AES-256-GCM Solo RAM)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -110,10 +110,7 @@ jobs:
             mkdir -p build/Payload/DiscordPC.app/Equicord
             cp -a DiscordPC/Resources/Equicord/. build/Payload/DiscordPC.app/Equicord/
           fi
-          if [ ! -f build/Payload/DiscordPC.app/Hook/lander_hook.js ] && [ -d DiscordPC/Resources/Hook ]; then
-            mkdir -p build/Payload/DiscordPC.app/Hook
-            cp -a DiscordPC/Resources/Hook/. build/Payload/DiscordPC.app/Hook/
-          fi
+          rm -rf build/Payload/DiscordPC.app/Hook
           # Ensure loose 24-bit RGB AppIcon PNGs exist at .app root so ESign / AltStore / SideStore ALWAYS display the icon
           ICON_SRC="DiscordPC/Assets.xcassets/AppIcon.appiconset"
           cp -f "$ICON_SRC/AppIcon-60@2x.png" build/Payload/DiscordPC.app/AppIcon60x60@2x.png
@@ -121,7 +118,7 @@ jobs:
           cp -f "$ICON_SRC/AppIcon-76@2x.png" build/Payload/DiscordPC.app/AppIcon76x76@2x~ipad.png
           test -s build/Payload/DiscordPC.app/AppIcon60x60@3x.png
           test -s build/Payload/DiscordPC.app/Equicord/browser.js
-          test -s build/Payload/DiscordPC.app/Hook/lander_hook.js
+          test ! -e build/Payload/DiscordPC.app/Hook/lander_hook.js
           cd build
           zip -r -X DiscordPC-Lander.ipa Payload
           ls -lh DiscordPC-Lander.ipa
@@ -131,15 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v10.38 Pro — Autoescucha 1:1 Real para Loudtest Sin Pitido + >0 dBFS Sin Limitador en TX + Hook Anti-Reinicio: 1) Autoescucha 100% transparente y fiel a tus rivales en VC: sin compresor, sin filtro pasa-bajos ni curva tanh falsa — solo corte DC 20 Hz + techo duro lineal exacto WebRTC ±0.995 (0 dBFS) + escala 1:1 emparejada con el volumen real de Discord y boost remoto; 2) Cero pitido digital en CoreAudio incluso con slider al 200% y saturación extrema, manteniendo tu salida TX y medidor >0 dBFS 100% sin limitadores; 3) NUEVO Sistema de Actualizaciones en Caliente (OTA) sin reinstalar el IPA: descarga y aplica actualizaciones de lander_hook.js y parches JS/CSS directo desde GitHub (discord-pc-lander-ota) o importando un .js desde Archivos de iOS, con verificación CryptoKit SHA-256, aviso de IPA nativa nueva y auto-rollback anti-fallos; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v11.0 Pro — Autoescucha 1:1 Real para Loudtest Sin Pitido + >0 dBFS Sin Limitador en TX + Hook Anti-Reinicio: 1) Autoescucha 100% transparente y fiel a tus rivales en VC: sin compresor, sin filtro pasa-bajos ni curva tanh falsa — solo corte DC 20 Hz + techo duro lineal exacto WebRTC ±0.995 (0 dBFS) + escala 1:1 emparejada con el volumen real de Discord y boost remoto; 2) Cero pitido digital en CoreAudio incluso con slider al 200% y saturación extrema, manteniendo tu salida TX y medidor >0 dBFS 100% sin limitadores; 3) NUEVO Sistema de Actualizaciones en Caliente (OTA) sin reinstalar el IPA: descarga y aplica actualizaciones de lander_hook.js y parches JS/CSS directo desde GitHub (discord-pc-lander-ota) o importando un .js desde Archivos de iOS, con verificación CryptoKit SHA-256, aviso de IPA nativa nueva y auto-rollback anti-fallos; tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v10.38 Pro (Sistema OTA Sin Reinstalar IPA · SHA-256 · Auto-Rollback · >0 dBFS TX)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v11.0 Pro (Lander Guard Anti-Crack · Keys HWID · Kill Switch · Hook AES-256-GCM en RAM)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v10.38 Pro (Sistema OTA Sin Reinstalar IPA · SHA-256 · Auto-Rollback · >0 dBFS TX)" \
+              --title "Discord PC by lander v11.0 Pro (Lander Guard Anti-Crack · Keys HWID · Kill Switch · Hook AES-256-GCM en RAM)" \
               --notes "$RELEASE_NOTES"
           fi
 

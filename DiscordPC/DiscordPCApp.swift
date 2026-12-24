@@ -77,7 +77,7 @@ struct DiscordPCApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            LanderGuardRootView()
                 .onOpenURL { url in
                     NotificationCenter.default.post(
                         name: .discordDeepLinkReceived,

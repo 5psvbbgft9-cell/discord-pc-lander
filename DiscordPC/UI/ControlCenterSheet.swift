@@ -35,6 +35,7 @@ struct ControlCenterSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @ObservedObject private var otaUpdater = LanderOTAUpdater.shared
+    @ObservedObject private var guardClient = LanderGuardClient.shared
     @State private var showOTAFileImporter: Bool = false
     @State private var showOTAAdvancedChannel: Bool = false
 
@@ -122,6 +123,67 @@ struct ControlCenterSheet: View {
         NavigationStack {
             List {
                 // MARK: Header v10.32 Pro + Wider 2.0 Fix + Paneos Studio VSTs
+                // MARK: Licencia Lander Guard (Ed25519 + HWID + AES-256)
+                Section {
+                    HStack {
+                        Label("Titular", systemImage: "checkmark.shield.fill")
+                            .foregroundColor(discordGreen)
+                        Spacer()
+                        Text(guardClient.activeLabel.isEmpty ? "Activa" : guardClient.activeLabel)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                    }
+
+                    HStack {
+                        Text("Duración")
+                            .foregroundColor(.white.opacity(0.75))
+                        Spacer()
+                        Text(guardClient.formattedExpiration)
+                            .font(.caption.monospaced())
+                            .foregroundColor(.white.opacity(0.9))
+                    }
+
+                    HStack {
+                        Text("Hook cifrado (RAM)")
+                            .foregroundColor(.white.opacity(0.75))
+                        Spacer()
+                        Text(guardClient.activeHookVersion.isEmpty ? "AES-256-GCM" : "v\(guardClient.activeHookVersion) · AES-256")
+                            .font(.caption.monospaced())
+                            .foregroundColor(discordBlurple)
+                    }
+
+                    HStack {
+                        Text("HWID iPhone")
+                            .foregroundColor(.white.opacity(0.75))
+                        Spacer()
+                        Text("\(guardClient.shortHWID)…")
+                            .font(.caption2.monospaced())
+                            .foregroundColor(.white.opacity(0.65))
+                    }
+
+                    Button {
+                        DiscordUtilsModule.shared.triggerLightHaptic()
+                        Task { await guardClient.revalidateIfUnlocked() }
+                    } label: {
+                        Label("Sincronizar licencia y Hook cifrado", systemImage: "arrow.triangle.2.circlepath")
+                            .foregroundColor(discordBlurple)
+                    }
+
+                    Button(role: .destructive) {
+                        DiscordUtilsModule.shared.triggerContextMenuHaptic()
+                        guardClient.signOutLicenseOnThisDevice()
+                        dismiss()
+                    } label: {
+                        Label("Cerrar licencia en este iPhone", systemImage: "lock.open.trianglebadge.exclamationmark")
+                    }
+                } header: {
+                    Text("Seguridad Lander Guard (v11.0)")
+                } footer: {
+                    Text("Tu Key está vinculada únicamente a este iPhone con verificación Ed25519. El Hook se descifra solo en RAM y nunca se guarda en texto plano en el IPA.")
+                        .font(.caption2)
+                }
+                .listRowBackground(discordSurface)
+
                 Section {
                     HStack(spacing: 12) {
                         ZStack {
