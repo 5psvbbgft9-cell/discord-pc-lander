@@ -179,7 +179,7 @@ final class LanderOTAUpdater: ObservableObject {
         guard LanderGuardClient.shared.isUnlocked else {
             return nil
         }
-        autoreleasepool {
+        return autoreleasepool { () -> String? in
             let fm = FileManager.default
             if fm.fileExists(atPath: otaHookURL.path),
                let otaJS = try? String(contentsOf: otaHookURL, encoding: .utf8),
