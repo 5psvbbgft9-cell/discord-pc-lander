@@ -1262,6 +1262,11 @@ enum DesktopIdentityScripts {
 
                 function notifyHookTxGate() {
                     try {
+                        if (typeof window.__landerSyncMasterBusDeaf === "function") {
+                            window.__landerSyncMasterBusDeaf();
+                        }
+                    } catch (_) {}
+                    try {
                         if (window.__landerHookBridge && typeof window.__landerHookBridge.syncTxGate === "function") {
                             window.__landerHookBridge.syncTxGate();
                         }
@@ -1645,50 +1650,179 @@ enum DesktopIdentityScripts {
                 }
             } catch (_) {}
 
-            // v10.17 ZERO-ECHO + LARGE-VC SAFE INCOMING VOICE VOLUME (50% - 300%, default 100% PURE SINGLE-STREAM):
-            // - At <= 102% (default 100%): 100% pure native Discord <audio> playback (ZERO echo, ZERO WebAudio overhead!)
-            // - At > 102%: routes all boosted remote streams into ONE shared GainNode -> DynamicsCompressorNode bus
-            //   (never allocates 20-50 separate compressors in large VCs!) and auto-prunes on track 'ended'.
+            // v11.1 PRO — SHARED 1:1 MASTER LISTENING BUS (ZERO COREAUDIO INTERMODULATION / ZERO "EFFECTOR" SCREECH):
+            // - Routes incoming Discord VC <audio> streams + local Self-Monitor into ONE shared Float32 stereo summing bus
+            //   whenever Self-Monitor is active OR Remote Boost > 103% (for up to 6 live speakers).
+            // - Signal chain: [remoteGain(el.volume mirrored) + selfMonFb] -> sum (Float32 1:1) -> dcBlock (20Hz HPF)
+            //   -> antiAliasLP (17.5kHz LPF) -> comp (WebKit 6ms lookahead linear peak guard: -1.2dB, ratio 20, 1ms/65ms)
+            //   -> ceil (8192-pt 4x-oversampled transparent soft-ceiling: 1:1 linear <=0.84, capped at 0.91 = -0.82 dBFS)
+            //   -> ctx.destination.
+            // - Because lookahead gain reduction scales (You + Rivals) linearly TOGETHER before the 4x ceiling, 2+ saturating
+            //   speakers preserve their EXACT 1:1 loudness balance with ZERO cross-modulation ("Effector" ring-mod) and ZERO
+            //   CoreAudio DAC overload screech. Outbound TX (`dest` & Rust libopus Float32 tap) is 100% untouched.
             let remoteVoiceBoostPct = (typeof window.__landerRemoteVoiceBoostPct === "number" && Number.isFinite(window.__landerRemoteVoiceBoostPct))
                 ? Math.max(50.0, Math.min(300.0, window.__landerRemoteVoiceBoostPct))
                 : 100.0;
             window.__landerRemoteVoiceBoostPct = remoteVoiceBoostPct;
             const trackedRemoteAudioEls = new Set();
-            let sharedRemoteBoostBus = null;
+            let sharedMasterListenBus = null;
+            let selfMonitorSharedActive = false;
+            window.__landerRemoteRoutedToMasterBus = true;
 
-            function getOrCreateRemoteBoostBus(ctx, scalar) {
-                if (sharedRemoteBoostBus && sharedRemoteBoostBus.ctx === ctx && ctx.state !== "closed") {
-                    try {
-                        sharedRemoteBoostBus.gain.gain.setTargetAtTime(scalar, ctx.currentTime || 0, 0.015);
-                    } catch (_) {}
-                    return sharedRemoteBoostBus;
+            function makeTransparentCeilingCurve(len, kneeStart, ceilMax) {
+                const n = len || 8192;
+                const k = (typeof kneeStart === "number") ? kneeStart : 0.84;
+                const c = (typeof ceilMax === "number") ? ceilMax : 0.91;
+                const head = Math.max(0.005, c - k);
+                const curve = new Float32Array(n);
+                for (let i = 0; i < n; i++) {
+                    const x = (i * 2) / (n - 1) - 1;
+                    const ax = Math.abs(x);
+                    if (ax <= k) {
+                        curve[i] = x;
+                    } else {
+                        const over = (ax - k) / head;
+                        const y = k + head * Math.tanh(over);
+                        curve[i] = x < 0 ? -Math.min(c, y) : Math.min(c, y);
+                    }
                 }
-                if (sharedRemoteBoostBus) {
-                    try { sharedRemoteBoostBus.gain.disconnect(); } catch (_) {}
-                    try { sharedRemoteBoostBus.comp.disconnect(); } catch (_) {}
-                    sharedRemoteBoostBus = null;
-                }
-                const gain = ctx.createGain();
-                gain.gain.value = scalar;
-                const comp = ctx.createDynamicsCompressor();
-                comp.threshold.value = -2.5;
-                comp.knee.value = 10.0;
-                comp.ratio.value = 6.0;
-                comp.attack.value = 0.003;
-                comp.release.value = 0.08;
-                gain.connect(comp);
-                comp.connect(ctx.destination);
-                sharedRemoteBoostBus = { ctx, gain, comp };
-                return sharedRemoteBoostBus;
+                return curve;
             }
 
+            function computeRemoteBusGain(scalar) {
+                if (window.__yexSelfDeaf) return 0.0;
+                return Math.max(0.0, Math.min(3.0, Number.isFinite(scalar) ? scalar : (remoteVoiceBoostPct / 100.0)));
+            }
+
+            function getOrCreateMasterListenBus(ctx, scalar) {
+                const targetRemoteGain = computeRemoteBusGain(
+                    typeof scalar === "number" ? scalar : (remoteVoiceBoostPct / 100.0)
+                );
+                if (sharedMasterListenBus && sharedMasterListenBus.ctx === ctx && ctx.state !== "closed") {
+                    try {
+                        sharedMasterListenBus.remoteGain.gain.setTargetAtTime(targetRemoteGain, ctx.currentTime || 0, 0.012);
+                    } catch (_) {
+                        try { sharedMasterListenBus.remoteGain.gain.value = targetRemoteGain; } catch (__) {}
+                    }
+                    return sharedMasterListenBus;
+                }
+                if (sharedMasterListenBus) {
+                    try { sharedMasterListenBus.remoteGain.disconnect(); } catch (_) {}
+                    try { sharedMasterListenBus.sum.disconnect(); } catch (_) {}
+                    try { sharedMasterListenBus.dcBlock.disconnect(); } catch (_) {}
+                    try { sharedMasterListenBus.antiAliasLP.disconnect(); } catch (_) {}
+                    try { sharedMasterListenBus.comp.disconnect(); } catch (_) {}
+                    try { sharedMasterListenBus.ceil.disconnect(); } catch (_) {}
+                    sharedMasterListenBus = null;
+                }
+                const st2 = (node) => {
+                    try {
+                        node.channelCount = 2;
+                        node.channelCountMode = "explicit";
+                        node.channelInterpretation = "speakers";
+                    } catch (_) {}
+                    return node;
+                };
+                const remoteGain = st2(ctx.createGain());
+                remoteGain.gain.value = targetRemoteGain;
+                const sum = st2(ctx.createGain());
+                sum.gain.value = 1.0;
+                const dcBlock = st2(ctx.createBiquadFilter());
+                dcBlock.type = "highpass";
+                dcBlock.frequency.value = 20;
+                dcBlock.Q.value = 0.707;
+                const antiAliasLP = st2(ctx.createBiquadFilter());
+                antiAliasLP.type = "lowpass";
+                antiAliasLP.frequency.value = 17500;
+                antiAliasLP.Q.value = 0.707;
+                const comp = st2(ctx.createDynamicsCompressor());
+                comp.threshold.value = -1.2;
+                comp.knee.value = 2.0;
+                comp.ratio.value = 20.0;
+                comp.attack.value = 0.001;
+                comp.release.value = 0.065;
+                const ceil = st2(ctx.createWaveShaper());
+                try {
+                    ceil.curve = makeTransparentCeilingCurve(8192, 0.84, 0.91);
+                    ceil.oversample = "4x";
+                } catch (_) {}
+
+                remoteGain.connect(sum);
+                sum.connect(dcBlock);
+                dcBlock.connect(antiAliasLP);
+                antiAliasLP.connect(comp);
+                comp.connect(ceil);
+                ceil.connect(ctx.destination);
+
+                sharedMasterListenBus = {
+                    ctx,
+                    gain: remoteGain,
+                    remoteGain,
+                    sum,
+                    dcBlock,
+                    antiAliasLP,
+                    comp,
+                    ceil
+                };
+                return sharedMasterListenBus;
+            }
+
+            window.__landerGetMasterListenBus = function (ctx) {
+                const targetCtx = ctx || getOrCreateSharedAudioContext();
+                if (!targetCtx || targetCtx.state === "closed") return null;
+                return getOrCreateMasterListenBus(targetCtx, remoteVoiceBoostPct / 100.0);
+            };
+
+            window.__landerSyncMasterBusDeaf = function () {
+                if (!sharedMasterListenBus || !sharedMasterListenBus.ctx || sharedMasterListenBus.ctx.state === "closed") return;
+                const target = computeRemoteBusGain(remoteVoiceBoostPct / 100.0);
+                try {
+                    sharedMasterListenBus.remoteGain.gain.setTargetAtTime(target, sharedMasterListenBus.ctx.currentTime || 0, 0.010);
+                } catch (_) {
+                    try { sharedMasterListenBus.remoteGain.gain.value = target; } catch (__) {}
+                }
+            };
+
             const MAX_WEBAUDIO_REMOTE_BOOST_STREAMS = 6;
+            const origMediaVolDesc = (typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype)
+                ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "volume")
+                : null;
+
+            function readRealElementVolume(el) {
+                if (!el) return 1.0;
+                if (typeof el.__landerDiscordVol === "number" && Number.isFinite(el.__landerDiscordVol)) {
+                    return Math.max(0.0, Math.min(1.0, el.__landerDiscordVol));
+                }
+                try {
+                    const raw = origMediaVolDesc && origMediaVolDesc.get ? origMediaVolDesc.get.call(el) : el.volume;
+                    if (typeof raw === "number" && Number.isFinite(raw)) {
+                        return Math.max(0.0, Math.min(1.0, raw));
+                    }
+                } catch (_) {}
+                return 1.0;
+            }
+
+            function writeNativeElementVolume(el, vol) {
+                if (!el) return;
+                const clamped = Math.max(0.0, Math.min(1.0, Number.isFinite(vol) ? vol : 1.0));
+                try {
+                    el.__landerSettingInternalVol = true;
+                    if (origMediaVolDesc && origMediaVolDesc.set) {
+                        origMediaVolDesc.set.call(el, clamped);
+                    } else {
+                        el.volume = clamped;
+                    }
+                } catch (_) {} finally {
+                    el.__landerSettingInternalVol = false;
+                }
+            }
 
             function teardownBoostForAudioEl(el) {
                 const st = el && el.__landerBoostState;
                 if (st) {
                     el.__landerBoostState = null;
                     try { if (st.src) st.src.disconnect(); } catch (_) {}
+                    try { if (st.perElGain) st.perElGain.disconnect(); } catch (_) {}
                 }
                 try {
                     if (el && el.__landerMutedByBooster) {
@@ -1714,15 +1848,18 @@ enum DesktopIdentityScripts {
             }
 
             function bypassAllRemoteWebAudioBoost() {
+                const scalar = Math.max(0.5, Math.min(1.0, remoteVoiceBoostPct / 100.0));
                 for (const el of Array.from(trackedRemoteAudioEls)) {
                     teardownBoostForAudioEl(el);
                     try {
                         if (el && !el.__yexOwn && !el.__landerBoostAnchor) {
-                            const scalar = Math.max(0.5, Math.min(1.0, remoteVoiceBoostPct / 100.0));
-                            el.volume = scalar;
+                            const baseVol = readRealElementVolume(el);
+                            writeNativeElementVolume(el, baseVol * scalar);
                         }
                     } catch (_) {}
                 }
+                const liveCount = countLiveTrackedRemoteAudioEls();
+                window.__landerRemoteRoutedToMasterBus = (liveCount === 0);
             }
 
             function healRemoteAudioElements() {
@@ -1733,6 +1870,15 @@ enum DesktopIdentityScripts {
 
                 if (crowdedVC || !webAudioHealthy) {
                     bypassAllRemoteWebAudioBoost();
+                } else {
+                    const scalar = Math.max(0.5, Math.min(3.0, remoteVoiceBoostPct / 100.0));
+                    const needSharedBus = Boolean(selfMonitorSharedActive || scalar > 1.03);
+                    if (needSharedBus) {
+                        for (const el of Array.from(trackedRemoteAudioEls)) {
+                            syncRemoteAudioElement(el);
+                        }
+                    }
+                    window.__landerRemoteRoutedToMasterBus = true;
                 }
 
                 for (const el of Array.from(trackedRemoteAudioEls)) {
@@ -1766,19 +1912,22 @@ enum DesktopIdentityScripts {
                 }
                 const scalar = Math.max(0.5, Math.min(3.0, remoteVoiceBoostPct / 100.0));
                 const liveCount = countLiveTrackedRemoteAudioEls();
-                // v10.19 CROWDED-VC SILENCE FIX:
+                const needSharedBus = Boolean(selfMonitorSharedActive || scalar > 1.03);
+
                 // Never route >6 remote WebRTC speakers through WebAudio createMediaStreamSource on iOS WebKit
-                // (prevents AudioContext render-thread starvation & total VC silence). Fall back cleanly to
-                // native WebKit <audio> playout with muted=false!
-                if (scalar <= 1.03 || liveCount > MAX_WEBAUDIO_REMOTE_BOOST_STREAMS) {
+                // (prevents AudioContext render-thread starvation). Fall back cleanly to native <audio> with muted=false.
+                if (!needSharedBus || liveCount > MAX_WEBAUDIO_REMOTE_BOOST_STREAMS) {
                     if (liveCount > MAX_WEBAUDIO_REMOTE_BOOST_STREAMS) {
                         bypassAllRemoteWebAudioBoost();
                     } else {
                         teardownBoostForAudioEl(el);
-                        try { el.volume = Math.max(0.0, Math.min(1.0, scalar)); } catch (_) {}
+                        const baseVol = readRealElementVolume(el);
+                        writeNativeElementVolume(el, baseVol * Math.max(0.0, Math.min(1.0, scalar)));
+                        window.__landerRemoteRoutedToMasterBus = true;
                     }
                     return;
                 }
+
                 const ctx = getOrCreateSharedAudioContext();
                 if (!ctx || ctx.state !== "running") {
                     if (ctx && ctx.state !== "closed") {
@@ -1786,34 +1935,76 @@ enum DesktopIdentityScripts {
                     }
                     // Never leave <audio> muted while AudioContext is suspended/interrupted!
                     teardownBoostForAudioEl(el);
-                    try { el.volume = 1.0; } catch (_) {}
+                    const baseVol = readRealElementVolume(el);
+                    writeNativeElementVolume(el, baseVol * Math.max(0.0, Math.min(1.0, scalar)));
+                    window.__landerRemoteRoutedToMasterBus = false;
                     return;
                 }
-                if (!el.__landerBoostState || el.__landerBoostState.stream !== stream) {
+
+                const elVol = readRealElementVolume(el);
+                if (!el.__landerBoostState || el.__landerBoostState.stream !== stream || el.__landerBoostState.ctx !== ctx) {
                     teardownBoostForAudioEl(el);
                     try {
-                        const bus = getOrCreateRemoteBoostBus(ctx, scalar);
+                        const bus = getOrCreateMasterListenBus(ctx, scalar);
                         const src = ctx.createMediaStreamSource(stream);
-                        src.connect(bus.gain);
+                        const perElGain = ctx.createGain();
+                        perElGain.gain.value = elVol;
+                        src.connect(perElGain);
+                        perElGain.connect(bus.remoteGain);
                         el.__landerMutedByBooster = true;
                         el.muted = true;
-                        el.__landerBoostState = { ctx, stream, src };
+                        el.__landerBoostState = { ctx, stream, src, perElGain };
+                        window.__landerRemoteRoutedToMasterBus = true;
                     } catch (_) {
                         teardownBoostForAudioEl(el);
+                        window.__landerRemoteRoutedToMasterBus = false;
                     }
                 } else {
                     const st = el.__landerBoostState;
                     try {
                         if (st.ctx) {
-                            getOrCreateRemoteBoostBus(st.ctx, scalar);
+                            getOrCreateMasterListenBus(st.ctx, scalar);
+                        }
+                        if (st.perElGain && st.perElGain.gain) {
+                            st.perElGain.gain.setTargetAtTime(elVol, (st.ctx && st.ctx.currentTime) || 0, 0.010);
                         }
                         if (!el.muted) {
                             el.__landerMutedByBooster = true;
                             el.muted = true;
                         }
+                        window.__landerRemoteRoutedToMasterBus = true;
                     } catch (_) {}
                 }
             }
+
+            // Mirror Discord per-user <audio>.volume changes into perElGain when routed through Master Listening Bus
+            try {
+                if (origMediaVolDesc && origMediaVolDesc.set && origMediaVolDesc.get && !HTMLMediaElement.prototype.__landerVolHooked) {
+                    HTMLMediaElement.prototype.__landerVolHooked = true;
+                    Object.defineProperty(HTMLMediaElement.prototype, "volume", {
+                        configurable: true,
+                        get() {
+                            return origMediaVolDesc.get.call(this);
+                        },
+                        set(val) {
+                            const num = Number(val);
+                            const clamped = Number.isFinite(num) ? Math.max(0.0, Math.min(1.0, num)) : 1.0;
+                            if (!this.__landerSettingInternalVol) {
+                                this.__landerDiscordVol = clamped;
+                                const st = this.__landerBoostState;
+                                if (st && st.perElGain && st.perElGain.gain) {
+                                    try {
+                                        st.perElGain.gain.setTargetAtTime(clamped, (st.ctx && st.ctx.currentTime) || 0, 0.010);
+                                    } catch (_) {
+                                        try { st.perElGain.gain.value = clamped; } catch (__) {}
+                                    }
+                                }
+                            }
+                            return origMediaVolDesc.set.call(this, clamped);
+                        }
+                    });
+                }
+            } catch (_) {}
 
             try {
                 const srcObjDesc = typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype
@@ -1831,6 +2022,9 @@ enum DesktopIdentityScripts {
                             try {
                                 if (this && this.tagName === "AUDIO" && !this.__yexOwn && !this.__landerBoostAnchor) {
                                     if (val && typeof val.getAudioTracks === "function" && !val.__landerIsLocalMic) {
+                                        if (typeof this.__landerDiscordVol !== "number") {
+                                            this.__landerDiscordVol = readRealElementVolume(this);
+                                        }
                                         trackedRemoteAudioEls.add(this);
                                         const selfEl = this;
                                         const aTracks = val.getAudioTracks();
@@ -1861,6 +2055,22 @@ enum DesktopIdentityScripts {
                     });
                 }
             } catch (_) {}
+
+            window.__landerSetSelfMonitorActive = function (active) {
+                const next = Boolean(active);
+                const changed = (selfMonitorSharedActive !== next);
+                selfMonitorSharedActive = next;
+                const liveCount = countLiveTrackedRemoteAudioEls();
+                if (liveCount > MAX_WEBAUDIO_REMOTE_BOOST_STREAMS) {
+                    bypassAllRemoteWebAudioBoost();
+                    return;
+                }
+                if (changed || next) {
+                    for (const el of Array.from(trackedRemoteAudioEls)) {
+                        syncRemoteAudioElement(el);
+                    }
+                }
+            };
 
             window.__landerSetRemoteVoiceBoost = function (percent) {
                 const clamped = Number.isFinite(Number(percent)) ? Math.max(50.0, Math.min(300.0, Number(percent))) : 100.0;

@@ -805,7 +805,7 @@ this.update();
 }
 },
 _isProtectedMasterNode:function(n){
-  return !n||n===this._persistentMicSrc||n===this._masterDest||n===this._masterOutBus||n===this._masterSelfMonDC||n===this._masterSelfMonOpusCeil||n===this._masterSelfMonTxGate||n===this._masterSelfMonListenerCal||n===this._masterSelfMon||n===this._masterSelfMonFinalClamp||n===this._masterSelfMonDest||n===this._masterSelfMonFb||n===this._masterAnchor||n===this._masterProbe;
+  return !n||n===this._persistentMicSrc||n===this._masterDest||n===this._masterOutBus||n===this._masterSelfMonDC||n===this._masterSelfMonAntiAlias||n===this._masterSelfMonOpusCeil||n===this._masterSelfMonTxGate||n===this._masterSelfMonListenerCal||n===this._masterSelfMon||n===this._masterSelfMonFinalClamp||n===this._masterSelfMonDest||n===this._masterSelfMonFb||n===this._masterAnchor||n===this._masterProbe;
 },
 _acquireInputSource:function(ctx,stream){
   if(stream&&stream.__landerIsNativeMicStream&&typeof window.__landerCreateNativeMicNode==='function'){
@@ -1160,17 +1160,29 @@ _ensureMasterDest:function(ctx){
   //    Matches WebKit WebRTC Float32->Int16 ceiling bit-for-bit so loudtest NEVER lies & CoreAudio DAC NEVER whistles.
   // 3) selfMonListenerCal: exact 1:1 volume match against Discord Web incoming VC rivals (1.0 * outVol * remoteBoost).
   // 4) selfMonFinalClamp: transparent [-0.995, +0.995] post-slider guard so even at selfMonitorVol=2.0, CoreAudio NEVER overloads.
+  // v11.1 PRO 1:1 SHARED MASTER LISTENING BUS SELF-MONITOR (ZERO LIMITER ON OUTBOUND TX `dest` / RUST LIBOPUS!):
+  // 1) selfMonDC (20Hz HPF) + selfMonAntiAlias (17.5kHz LPF): strips DC offset and ultrasonic foldback BEFORE shaping.
+  // 2) selfMonOpusCeil (8192-pt, oversample='4x', 1:1 linear <=0.94, micro-knee to 0.992): matches real WebRTC Opus
+  //    0 dBFS density with ZERO aliasing whine/screech.
+  // 3) selfMonFb routes directly into window.__landerGetMasterListenBus(ctx).sum so You + VC Rivals share ONE linear
+  //    lookahead peak guard + 4x -0.82 dBFS ceiling (ZERO CoreAudio intermodulation / ZERO "Effector" sound!).
   var selfMonDC=st2(ctx.createBiquadFilter());
   selfMonDC.type='highpass';selfMonDC.frequency.value=20;selfMonDC.Q.value=0.707;
+  var selfMonAntiAlias=st2(ctx.createBiquadFilter());
+  selfMonAntiAlias.type='lowpass';selfMonAntiAlias.frequency.value=17500;selfMonAntiAlias.Q.value=0.707;
   var selfMonOpusCeil=st2(ctx.createWaveShaper());
   try{
-    var ocLen=4096,ocCurve=new Float32Array(ocLen);
+    var ocLen=8192,ocCurve=new Float32Array(ocLen),ocKnee=0.94,ocCeil=0.992,ocHead=ocCeil-ocKnee;
     for(var oci=0;oci<ocLen;oci++){
-      var ox=(oci*2)/(ocLen-1)-1;
-      ocCurve[oci]=ox>0.995?0.995:(ox<-0.995?-0.995:ox);
+      var ox=(oci*2)/(ocLen-1)-1,oax=Math.abs(ox);
+      if(oax<=ocKnee){ocCurve[oci]=ox;}
+      else{
+        var oy=ocKnee+ocHead*Math.tanh((oax-ocKnee)/ocHead);
+        ocCurve[oci]=ox<0?-Math.min(ocCeil,oy):Math.min(ocCeil,oy);
+      }
     }
     selfMonOpusCeil.curve=ocCurve;
-    selfMonOpusCeil.oversample='none';
+    selfMonOpusCeil.oversample='4x';
   }catch(_){}
   var selfMonTxGate=st2(ctx.createGain());selfMonTxGate.gain.value=this._isSelfMonitorTxOpen()?1.0:0.0;
   var initOutVol=(typeof window.__landerDiscordOutputVol==='number'&&isFinite(window.__landerDiscordOutputVol))?Math.max(0,Math.min(2.0,window.__landerDiscordOutputVol)):1.0;
@@ -1180,13 +1192,17 @@ _ensureMasterDest:function(ctx){
   var selfMon=st2(ctx.createGain());selfMon.gain.value=P.selfMonitor?Math.max(0,Math.min(2,Number(P.selfMonitorVol!==undefined?P.selfMonitorVol:1))):0;
   var selfMonFinalClamp=st2(ctx.createWaveShaper());
   try{
-    var fcLen=2048,fcCurve=new Float32Array(fcLen);
+    var fcLen=8192,fcCurve=new Float32Array(fcLen),fcKnee=0.84,fcCeil=0.91,fcHead=fcCeil-fcKnee;
     for(var fci=0;fci<fcLen;fci++){
-      var fx=(fci*2)/(fcLen-1)-1;
-      fcCurve[fci]=fx>0.995?0.995:(fx<-0.995?-0.995:fx);
+      var fx=(fci*2)/(fcLen-1)-1,fax=Math.abs(fx);
+      if(fax<=fcKnee){fcCurve[fci]=fx;}
+      else{
+        var fy=fcKnee+fcHead*Math.tanh((fax-fcKnee)/fcHead);
+        fcCurve[fci]=fx<0?-Math.min(fcCeil,fy):Math.min(fcCeil,fy);
+      }
     }
     selfMonFinalClamp.curve=fcCurve;
-    selfMonFinalClamp.oversample='none';
+    selfMonFinalClamp.oversample='4x';
   }catch(_){}
   var selfMonDest=st2(ctx.createMediaStreamDestination());
   var selfMonFb=st2(ctx.createGain());selfMonFb.gain.value=P.selfMonitor?1:0;
@@ -1194,13 +1210,22 @@ _ensureMasterDest:function(ctx){
   var probe=ctx.createAnalyser();probe.fftSize=256;
   bus.connect(dest);
   bus.connect(selfMonDC);
-  selfMonDC.connect(selfMonOpusCeil);
+  selfMonDC.connect(selfMonAntiAlias);
+  selfMonAntiAlias.connect(selfMonOpusCeil);
   selfMonOpusCeil.connect(selfMonTxGate);
   selfMonTxGate.connect(selfMonListenerCal);
   selfMonListenerCal.connect(selfMon);
-  selfMon.connect(selfMonFinalClamp);
-  selfMonFinalClamp.connect(selfMonFb);
-  selfMonFb.connect(ctx.destination);
+  var _sharedMasterBus=(typeof window.__landerGetMasterListenBus==='function')?window.__landerGetMasterListenBus(ctx):null;
+  if(_sharedMasterBus&&_sharedMasterBus.sum){
+    selfMon.connect(selfMonFb);
+    selfMonFb.connect(_sharedMasterBus.sum);
+    this._masterSelfMonSharedBus=_sharedMasterBus;
+  }else{
+    selfMon.connect(selfMonFinalClamp);
+    selfMonFinalClamp.connect(selfMonFb);
+    selfMonFb.connect(ctx.destination);
+    this._masterSelfMonSharedBus=null;
+  }
   bus.connect(anchor);
   anchor.connect(ctx.destination);
   bus.connect(probe);
@@ -1348,6 +1373,7 @@ _ensureMasterDest:function(ctx){
   this._masterOutBus=bus;
   this._masterDest=dest;
   this._masterSelfMonDC=selfMonDC;
+  this._masterSelfMonAntiAlias=selfMonAntiAlias;
   this._masterSelfMonOpusCeil=selfMonOpusCeil;
   this._masterSelfMonTxGate=selfMonTxGate;
   this._masterSelfMonListenerCal=selfMonListenerCal;
@@ -1392,6 +1418,21 @@ _syncSelfMonitor:function(){
     }
     var t0=(ctx&&ctx.currentTime)||0;
     var txOpen=on?this._isSelfMonitorTxOpen():false;
+    if(typeof window.__landerSetSelfMonitorActive==='function'){
+      try{window.__landerSetSelfMonitorActive(Boolean(on&&txOpen));}catch(_){}
+    }
+    if(ctx&&this._masterSelfMon&&this._masterSelfMonFb&&typeof window.__landerGetMasterListenBus==='function'){
+      try{
+        var curBus=window.__landerGetMasterListenBus(ctx);
+        if(curBus&&curBus.sum&&this._masterSelfMonSharedBus!==curBus){
+          try{this._masterSelfMon.disconnect();}catch(_){}
+          try{this._masterSelfMonFb.disconnect();}catch(_){}
+          this._masterSelfMon.connect(this._masterSelfMonFb);
+          this._masterSelfMonFb.connect(curBus.sum);
+          this._masterSelfMonSharedBus=curBus;
+        }
+      }catch(_){}
+    }
     if(this._masterSelfMonTxGate&&this._masterSelfMonTxGate.gain){
       var gateVal=txOpen?1.0:0.0;
       try{
@@ -1403,7 +1444,8 @@ _syncSelfMonitor:function(){
       var outVol=(typeof window.__landerDiscordOutputVol==='number'&&isFinite(window.__landerDiscordOutputVol))?Math.max(0,Math.min(2.0,window.__landerDiscordOutputVol)):1.0;
       var remScale=(typeof window.__landerRemoteVoiceBoostPct==='number'&&isFinite(window.__landerRemoteVoiceBoostPct))?Math.max(0.5,Math.min(2.0,window.__landerRemoteVoiceBoostPct/100.0)):1.0;
       var refScale=(p.opusHeadroom18===true)?0.125:1.0;
-      var calGain=refScale*outVol*remScale;
+      var busSafeScale=(window.__landerRemoteRoutedToMasterBus===false)?0.78:1.0;
+      var calGain=refScale*outVol*remScale*busSafeScale;
       try{
         this._masterSelfMonListenerCal.gain.cancelScheduledValues(t0);
         this._masterSelfMonListenerCal.gain.setTargetAtTime(calGain,t0,0.012);

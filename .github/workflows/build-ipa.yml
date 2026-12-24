@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v11.0 Pro — Lander Guard Anti-Crack · Keys HWID · Kill Switch · Hook AES-256-GCM en RAM)
+name: Build Discord PC by lander IPA (iOS v11.1 Pro — Lander Guard Anti-Crack · Keys HWID · Kill Switch · Hook AES-256-GCM en RAM)
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v11.0 Pro — Lander Guard Ed25519 + HWID Lock + Kill Switch + Hook AES-256-GCM Solo RAM)
+    name: Compilar DiscordPC-Lander.ipa (v11.1 Pro — Lander Guard Ed25519 + HWID Lock + Kill Switch + Hook AES-256-GCM Solo RAM)
     runs-on: macos-26-intel
 
     steps:
@@ -86,7 +86,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v11.0 Pro)
+      - name: Generar proyecto DiscordPC.xcodeproj (v11.1 Pro)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -102,7 +102,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v11.0 Pro — Lander Guard Ed25519 + HWID Lock + Kill Switch + Hook AES-256-GCM Solo RAM)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v11.1 Pro — Lander Guard Ed25519 + HWID Lock + Kill Switch + Hook AES-256-GCM Solo RAM)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -128,15 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v11.0 Pro — Autoescucha 1:1 Real para Loudtest Sin Pitido + >0 dBFS Sin Limitador en TX + Hook Anti-Reinicio: 1) Autoescucha 100% transparente y fiel a tus rivales en VC: sin compresor, sin filtro pasa-bajos ni curva tanh falsa — solo corte DC 20 Hz + techo duro lineal exacto WebRTC ±0.995 (0 dBFS) + escala 1:1 emparejada con el volumen real de Discord y boost remoto; 2) Cero pitido digital en CoreAudio incluso con slider al 200% y saturación extrema, manteniendo tu salida TX y medidor >0 dBFS 100% sin limitadores; 3) NUEVO Sistema de Actualizaciones en Caliente (OTA) sin reinstalar el IPA: descarga y aplica actualizaciones de lander_hook.js y parches JS/CSS directo desde GitHub (discord-pc-lander-ota) o importando un .js desde Archivos de iOS, con verificación CryptoKit SHA-256, aviso de IPA nativa nueva y auto-rollback anti-fallos; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v11.1 Pro — Autoescucha 1:1 Bus Maestro Anti-Intermodulación + Lander Guard Anti-Crack: 1) Bus Maestro de Escucha Compartido 1:1 en Float32 para tu Autoescucha y los rivales de VC con limitador lookahead lineal compartido (-1.2 dBFS) + techo 4x oversampled (-0.82 dBFS) y filtro anti-aliasing 17.5 kHz: elimina al 100% el chillido metálico y el efecto tipo Effector/ring-mod al saturar 2 o más personas a la vez, conservando tu balance real 1:1 en loudtest; 2) Cero limitador y cero filtro en tu salida TX WebRTC y libopus Float32 >0 dBFS; 3) Lander Guard Anti-Crack (Ed25519 + HWID Keychain + Kill Switch + Hook AES-256-GCM solo en RAM); tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v11.0 Pro (Lander Guard Anti-Crack · Keys HWID · Kill Switch · Hook AES-256-GCM en RAM)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v11.1 Pro (Lander Guard Anti-Crack · Keys HWID · Kill Switch · Hook AES-256-GCM en RAM)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v11.0 Pro (Lander Guard Anti-Crack · Keys HWID · Kill Switch · Hook AES-256-GCM en RAM)" \
+              --title "Discord PC by lander v11.1 Pro (Lander Guard Anti-Crack · Keys HWID · Kill Switch · Hook AES-256-GCM en RAM)" \
               --notes "$RELEASE_NOTES"
           fi
 
