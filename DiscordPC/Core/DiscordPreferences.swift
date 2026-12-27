@@ -15,6 +15,7 @@ extension Notification.Name {
     static let discordRemoteVoiceBoostDidChange = Notification.Name("DiscordPC.remoteVoiceBoostDidChange")
     static let discordHookScaleDidChange = Notification.Name("DiscordPC.hookScaleDidChange")
     static let discordThemeDidChange = Notification.Name("DiscordPC.themeDidChange")
+    static let discordKrispDidChange = Notification.Name("DiscordPC.krispDidChange")
 }
 
 enum DiscordBackgroundDisplayMode: String, CaseIterable, Identifiable {
@@ -744,6 +745,7 @@ final class DiscordPreferences: ObservableObject {
                 enabled: krispEnabled,
                 noiseGateDB: krispNoiseGateDB
             )
+            NotificationCenter.default.post(name: .discordKrispDidChange, object: nil)
         }
     }
 
@@ -759,6 +761,7 @@ final class DiscordPreferences: ObservableObject {
                 enabled: krispEnabled,
                 noiseGateDB: clamped
             )
+            NotificationCenter.default.post(name: .discordKrispDidChange, object: nil)
         }
     }
 

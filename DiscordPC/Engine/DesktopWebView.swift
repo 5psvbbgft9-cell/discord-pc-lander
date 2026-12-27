@@ -216,6 +216,14 @@ final class DesktopWebController: ObservableObject {
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    func pushKrispUpdate() {
+        let prefs = DiscordPreferences.shared
+        let en = prefs.krispEnabled ? "true" : "false"
+        let gate = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), prefs.krispNoiseGateDB)
+        let js = "if(window.__landerUpdateKrisp){window.__landerUpdateKrisp({enabled:\(en),noiseGateDB:\(gate)});}"
+        containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     func pushHookStreamModeUpdate() {
         let js = DesktopIdentityScripts.setHookStreamHiddenJS(hidden: true)
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
@@ -973,17 +981,13 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let screenShortPt = min(Double(viewWidth), Double(viewHeight))
         let screenAreaPt2 = screenLongPt * screenShortPt
 
-        // v10.24 TRUE UNCAPPED 1080p / 2K / 3K / 4K / 5K + ZERO-RESTART CONSTANT GPU SURFACE:
-        // Virtual monitor width ALWAYS honors the user's full chosen resolution up to 5K (5120px)
-        // while keeping WKWebView physical bounds CONSTANT so switching 1080p->3K or 4K->5K NEVER
-        // triggers double GPU tile allocation or iOS Jetsam restarts on 4 GB iPhones!
-        maxVirtualWidth = 5120.0
-        maxVirtualHeight = 3200.0
-        maxVirtualArea = 14_500_000.0
-
+        // v11.2 RAM-AWARE VIRTUAL AREA + CONSTANT GPU SURFACE (FLUID 60-120 FPS & ZERO JETSAM):
+        // Prevents 14.5M pt² 5K DOM/avatar explosion on 4-6 GB iPhones while keeping 1080p/2K/3K/4K crisp
+        // and holding physical WKWebView bounds constant so switching resolutions NEVER spikes VRAM!
         if ramGB <= 4.5 {
-            // 4 GB iPhones (iPhone 11/XR/12/SE): 1:1 screen surface (~371K pt² = ~6 MB), stepping down
-            // smoothly on 2K-4K or lowMemorySafeMode so GPU backing store NEVER hits iOS Jetsam!
+            maxVirtualWidth = 2560.0
+            maxVirtualHeight = 2000.0
+            maxVirtualArea = 3_400_000.0 * memFactor
             pureMaxWidth = max(920.0, screenLongPt)
             pureMaxHeight = max(540.0, screenShortPt)
             pureMaxArea = max(385_000.0, screenAreaPt2 + 2000.0) * memFactor
@@ -991,7 +995,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             maxPhysHeight = max(540.0, screenShortPt)
             maxPhysArea = max(385_000.0, screenAreaPt2 + 2000.0) * memFactor
         } else if ramGB <= 6.5 {
-            // 6 GB iPhones (iPhone 12/13/14 Pro, 15): crisp 1:1 Retina surface (~380K pt²)
+            maxVirtualWidth = 3440.0
+            maxVirtualHeight = 2200.0
+            maxVirtualArea = 5_400_000.0 * memFactor
             pureMaxWidth = 940.0
             pureMaxHeight = 580.0
             pureMaxArea = 380_000.0 * memFactor
@@ -999,7 +1005,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             maxPhysHeight = 580.0
             maxPhysArea = 380_000.0 * memFactor
         } else {
-            // 8 GB+ Pro iPhones (15 Pro / 16 / 17): crisp 1:1 Retina surface (~440K pt²)
+            maxVirtualWidth = 4096.0
+            maxVirtualHeight = 2560.0
+            maxVirtualArea = 8_500_000.0 * memFactor
             pureMaxWidth = 1000.0
             pureMaxHeight = 620.0
             pureMaxArea = 440_000.0 * memFactor
@@ -2491,6 +2499,7 @@ struct DesktopWebView: UIViewRepresentable {
             let nativeInputsJSON = DiscordVoiceModule.shared.availableInputDevicesJSON()
             webView.evaluateJavaScript("try{window.__landerNativeInputs=" + nativeInputsJSON + ";if(window.__landerRefreshNativeInputs)window.__landerRefreshNativeInputs();}catch(_){}", completionHandler: nil)
             controller.pushVoiceX10Update()
+            controller.pushKrispUpdate()
             controller.pushRemoteVoiceBoostUpdate()
             controller.pushHookVisibilityUpdate()
             controller.pushDesktopTitlebarUpdate()

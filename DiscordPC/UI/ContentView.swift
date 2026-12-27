@@ -235,6 +235,15 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .discordVoiceX10DidChange)) { _ in
             controller.pushVoiceX10Update()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .discordKrispDidChange)) { _ in
+            controller.pushKrispUpdate()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            if !isHookOverlayVisible && hasMountedHook {
+                hasMountedHook = false
+                stealthHookRectBox.globalRects = []
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .discordHookVisibilityDidChange)) { _ in
             if preferences.hookVisible {
                 hasMountedHook = true
@@ -808,7 +817,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v10.38")
+                    Text("Discord PC · v11.2")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }

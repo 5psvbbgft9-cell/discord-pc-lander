@@ -479,11 +479,13 @@ struct DiscordAnimatedGifView: UIViewRepresentable {
 struct DiscordBackgroundLayer: View {
     @ObservedObject var preferences: DiscordPreferences
     @ObservedObject var manager: DiscordBackgroundManager
+    @ObservedObject private var voiceModule = DiscordVoiceModule.shared
 
     var body: some View {
         let baseColor = Color(hexString: preferences.bgBaseHex)
         let tintColor = Color(hexString: preferences.bgTintHex)
         let accentColor = Color(hexString: preferences.bgAccentHex)
+        let pauseMediaForVC = preferences.bgVideoPaused || voiceModule.isCallActive
 
         GeometryReader { geo in
             ZStack(alignment: .top) {
@@ -496,10 +498,16 @@ struct DiscordBackgroundLayer: View {
                                 url: videoURL,
                                 fitMode: preferences.bgFitMode,
                                 speed: preferences.bgVideoSpeed,
-                                isPaused: preferences.bgVideoPaused
+                                isPaused: pauseMediaForVC
                             )
                         } else if let gifURL = manager.animatedGifURL, preferences.bgDisplayMode != .ambient {
-                            DiscordAnimatedGifView(url: gifURL, fitMode: preferences.bgFitMode)
+                            if pauseMediaForVC, let firstFrame = manager.loadedImage {
+                                Image(uiImage: firstFrame)
+                                    .resizable()
+                                    .aspectRatio(contentMode: preferences.bgFitMode == .contain ? .fit : .fill)
+                            } else {
+                                DiscordAnimatedGifView(url: gifURL, fitMode: preferences.bgFitMode)
+                            }
                         } else if let img = manager.loadedImage, preferences.bgDisplayMode != .ambient {
                             Image(uiImage: img)
                                 .resizable()

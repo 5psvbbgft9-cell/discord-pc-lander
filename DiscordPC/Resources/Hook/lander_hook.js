@@ -862,9 +862,10 @@ if(Array.isArray(this._fastBusNodes)){
     if(this._isProtectedMasterNode(n))return;
     try{if(n.disconnect)n.disconnect();}catch(_){}
   }.bind(this));
-  if(this._panRack&&Array.isArray(this._panRack.nodes)){this._panRack.nodes.forEach(function(n){try{if(n&&n.disconnect)n.disconnect();}catch(_){}});this._panRack=null;}
-    this._fastBusNodes=[];
+  this._fastBusNodes=[];
 }
+if(this._panRack&&Array.isArray(this._panRack.nodes)){this._panRack.nodes.forEach(function(n){try{if(n&&n.disconnect)n.disconnect();}catch(_){}});this._panRack=null;}
+if(this._fullReverb&&Array.isArray(this._fullReverb.nodes)){this._fullReverb.nodes.forEach(function(n){try{if(n&&n.disconnect)n.disconnect();}catch(_){}});this._fullReverb=null;}
 [this.micPitchNode,this.autoTuneNode,this.hardClipperNode,this.micGateNode,this.discordInputVolGain].forEach(function(n){if(n){try{n.disconnect();}catch(e){}try{if(n.port&&n.port.close)n.port.close();}catch(e){}}});
 // v10.12 PERSISTENT MASTER STREAM: NEVER kill _masterDest / processedStream during Fast-Bus <-> Full-DSP upgrades!
 // Stopping the track mid-VC caused Discord WebRTC senders to drop effects while selfMonitor heard them!
@@ -1160,19 +1161,20 @@ _ensureMasterDest:function(ctx){
   //    Matches WebKit WebRTC Float32->Int16 ceiling bit-for-bit so loudtest NEVER lies & CoreAudio DAC NEVER whistles.
   // 3) selfMonListenerCal: exact 1:1 volume match against Discord Web incoming VC rivals (1.0 * outVol * remoteBoost).
   // 4) selfMonFinalClamp: transparent [-0.995, +0.995] post-slider guard so even at selfMonitorVol=2.0, CoreAudio NEVER overloads.
-  // v11.1 PRO 1:1 SHARED MASTER LISTENING BUS SELF-MONITOR (ZERO LIMITER ON OUTBOUND TX `dest` / RUST LIBOPUS!):
-  // 1) selfMonDC (20Hz HPF) + selfMonAntiAlias (17.5kHz LPF): strips DC offset and ultrasonic foldback BEFORE shaping.
-  // 2) selfMonOpusCeil (8192-pt, oversample='4x', 1:1 linear <=0.94, micro-knee to 0.992): matches real WebRTC Opus
-  //    0 dBFS density with ZERO aliasing whine/screech.
-  // 3) selfMonFb routes directly into window.__landerGetMasterListenBus(ctx).sum so You + VC Rivals share ONE linear
-  //    lookahead peak guard + 4x -0.82 dBFS ceiling (ZERO CoreAudio intermodulation / ZERO "Effector" sound!).
+  // v11.2 PRO — EXACT 1:1 MULTI-IDENTICAL SELF-MONITOR (ZERO PUMPING, ZERO CHOPPING, ZERO PITIDO):
+  // - Rivals stay 100% native in WebKit/CoreAudio; your self-monitor runs independently into ctx.destination
+  //   so CoreAudio sums You + Rivals identically to a 3rd-party multi in the VC (zero 20:1 compressor chopping!).
+  // - Signal chain: bus -> selfMonDC (20Hz HPF) -> selfMonAntiAlias (18kHz LPF) -> selfMonOpusCeil (4096-pt,
+  //   oversample='2x', 1:1 linear <=0.95, tight wall to 0.992 matching exact WebRTC 0 dBFS TX) -> selfMonTxGate
+  //   (exact Discord op:4/op:5 gate) -> selfMonListenerCal (exact 1.0 * outVol * remScale) -> selfMon ->
+  //   selfMonFinalClamp (±0.992, oversample='none') -> selfMonFb -> ctx.destination.
   var selfMonDC=st2(ctx.createBiquadFilter());
   selfMonDC.type='highpass';selfMonDC.frequency.value=20;selfMonDC.Q.value=0.707;
   var selfMonAntiAlias=st2(ctx.createBiquadFilter());
-  selfMonAntiAlias.type='lowpass';selfMonAntiAlias.frequency.value=17500;selfMonAntiAlias.Q.value=0.707;
+  selfMonAntiAlias.type='lowpass';selfMonAntiAlias.frequency.value=18000;selfMonAntiAlias.Q.value=0.707;
   var selfMonOpusCeil=st2(ctx.createWaveShaper());
   try{
-    var ocLen=8192,ocCurve=new Float32Array(ocLen),ocKnee=0.94,ocCeil=0.992,ocHead=ocCeil-ocKnee;
+    var ocLen=4096,ocCurve=new Float32Array(ocLen),ocKnee=0.95,ocCeil=0.992,ocHead=ocCeil-ocKnee;
     for(var oci=0;oci<ocLen;oci++){
       var ox=(oci*2)/(ocLen-1)-1,oax=Math.abs(ox);
       if(oax<=ocKnee){ocCurve[oci]=ox;}
@@ -1182,7 +1184,7 @@ _ensureMasterDest:function(ctx){
       }
     }
     selfMonOpusCeil.curve=ocCurve;
-    selfMonOpusCeil.oversample='4x';
+    selfMonOpusCeil.oversample='2x';
   }catch(_){}
   var selfMonTxGate=st2(ctx.createGain());selfMonTxGate.gain.value=this._isSelfMonitorTxOpen()?1.0:0.0;
   var initOutVol=(typeof window.__landerDiscordOutputVol==='number'&&isFinite(window.__landerDiscordOutputVol))?Math.max(0,Math.min(2.0,window.__landerDiscordOutputVol)):1.0;
@@ -1192,7 +1194,7 @@ _ensureMasterDest:function(ctx){
   var selfMon=st2(ctx.createGain());selfMon.gain.value=P.selfMonitor?Math.max(0,Math.min(2,Number(P.selfMonitorVol!==undefined?P.selfMonitorVol:1))):0;
   var selfMonFinalClamp=st2(ctx.createWaveShaper());
   try{
-    var fcLen=8192,fcCurve=new Float32Array(fcLen),fcKnee=0.84,fcCeil=0.91,fcHead=fcCeil-fcKnee;
+    var fcLen=2048,fcCurve=new Float32Array(fcLen),fcKnee=0.95,fcCeil=0.992,fcHead=fcCeil-fcKnee;
     for(var fci=0;fci<fcLen;fci++){
       var fx=(fci*2)/(fcLen-1)-1,fax=Math.abs(fx);
       if(fax<=fcKnee){fcCurve[fci]=fx;}
@@ -1202,7 +1204,7 @@ _ensureMasterDest:function(ctx){
       }
     }
     selfMonFinalClamp.curve=fcCurve;
-    selfMonFinalClamp.oversample='4x';
+    selfMonFinalClamp.oversample='none';
   }catch(_){}
   var selfMonDest=st2(ctx.createMediaStreamDestination());
   var selfMonFb=st2(ctx.createGain());selfMonFb.gain.value=P.selfMonitor?1:0;
@@ -1215,17 +1217,10 @@ _ensureMasterDest:function(ctx){
   selfMonOpusCeil.connect(selfMonTxGate);
   selfMonTxGate.connect(selfMonListenerCal);
   selfMonListenerCal.connect(selfMon);
-  var _sharedMasterBus=(typeof window.__landerGetMasterListenBus==='function')?window.__landerGetMasterListenBus(ctx):null;
-  if(_sharedMasterBus&&_sharedMasterBus.sum){
-    selfMon.connect(selfMonFb);
-    selfMonFb.connect(_sharedMasterBus.sum);
-    this._masterSelfMonSharedBus=_sharedMasterBus;
-  }else{
-    selfMon.connect(selfMonFinalClamp);
-    selfMonFinalClamp.connect(selfMonFb);
-    selfMonFb.connect(ctx.destination);
-    this._masterSelfMonSharedBus=null;
-  }
+  selfMon.connect(selfMonFinalClamp);
+  selfMonFinalClamp.connect(selfMonFb);
+  selfMonFb.connect(ctx.destination);
+  this._masterSelfMonSharedBus=null;
   bus.connect(anchor);
   anchor.connect(ctx.destination);
   bus.connect(probe);
@@ -1301,18 +1296,13 @@ _ensureMasterDest:function(ctx){
               var inDb = pk > 0.00001 ? Math.max(-80, Math.min(30, 20 * Math.log10(pk))) : -80;
               window.__landerShakazTapStats.peakF32 = pk;
               window.__landerShakazTapStats.peakDb = inDb;
-              // v10.36 ANTI-PITIDO & LOW-RAM IPC DIET:
-              // Never run 50Hz Base64 loopback PCM playback (caused local-only saturation whistle + Jetsam GC churn).
-              // Throttle Rust libopus verification to ~8 Hz while active (and 2 Hz while silent) -> 85% less XPC!
-              if(pk < 0.0003){
-                silentFrames++;
+              // v11.2 ZERO-WASTE IPC: 0 Hz while silent or hidden; ~3 Hz while speaking for honest Rust decPeakDb
+              if(pk < 0.0005 || document.hidden){
                 activeFrameDiv = 0;
-                if(silentFrames > 6 && (silentFrames % 25) !== 0) return;
-              } else {
-                silentFrames = 0;
-                activeFrameDiv++;
-                if(activeFrameDiv > 2 && (activeFrameDiv % 6) !== 0) return;
+                return;
               }
+              activeFrameDiv++;
+              if(activeFrameDiv > 1 && (activeFrameDiv % 16) !== 0) return;
               if(inFlight >= 1) return;
               if(!window.__landerShakazOpusInjector) return;
               inFlight++;
@@ -1421,18 +1411,6 @@ _syncSelfMonitor:function(){
     if(typeof window.__landerSetSelfMonitorActive==='function'){
       try{window.__landerSetSelfMonitorActive(Boolean(on&&txOpen));}catch(_){}
     }
-    if(ctx&&this._masterSelfMon&&this._masterSelfMonFb&&typeof window.__landerGetMasterListenBus==='function'){
-      try{
-        var curBus=window.__landerGetMasterListenBus(ctx);
-        if(curBus&&curBus.sum&&this._masterSelfMonSharedBus!==curBus){
-          try{this._masterSelfMon.disconnect();}catch(_){}
-          try{this._masterSelfMonFb.disconnect();}catch(_){}
-          this._masterSelfMon.connect(this._masterSelfMonFb);
-          this._masterSelfMonFb.connect(curBus.sum);
-          this._masterSelfMonSharedBus=curBus;
-        }
-      }catch(_){}
-    }
     if(this._masterSelfMonTxGate&&this._masterSelfMonTxGate.gain){
       var gateVal=txOpen?1.0:0.0;
       try{
@@ -1444,8 +1422,8 @@ _syncSelfMonitor:function(){
       var outVol=(typeof window.__landerDiscordOutputVol==='number'&&isFinite(window.__landerDiscordOutputVol))?Math.max(0,Math.min(2.0,window.__landerDiscordOutputVol)):1.0;
       var remScale=(typeof window.__landerRemoteVoiceBoostPct==='number'&&isFinite(window.__landerRemoteVoiceBoostPct))?Math.max(0.5,Math.min(2.0,window.__landerRemoteVoiceBoostPct/100.0)):1.0;
       var refScale=(p.opusHeadroom18===true)?0.125:1.0;
-      var busSafeScale=(window.__landerRemoteRoutedToMasterBus===false)?0.78:1.0;
-      var calGain=refScale*outVol*remScale*busSafeScale;
+      // Exact 1:1 match against Discord Web incoming rival <audio> (NO 0.78 drop!)
+      var calGain=refScale*outVol*remScale;
       try{
         this._masterSelfMonListenerCal.gain.cancelScheduledValues(t0);
         this._masterSelfMonListenerCal.gain.setTargetAtTime(calGain,t0,0.012);
@@ -1705,6 +1683,8 @@ _needsFullDSP:function(){
   return false;
 },
 _createFastReverb:function(ctx){
+  // v11.2 CLEAN STUDIO SCHROEDER/FREEVERB (0% SELF-CLIPPING AT 0 dB, SATURATES ONLY WHEN YOU PUSH dB/DRIVE!):
+  // 4 prime damped comb lines/ch + 2 cascaded allpass diffusers + feedback-compensated sqrt(1 - fb^2) tap scaling.
   var st2=function(n){try{n.channelCount=2;n.channelCountMode='explicit';n.channelInterpretation='speakers';}catch(_){}return n;};
   var input=st2(ctx.createGain());input.gain.value=1.0;
   var output=st2(ctx.createGain());output.gain.value=1.0;
@@ -1712,9 +1692,11 @@ _createFastReverb:function(ctx){
   var wet=st2(ctx.createGain());wet.gain.value=0.0;
   input.connect(dry);dry.connect(output);
 
-  var preDelay=st2(ctx.createDelay(0.12));preDelay.delayTime.value=0.018;
-  var hp=st2(ctx.createBiquadFilter());hp.type='highpass';hp.frequency.value=180;hp.Q.value=0.7;
-  var damp=st2(ctx.createBiquadFilter());damp.type='lowpass';damp.frequency.value=4400;damp.Q.value=0.7;
+  var preDelay=st2(ctx.createDelay(0.12));preDelay.delayTime.value=0.016;
+  var hp=st2(ctx.createBiquadFilter());hp.type='highpass';hp.frequency.value=220;hp.Q.value=0.707;
+  var ap1=st2(ctx.createBiquadFilter());ap1.type='allpass';ap1.frequency.value=1150;ap1.Q.value=0.707;
+  var ap2=st2(ctx.createBiquadFilter());ap2.type='allpass';ap2.frequency.value=2750;ap2.Q.value=0.707;
+  var damp=st2(ctx.createBiquadFilter());damp.type='lowpass';damp.frequency.value=5400;damp.Q.value=0.707;
   var wetSend=st2(ctx.createGain());wetSend.gain.value=0.0;
   input.connect(wetSend);wetSend.connect(hp);hp.connect(preDelay);
 
@@ -1722,25 +1704,29 @@ _createFastReverb:function(ctx){
   var timesR=[0.0313,0.0389,0.0427,0.0461];
   var merger=ctx.createChannelMerger(2);
   var fbGains=[];
-  var nodes=[input,output,dry,wet,preDelay,hp,damp,wetSend,merger];
+  var outTaps=[];
+  var nodes=[input,output,dry,wet,preDelay,hp,ap1,ap2,damp,wetSend,merger];
   for(var i=0;i<4;i++){
+    var signL=(i%2===0?1:-1);
     var dL=ctx.createDelay(0.2);dL.delayTime.value=timesL[i];
     var fL=ctx.createGain();fL.gain.value=0.0;
-    var lpL=ctx.createBiquadFilter();lpL.type='lowpass';lpL.frequency.value=4800-i*450;
-    var gL=ctx.createGain();gL.gain.value=(i%2===0?0.34:-0.32);
+    var lpL=ctx.createBiquadFilter();lpL.type='lowpass';lpL.frequency.value=5200-i*480;
+    var gL=ctx.createGain();gL.gain.value=signL*0.18;
     preDelay.connect(dL);dL.connect(lpL);lpL.connect(fL);fL.connect(dL);lpL.connect(gL);gL.connect(merger,0,0);
 
+    var signR=(i%2===0?-1:1);
     var dR=ctx.createDelay(0.2);dR.delayTime.value=timesR[i];
     var fR=ctx.createGain();fR.gain.value=0.0;
-    var lpR=ctx.createBiquadFilter();lpR.type='lowpass';lpR.frequency.value=4600-i*420;
-    var gR=ctx.createGain();gR.gain.value=(i%2===0?-0.32:0.34);
+    var lpR=ctx.createBiquadFilter();lpR.type='lowpass';lpR.frequency.value=5000-i*450;
+    var gR=ctx.createGain();gR.gain.value=signR*0.18;
     preDelay.connect(dR);dR.connect(lpR);lpR.connect(fR);fR.connect(dR);lpR.connect(gR);gR.connect(merger,0,1);
 
     fbGains.push(fL,fR);
+    outTaps.push({g:gL,s:signL},{g:gR,s:signR});
     nodes.push(dL,fL,lpL,gL,dR,fR,lpR,gR);
   }
-  merger.connect(damp);damp.connect(wet);wet.connect(output);
-  return {in:input,out:output,dry:dry,wet:wet,wetSend:wetSend,fbGains:fbGains,damp:damp,nodes:nodes};
+  merger.connect(ap1);ap1.connect(ap2);ap2.connect(damp);damp.connect(wet);wet.connect(output);
+  return {in:input,out:output,dry:dry,wet:wet,wetSend:wetSend,fbGains:fbGains,outTaps:outTaps,damp:damp,nodes:nodes};
 },
 _applyFastReverb:function(rvb,ctx,p){
   if(!rvb||!ctx)return;
@@ -1749,14 +1735,22 @@ _applyFastReverb:function(rvb,ctx,p){
   if(on){
     var dc=Math.max(0.2,Math.min(4.0,Number(p.micReverbDecay!==undefined?p.micReverbDecay:1.1)||1.1));
     var vol=Math.max(0,Math.min(5,Number(p.micReverbVol!==undefined?p.micReverbVol:0.75)));
-    var fb=Math.min(0.83,0.34+dc*0.125);
-    var wetG=Math.min(1.6,vol*0.72);
-    var dryG=Math.max(0.75,1.0-vol*0.06);
+    // Exact RMS feedback energy compensation: prevents comb resonance peaks from EVER clipping at 0 dB!
+    var fb=Math.min(0.78,0.26+dc*0.125);
+    var normTap=0.22*Math.sqrt(Math.max(0.16,1.0-fb*fb));
+    var wetG=Math.min(0.95,vol*0.36);
+    var dryG=Math.max(0.84,1.0-vol*0.05);
     try{rvb.wetSend.gain.cancelScheduledValues(t0);rvb.wetSend.gain.setTargetAtTime(1.0,t0,0.015);}catch(_){rvb.wetSend.gain.value=1.0;}
     try{rvb.dry.gain.cancelScheduledValues(t0);rvb.dry.gain.setTargetAtTime(dryG,t0,0.015);}catch(_){rvb.dry.gain.value=dryG;}
     try{rvb.wet.gain.cancelScheduledValues(t0);rvb.wet.gain.setTargetAtTime(wetG,t0,0.02);}catch(_){rvb.wet.gain.value=wetG;}
     for(var i=0;i<rvb.fbGains.length;i++){
       try{rvb.fbGains[i].gain.cancelScheduledValues(t0);rvb.fbGains[i].gain.setTargetAtTime(fb,t0,0.025);}catch(_){rvb.fbGains[i].gain.value=fb;}
+    }
+    if(Array.isArray(rvb.outTaps)){
+      for(var k=0;k<rvb.outTaps.length;k++){
+        var tv=rvb.outTaps[k].s*normTap;
+        try{rvb.outTaps[k].g.gain.cancelScheduledValues(t0);rvb.outTaps[k].g.gain.setTargetAtTime(tv,t0,0.02);}catch(_){rvb.outTaps[k].g.gain.value=tv;}
+      }
     }
   }else{
     try{rvb.wetSend.gain.cancelScheduledValues(t0);rvb.wetSend.gain.setTargetAtTime(0.0,t0,0.012);}catch(_){rvb.wetSend.gain.value=0.0;}
@@ -2055,13 +2049,14 @@ build:function(stream,forceFull){
       :((typeof window.__landerDiscordInputVol==='number'&&isFinite(window.__landerDiscordInputVol))?window.__landerDiscordInputVol:1.0);
     fVol.gain.value=Math.max(0,Math.min(2.0,initVol));
 
-    // v10.25 FIX: Sum Mic (after mic-only mute gate) + MP3 A + MP3 B BEFORE fGain -> EQ -> fShaper
-    // so MP3 audios receive the EXACT same Shakaz / Voice x10 / Gain / LOUD MAX / Overdrive / EQ / Clip
-    // loudness & punch as your voice!
+    // v11.2 CLEAN PRE-DRIVE REVERB: Mic + MP3 enter fReverb BEFORE fGain -> EQ -> fShaper -> Pan -> fPanRack
+    // -> 100% clean studio reverb at 0 dB; saturates naturally together with your voice when YOU push dB/drive!
+    var fReverb=self._createFastReverb(ctx);
     fSource.connect(fMicMuteGain);
-    fMicMuteGain.connect(fGain);
-    mp3In.connect(fGain);
-    mp3In2.connect(fGain);
+    fMicMuteGain.connect(fReverb.in);
+    mp3In.connect(fReverb.in);
+    mp3In2.connect(fReverb.in);
+    fReverb.out.connect(fGain);
     fGain.connect(fHP);
     fHP.connect(fLow);
     fLow.connect(fMid);
@@ -2077,9 +2072,7 @@ build:function(stream,forceFull){
     }else{
       fShaper.connect(fPanRack.input);
     }
-    var fReverb=self._createFastReverb(ctx);
-    fPanRack.output.connect(fReverb.in);
-    fReverb.out.connect(fVol);
+    fPanRack.output.connect(fVol);
     fVol.connect(master.bus);
     self._panRack=fPanRack;
     self._fbReverb=fReverb;
@@ -2173,6 +2166,10 @@ micRouter.gLL.gain.value=1;micRouter.gLR.gain.value=0;micRouter.gRL.gain.value=0
 var micUpmix=ctx.createGain();micUpmix.channelCount=2;micUpmix.channelCountMode='explicit';micUpmix.channelInterpretation='speakers';
 pitchLP.connect(micUpmix);micUpmix.connect(micRouter.in);
 var preamp=ctx.createGain();preamp.gain.value=1;micRouter.out.connect(preamp);
+var fullReverb=self._createFastReverb(ctx);
+preamp.connect(fullReverb.in);
+var micDry=fullReverb.dry,micWet=fullReverb.wet,micReverb=fullReverb;
+self._fullReverb=fullReverb;
 var n_pre=ctx.createGain();
 var n_bass=ctx.createBiquadFilter();n_bass.type='highpass';n_bass.frequency.value=80;n_bass.Q.value=0.5;
 var eq1=ctx.createBiquadFilter();eq1.type='peaking';eq1.frequency.value=200;eq1.Q.value=1.2;
@@ -2187,7 +2184,7 @@ var overDist=ctx.createWaveShaper();
 var overLimiter=ctx.createGain();overLimiter.gain.value=1;
 overLimiter.attack={value:0};overLimiter.release={value:0};overLimiter.knee={value:0};overLimiter.ratio={value:1};overLimiter.threshold={value:0};/* v10.26 zero-limiter */
 var micAntiAlias=ctx.createBiquadFilter();micAntiAlias.type='lowpass';micAntiAlias.frequency.value=20000;micAntiAlias.Q.value=0.5;
-preamp.connect(n_pre);n_pre.connect(n_bass);n_bass.connect(eq1);eq1.connect(eq2);eq2.connect(eq3);eq3.connect(eq4);eq4.connect(eq5);eq5.connect(bassShelf);bassShelf.connect(trebleShelf);trebleShelf.connect(blazinPreamp);blazinPreamp.connect(n_gain);n_gain.connect(overDist);
+fullReverb.out.connect(n_pre);n_pre.connect(n_bass);n_bass.connect(eq1);eq1.connect(eq2);eq2.connect(eq3);eq3.connect(eq4);eq4.connect(eq5);eq5.connect(bassShelf);bassShelf.connect(trebleShelf);trebleShelf.connect(blazinPreamp);blazinPreamp.connect(n_gain);n_gain.connect(overDist);
 self.overMakeup=ctx.createGain();self.overMakeup.gain.value=1;
 overDist.connect(self.overMakeup);self.overMakeup.connect(overLimiter);overLimiter.connect(micAntiAlias);
 self.hardClipperNode=self._fullBuiltWithWorklets?self.createNode(ctx,'hybrid-clip-processor'):(function(){var g=ctx.createGain();g.channelCount=2;g.channelCountMode='explicit';g.channelInterpretation='speakers';return g;})();
@@ -2275,14 +2272,9 @@ var micPan=ctx.createStereoPanner();micPan.pan.value=0;
 micInHeadPanner.connect(micPan);
 var micStereoFX=self.createStereoFX(ctx);
 micPan.connect(micStereoFX.in);
-var fullReverb=self._createFastReverb(ctx);
-micStereoFX.out.connect(fullReverb.in);
-var micDry=fullReverb.dry,micWet=fullReverb.wet,micReverb=fullReverb;
-self._fullReverb=fullReverb;
-var micMergeReverb=fullReverb.out;
 var noiseSrc={stop:function(){},disconnect:function(){}};var noiseGain=ctx.createGain();noiseGain.gain.value=0;
 var n_mic_gain=ctx.createGain();
-micMergeReverb.connect(n_mic_gain);
+micStereoFX.out.connect(n_mic_gain);
 self.micLevelAnalyser=master.probe;
 var micRecordDest=ctx.createMediaStreamDestination();
 n_mic_gain.connect(micRecordDest);
@@ -3871,7 +3863,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
             ?window.__landerCreateNativeMicNode(ctx)
             :ctx.createMediaStreamSource(newRawStream);
           if(newRawStream.__landerIsNativeMicStream&&newSrc){try{newSrc.mediaStream=newRawStream;}catch(_){}}
-          try{if(b.source){if(C._isFastBus&&C._fbMicMuteGain)b.source.disconnect(C._fbMicMuteGain);else if(b.micSourceGain)b.source.disconnect(b.micSourceGain);}}catch(_){}
+          try{if(b.source){if(C._isFastBus&&C._fbMicMuteGain)b.source.disconnect(C._fbMicMuteGain);else if(C.micOnlyMute)b.source.disconnect(C.micOnlyMute);else if(b.micSourceGain)b.source.disconnect(b.micSourceGain);}}catch(_){}
           try{
             var prevMs=b.source&&b.source.mediaStream;
             if(prevMs&&prevMs!==newRawStream&&!(newRawStream.__landerIsNativeMicStream&&prevMs.__landerIsNativeMicStream)){
@@ -3880,6 +3872,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           }catch(_){}
           b.source=newSrc;
           if(C._isFastBus&&C._fbMicMuteGain)newSrc.connect(C._fbMicMuteGain);
+          else if(C.micOnlyMute)newSrc.connect(C.micOnlyMute);
           else if(b.micSourceGain)newSrc.connect(b.micSourceGain);
           if(C._rawProbe){try{newSrc.connect(C._rawProbe);}catch(_){}}
           if(ctx.state!=="running")ctx.resume().catch(function(){});
@@ -3889,6 +3882,22 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           }
           return true;
         }catch(_){return false;}
+      },
+      syncKrisp:function(cfg){
+        try{
+          if(!cfg||typeof cfg!=="object")return;
+          window.__landerKrispConfig=Object.assign({},window.__landerKrispConfig||{},cfg);
+          var xCfg=window.__landerVoiceX10Config||{};
+          var bypassed=Boolean(xCfg.enabled&&xCfg.bypassProcessing);
+          if(typeof C==="object"&&C&&C.micGateNode&&typeof C.micGateNode.setAmount==="function"){
+            if(cfg.enabled&&!bypassed){
+              var gateAmt=Math.max(0.15,Math.min(0.85,(Number(cfg.noiseGateDB||-45)+70)/60));
+              C.micGateNode.setAmount(Math.max(Number(P&&P.rrnoise)||0,gateAmt));
+            }else{
+              C.micGateNode.setAmount(Number(P&&P.rrnoise)||0);
+            }
+          }
+        }catch(_){}
       },
       exportParams:function(){
         try{

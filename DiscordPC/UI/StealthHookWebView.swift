@@ -451,7 +451,7 @@ struct StealthHookWebView: UIViewRepresentable {
             meterTask = Task { @MainActor [weak self] in
                 var lastPayload = ""
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    try? await Task.sleep(nanoseconds: 380_000_000)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
                     if !self.isVisibleState
                         || hookWV.isHidden
