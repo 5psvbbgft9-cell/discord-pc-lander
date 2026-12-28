@@ -955,10 +955,6 @@ struct ContentView: View {
             }
             activeDC = 2
             showQuickZoomBar = false
-            if !dc1RemoteMuted {
-                dc1RemoteMuted = true
-                controller.setDualDCRemoteMuted(true)
-            }
             controller.setDualDCBackgroundMode(true)
             multiController.setBackgroundMode(false)
             multiController.ensureAudioAlive()
