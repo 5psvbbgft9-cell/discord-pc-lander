@@ -830,7 +830,7 @@ struct ContentView: View {
                     .offset(x: liveOffset.width, y: liveOffset.height)
                     .gesture(
                         DragGesture(minimumDistance: 6)
-                            .updating() { value, state, _ in
+                            .updating($dualPillDragDelta) { value, state, _ in
                                 state = value.translation
                             }
                             .onEnded { value in
