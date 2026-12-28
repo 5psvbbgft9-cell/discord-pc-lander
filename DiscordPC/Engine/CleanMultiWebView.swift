@@ -363,72 +363,123 @@ struct CleanMultiWebView: UIViewRepresentable {
                 return origWinAdd.call(this, type, listener, options);
             };
 
-            // 3. Force 48kHz TRUE STEREO Opus decode in DC #2 WebRTC SDP (stereo=1;sprop-stereo=1)
+            // 3. UNIFIED-PLAN ALL-SECTIONS TRUE 48kHz STEREO Opus SDP patcher (patches EVERY m=audio section!)
             function mungeDC2StereoSDP(sdp) {
                 if (typeof sdp !== "string" || !sdp) return sdp;
                 const sep = sdp.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
-                const lines = sdp.split(sep);
-                const opusPayloads = [];
+                const lines = sdp.split(/\r?\n/);
+                const sections = [];
+                let cur = [];
                 for (let i = 0; i < lines.length; i++) {
-                    const m = lines[i].match(/^a=rtpmap:(\d+)\s+opus\/48000(?:\/2)?(?:\s|$)/i);
-                    if (m && opusPayloads.indexOf(m[1]) === -1) opusPayloads.push(m[1]);
+                    if (lines[i].indexOf("m=") === 0 && cur.length) {
+                        sections.push(cur);
+                        cur = [];
+                    }
+                    cur.push(lines[i]);
                 }
-                if (!opusPayloads.length) return sdp;
+                if (cur.length) sections.push(cur);
                 let changed = false;
-                for (let p = 0; p < opusPayloads.length; p++) {
-                    const pl = opusPayloads[p];
-                    const prefix = "a=fmtp:" + pl + " ";
-                    let found = false;
-                    for (let j = 0; j < lines.length; j++) {
-                        if (lines[j].indexOf(prefix) === 0) {
-                            found = true;
-                            const body = lines[j].slice(prefix.length);
-                            const hasStereo = /(?:^|;)stereo=1(?:;|$)/.test(body);
-                            const hasSprop = /(?:^|;)sprop-stereo=1(?:;|$)/.test(body);
-                            if (!hasStereo || !hasSprop) {
-                                const clean = body
-                                    .replace(/(?:^|;)stereo=\d+/g, "")
-                                    .replace(/(?:^|;)sprop-stereo=\d+/g, "")
-                                    .replace(/^;+|;+$/g, "")
-                                    .replace(/;;+/g, ";");
-                                lines[j] = prefix + (clean ? clean + ";" : "") + "stereo=1;sprop-stereo=1";
+                for (let s = 0; s < sections.length; s++) {
+                    const sec = sections[s];
+                    if (!sec.length || sec[0].indexOf("m=audio") !== 0) continue;
+                    const opusPayloads = [];
+                    for (let j = 0; j < sec.length; j++) {
+                        const rm = sec[j].match(/^a=rtpmap:(\d+)\s+opus\/48000(?:\/(\d+))?(?:\s|$)/i);
+                        if (rm) {
+                            if (opusPayloads.indexOf(rm[1]) === -1) opusPayloads.push(rm[1]);
+                            if (rm[2] !== "2") {
+                                sec[j] = sec[j].replace(/opus\/48000(?:\/\d+)?/i, "opus/48000/2");
                                 changed = true;
                             }
-                            break;
                         }
                     }
-                    if (!found) {
-                        for (let k = 0; k < lines.length; k++) {
-                            if (lines[k].indexOf("a=rtpmap:" + pl + " ") === 0) {
-                                lines.splice(k + 1, 0, prefix + "stereo=1;sprop-stereo=1");
+                    for (let p = 0; p < opusPayloads.length; p++) {
+                        const pl = opusPayloads[p];
+                        const prefix = "a=fmtp:" + pl + " ";
+                        let fIdx = -1;
+                        for (let k = 0; k < sec.length; k++) {
+                            if (sec[k].indexOf(prefix) === 0) { fIdx = k; break; }
+                        }
+                        if (fIdx !== -1) {
+                            const body = sec[fIdx].slice(prefix.length);
+                            const hasStereo = /(?:^|;)\s*stereo=1(?:\s*;|$)/i.test(body);
+                            const hasSprop = /(?:^|;)\s*sprop-stereo=1(?:\s*;|$)/i.test(body);
+                            const hasRate = /(?:^|;)\s*maxplaybackrate=48000(?:\s*;|$)/i.test(body);
+                            if (!hasStereo || !hasSprop || !hasRate) {
+                                const clean = body
+                                    .replace(/(?:^|;)\s*stereo=\d+/ig, "")
+                                    .replace(/(?:^|;)\s*sprop-stereo=\d+/ig, "")
+                                    .replace(/(?:^|;)\s*maxplaybackrate=\d+/ig, "")
+                                    .replace(/^[\s;]+|[\s;]+$/g, "")
+                                    .replace(/;\s*;+/g, ";");
+                                sec[fIdx] = prefix + (clean ? clean + ";" : "") + "stereo=1;sprop-stereo=1;maxplaybackrate=48000";
                                 changed = true;
-                                break;
+                            }
+                        } else {
+                            for (let r = 0; r < sec.length; r++) {
+                                if (sec[r].indexOf("a=rtpmap:" + pl + " ") === 0) {
+                                    sec.splice(r + 1, 0, prefix + "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxplaybackrate=48000");
+                                    changed = true;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-                return changed ? lines.join(sep) : sdp;
+                if (!changed) return sdp;
+                const flat = [];
+                for (let x = 0; x < sections.length; x++) {
+                    for (let y = 0; y < sections[x].length; y++) flat.push(sections[x][y]);
+                }
+                return flat.join(sep);
+            }
+            function patchDC2Desc(desc) {
+                try {
+                    if (desc && typeof desc.sdp === "string" && desc.type !== "rollback") {
+                        const patched = mungeDC2StereoSDP(desc.sdp);
+                        if (patched && patched !== desc.sdp) return { type: desc.type, sdp: patched };
+                    }
+                } catch (_) {}
+                return desc;
+            }
+            function hookDC2PCProto(proto) {
+                if (!proto || proto.__landerDC2StereoSDPAll) return;
+                proto.__landerDC2StereoSDPAll = true;
+                const origSRD = proto.setRemoteDescription;
+                if (typeof origSRD === "function") {
+                    proto.setRemoteDescription = function(desc) {
+                        const args = Array.prototype.slice.call(arguments);
+                        if (args[0]) args[0] = patchDC2Desc(args[0]);
+                        return origSRD.apply(this, args);
+                    };
+                }
+                const origSLD = proto.setLocalDescription;
+                if (typeof origSLD === "function") {
+                    proto.setLocalDescription = function(desc) {
+                        const args = Array.prototype.slice.call(arguments);
+                        if (!args[0]) {
+                            const self = this;
+                            const mk = (self.signalingState === "have-remote-offer" || self.signalingState === "have-local-pranswer")
+                                ? self.createAnswer() : self.createOffer();
+                            return mk.then((d) => origSLD.call(self, patchDC2Desc(d)));
+                        }
+                        args[0] = patchDC2Desc(args[0]);
+                        return origSLD.apply(this, args);
+                    };
+                }
+                ["createAnswer", "createOffer"].forEach((mName) => {
+                    const origM = proto[mName];
+                    if (typeof origM !== "function") return;
+                    proto[mName] = function() {
+                        const p = origM.apply(this, arguments);
+                        if (p && typeof p.then === "function") return p.then((d) => patchDC2Desc(d));
+                        return p;
+                    };
+                });
             }
             try {
-                if (typeof RTCPeerConnection !== "undefined" && RTCPeerConnection.prototype && !RTCPeerConnection.prototype.__landerDC2StereoSDP) {
-                    RTCPeerConnection.prototype.__landerDC2StereoSDP = true;
-                    ["setRemoteDescription", "setLocalDescription"].forEach((methodName) => {
-                        const orig = RTCPeerConnection.prototype[methodName];
-                        if (typeof orig !== "function") return;
-                        RTCPeerConnection.prototype[methodName] = function(desc) {
-                            const args = Array.prototype.slice.call(arguments);
-                            try {
-                                if (desc && typeof desc.sdp === "string") {
-                                    const patched = mungeDC2StereoSDP(desc.sdp);
-                                    if (patched && patched !== desc.sdp) {
-                                        args[0] = { type: desc.type, sdp: patched };
-                                    }
-                                }
-                            } catch (_) {}
-                            return orig.apply(this, args);
-                        };
-                    });
-                }
+                if (typeof RTCPeerConnection !== "undefined" && RTCPeerConnection.prototype) hookDC2PCProto(RTCPeerConnection.prototype);
+                if (typeof webkitRTCPeerConnection !== "undefined" && webkitRTCPeerConnection.prototype) hookDC2PCProto(webkitRTCPeerConnection.prototype);
             } catch (_) {}
 
             // 4. ZERO-ACTIVE-AUDIOCONTEXT silent mic track (keeps silentCtx SUSPENDED -> 0 CoreAudio IO threads in DC #2)
