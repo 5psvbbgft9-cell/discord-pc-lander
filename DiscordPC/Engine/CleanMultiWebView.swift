@@ -363,7 +363,7 @@ struct CleanMultiWebView: UIViewRepresentable {
                 return origWinAdd.call(this, type, listener, options);
             };
 
-            // 3. UNIFIED-PLAN ALL-SECTIONS TRUE 48kHz STEREO Opus SDP patcher (patches EVERY m=audio section!)
+            // 3. UNIFIED-PLAN ALL-SECTIONS HI-FI STEREO OPUS SDP + 60ms NETEQ ANTI-PLC JITTER BUFFER (v11.12.9)
             function mungeDC2StereoSDP(sdp) {
                 if (typeof sdp !== "string" || !sdp) return sdp;
                 const sep = sdp.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
@@ -380,10 +380,15 @@ struct CleanMultiWebView: UIViewRepresentable {
                 if (cur.length) sections.push(cur);
                 let changed = false;
                 for (let s = 0; s < sections.length; s++) {
-                    const sec = sections[s];
+                    let sec = sections[s];
                     if (!sec.length || sec[0].indexOf("m=audio") !== 0) continue;
                     const opusPayloads = [];
+                    const sec2 = [];
                     for (let j = 0; j < sec.length; j++) {
+                        if (sec[j].indexOf("b=AS:") === 0 || sec[j].indexOf("b=TIAS:") === 0) {
+                            changed = true;
+                            continue;
+                        }
                         const rm = sec[j].match(/^a=rtpmap:(\d+)\s+opus\/48000(?:\/(\d+))?(?:\s|$)/i);
                         if (rm) {
                             if (opusPayloads.indexOf(rm[1]) === -1) opusPayloads.push(rm[1]);
@@ -392,7 +397,10 @@ struct CleanMultiWebView: UIViewRepresentable {
                                 changed = true;
                             }
                         }
+                        sec2.push(sec[j]);
                     }
+                    sec = sec2;
+                    sections[s] = sec;
                     for (let p = 0; p < opusPayloads.length; p++) {
                         const pl = opusPayloads[p];
                         const prefix = "a=fmtp:" + pl + " ";
@@ -404,21 +412,27 @@ struct CleanMultiWebView: UIViewRepresentable {
                             const body = sec[fIdx].slice(prefix.length);
                             const hasStereo = /(?:^|;)\s*stereo=1(?:\s*;|$)/i.test(body);
                             const hasSprop = /(?:^|;)\s*sprop-stereo=1(?:\s*;|$)/i.test(body);
+                            const hasNoDtx = /(?:^|;)\s*usedtx=0(?:\s*;|$)/i.test(body);
+                            const hasFec = /(?:^|;)\s*useinbandfec=1(?:\s*;|$)/i.test(body);
                             const hasRate = /(?:^|;)\s*maxplaybackrate=48000(?:\s*;|$)/i.test(body);
-                            if (!hasStereo || !hasSprop || !hasRate) {
+                            const hasBitrate = /(?:^|;)\s*maxaveragebitrate=510000(?:\s*;|$)/i.test(body);
+                            if (!hasStereo || !hasSprop || !hasNoDtx || !hasFec || !hasRate || !hasBitrate) {
                                 const clean = body
                                     .replace(/(?:^|;)\s*stereo=\d+/ig, "")
                                     .replace(/(?:^|;)\s*sprop-stereo=\d+/ig, "")
+                                    .replace(/(?:^|;)\s*usedtx=\d+/ig, "")
+                                    .replace(/(?:^|;)\s*useinbandfec=\d+/ig, "")
                                     .replace(/(?:^|;)\s*maxplaybackrate=\d+/ig, "")
+                                    .replace(/(?:^|;)\s*maxaveragebitrate=\d+/ig, "")
                                     .replace(/^[\s;]+|[\s;]+$/g, "")
                                     .replace(/;\s*;+/g, ";");
-                                sec[fIdx] = prefix + (clean ? clean + ";" : "") + "stereo=1;sprop-stereo=1;maxplaybackrate=48000";
+                                sec[fIdx] = prefix + (clean ? clean + ";" : "") + "stereo=1;sprop-stereo=1;usedtx=0;useinbandfec=1;maxplaybackrate=48000;maxaveragebitrate=510000";
                                 changed = true;
                             }
                         } else {
                             for (let r = 0; r < sec.length; r++) {
                                 if (sec[r].indexOf("a=rtpmap:" + pl + " ") === 0) {
-                                    sec.splice(r + 1, 0, prefix + "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxplaybackrate=48000");
+                                    sec.splice(r + 1, 0, prefix + "minptime=10;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1;maxplaybackrate=48000;maxaveragebitrate=510000");
                                     changed = true;
                                     break;
                                 }
@@ -442,15 +456,39 @@ struct CleanMultiWebView: UIViewRepresentable {
                 } catch (_) {}
                 return desc;
             }
+            function stabilizeAudioReceivers(pc) {
+                try {
+                    if (!pc || typeof pc.getReceivers !== "function") return;
+                    const recs = pc.getReceivers();
+                    for (let i = 0; i < recs.length; i++) {
+                        const r = recs[i];
+                        if (!r || !r.track || r.track.kind !== "audio") continue;
+                        try {
+                            if ("jitterBufferTarget" in r && r.jitterBufferTarget !== 60) {
+                                r.jitterBufferTarget = 60;
+                            } else if ("playoutDelayHint" in r && r.playoutDelayHint !== 0.06) {
+                                r.playoutDelayHint = 0.06;
+                            }
+                        } catch (_) {}
+                    }
+                } catch (_) {}
+            }
             function hookDC2PCProto(proto) {
                 if (!proto || proto.__landerDC2StereoSDPAll) return;
                 proto.__landerDC2StereoSDPAll = true;
                 const origSRD = proto.setRemoteDescription;
                 if (typeof origSRD === "function") {
                     proto.setRemoteDescription = function(desc) {
+                        const self = this;
                         const args = Array.prototype.slice.call(arguments);
                         if (args[0]) args[0] = patchDC2Desc(args[0]);
-                        return origSRD.apply(this, args);
+                        const res = origSRD.apply(self, args);
+                        if (res && typeof res.then === "function") {
+                            res.then(() => stabilizeAudioReceivers(self)).catch(() => {});
+                        } else {
+                            stabilizeAudioReceivers(self);
+                        }
+                        return res;
                     };
                 }
                 const origSLD = proto.setLocalDescription;
