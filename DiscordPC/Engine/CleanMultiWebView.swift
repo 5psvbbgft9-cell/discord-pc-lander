@@ -435,18 +435,49 @@ struct CleanMultiWebView: UIViewRepresentable {
                 }
             } catch (_) {}
 
-            // 4. Zero-CPU disabled silent mic track (zero OscillatorNode, zero Opus TX competing with DC #1)
-            let dc2SilentCtx = null;
+            // 4. Explicit 2ch 48kHz Stereo WebAudio mixer with strictly muted DOM <audio> so DC #2 NEVER interrupts DC #1 mic
+            let dc2Ctx = null;
+            let dc2MasterGain = null;
             let dc2SilentTrack = null;
-            function createZeroCpuSilentStream() {
+            function st2(n) {
+                if (n) {
+                    try {
+                        n.channelCount = 2;
+                        n.channelCountMode = "explicit";
+                        n.channelInterpretation = "speakers";
+                    } catch (_) {}
+                }
+                return n;
+            }
+            function getDC2AudioCtx() {
                 try {
                     const AC = window.AudioContext || window.webkitAudioContext;
-                    if (AC && (!dc2SilentCtx || dc2SilentCtx.state === "closed")) {
-                        dc2SilentCtx = new AC({ latencyHint: "playback", sampleRate: 48000 });
+                    if (!AC) return null;
+                    if (!dc2Ctx || dc2Ctx.state === "closed") {
+                        dc2Ctx = new AC({ latencyHint: "interactive", sampleRate: 48000 });
+                        try {
+                            if (dc2Ctx.destination && (!dc2Ctx.destination.maxChannelCount || dc2Ctx.destination.maxChannelCount >= 2)) {
+                                st2(dc2Ctx.destination);
+                            }
+                        } catch (_) {}
+                        dc2MasterGain = st2(dc2Ctx.createGain());
+                        dc2MasterGain.gain.value = 1.0;
+                        dc2MasterGain.connect(dc2Ctx.destination);
                     }
-                    if (dc2SilentCtx && (!dc2SilentTrack || dc2SilentTrack.readyState === "ended")) {
-                        const dest = dc2SilentCtx.createMediaStreamDestination();
-                        const zeroGain = dc2SilentCtx.createGain();
+                    if (dc2Ctx.state === "suspended" || dc2Ctx.state === "interrupted") {
+                        dc2Ctx.resume().catch(() => {});
+                    }
+                    return dc2Ctx;
+                } catch (_) { return null; }
+            }
+
+            // 5. Zero-CPU disabled silent mic track sharing dc2Ctx
+            function createZeroCpuSilentStream() {
+                try {
+                    const ctx = getDC2AudioCtx();
+                    if (ctx && (!dc2SilentTrack || dc2SilentTrack.readyState === "ended")) {
+                        const dest = ctx.createMediaStreamDestination();
+                        const zeroGain = ctx.createGain();
                         zeroGain.gain.value = 0;
                         zeroGain.connect(dest);
                         dc2SilentTrack = (dest.stream && dest.stream.getAudioTracks && dest.stream.getAudioTracks()[0]) || null;
@@ -507,37 +538,7 @@ struct CleanMultiWebView: UIViewRepresentable {
                 }
             } catch (_) {}
 
-            // 5. Throttle background rAF (~2.5 fps when hidden behind DC #1) & hide #app-mount on GPU
-            try {
-                if (typeof window.requestAnimationFrame === "function" && !window.__landerDC2RafThrottled) {
-                    const origRaf = window.requestAnimationFrame.bind(window);
-                    const origCancel = typeof window.cancelAnimationFrame === "function" ? window.cancelAnimationFrame.bind(window) : () => {};
-                    const bgTimers = new Map();
-                    let bgSeq = 800000;
-                    window.__landerDC2RafThrottled = true;
-                    window.requestAnimationFrame = function(cb) {
-                        if (window.__landerCleanMultiBg) {
-                            const id = ++bgSeq;
-                            const tid = setTimeout(() => {
-                                bgTimers.delete(id);
-                                try { cb(performance.now()); } catch (_) {}
-                            }, 400);
-                            bgTimers.set(id, tid);
-                            return id;
-                        }
-                        return origRaf(cb);
-                    };
-                    window.cancelAnimationFrame = function(id) {
-                        if (bgTimers.has(id)) {
-                            clearTimeout(bgTimers.get(id));
-                            bgTimers.delete(id);
-                            return;
-                        }
-                        return origCancel(id);
-                    };
-                }
-            } catch (_) {}
-
+            // 6. Hide #app-mount on GPU when behind DC #1
             function injectCleanPerfCSS() {
                 try {
                     let st = document.getElementById("lander-clean-multi-perf");
@@ -555,29 +556,129 @@ struct CleanMultiWebView: UIViewRepresentable {
                 injectCleanPerfCSS();
             }
 
-            // 6. 100% Native 48kHz Stereo <audio> Playback (full L/R panning, zero createMediaStreamSource mono downmix)
-            const liveAudios = new Set();
+            // 7. Route DC #2 remote <audio> into explicit 2ch stereo WebAudio mixer while keeping DOM <audio> strictly muted
+            const routedEls = new Set();
             const origSrcDesc = typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype
-                ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "srcObject")
-                : null;
+                ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "srcObject") : null;
+            const origMutedDesc = typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype
+                ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "muted") : null;
+            const origVolDesc = typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype
+                ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "volume") : null;
+
+            function applyElGain(el) {
+                const st = el && el.__landerDC2WebAudio;
+                if (!st || !st.gain) return;
+                const vol = (typeof el.__landerDC2Vol === "number" && Number.isFinite(el.__landerDC2Vol)) ? Math.max(0, Math.min(1, el.__landerDC2Vol)) : 1.0;
+                const target = el.__landerDC2LogicalMuted ? 0.0 : vol;
+                try { st.gain.gain.setTargetAtTime(target, (st.ctx && st.ctx.currentTime) || 0, 0.012); }
+                catch (_) { try { st.gain.gain.value = target; } catch (__) {} }
+            }
+            function teardownEl(el) {
+                if (!el) return;
+                const st = el.__landerDC2WebAudio;
+                if (st) {
+                    el.__landerDC2WebAudio = null;
+                    try { if (st.src) st.src.disconnect(); } catch (_) {}
+                    try { if (st.gain) st.gain.disconnect(); } catch (_) {}
+                }
+                routedEls.delete(el);
+            }
+            function routeElToWebAudio(el, stream) {
+                if (!el || !stream) return;
+                lockPlaybackAudioSession();
+                try {
+                    if (origMutedDesc && origMutedDesc.set) origMutedDesc.set.call(el, true);
+                    else el.muted = true;
+                } catch (_) {}
+                el.playsInline = true;
+                el.autoplay = true;
+                const ctx = getDC2AudioCtx();
+                if (!ctx || !dc2MasterGain) return;
+                const prev = el.__landerDC2WebAudio;
+                if (prev && prev.stream === stream && prev.ctx === ctx) {
+                    applyElGain(el);
+                    return;
+                }
+                teardownEl(el);
+                try {
+                    const src = st2(ctx.createMediaStreamSource(stream));
+                    const gain = st2(ctx.createGain());
+                    const initVol = (typeof el.__landerDC2Vol === "number" && Number.isFinite(el.__landerDC2Vol)) ? Math.max(0, Math.min(1, el.__landerDC2Vol)) : 1.0;
+                    gain.gain.value = el.__landerDC2LogicalMuted ? 0.0 : initVol;
+                    src.connect(gain);
+                    gain.connect(dc2MasterGain);
+                    el.__landerDC2WebAudio = { ctx, stream, src, gain };
+                    routedEls.add(el);
+                } catch (_) {}
+                try { if (el.paused) el.play().catch(() => {}); } catch (_) {}
+            }
+
             try {
-                if (origSrcDesc && origSrcDesc.set && origSrcDesc.get && !HTMLMediaElement.prototype.__landerDC2NativeStereoSrc) {
-                    HTMLMediaElement.prototype.__landerDC2NativeStereoSrc = true;
+                if (origMutedDesc && origMutedDesc.set && origMutedDesc.get && !HTMLMediaElement.prototype.__landerDC2MutedHooked) {
+                    HTMLMediaElement.prototype.__landerDC2MutedHooked = true;
+                    Object.defineProperty(HTMLMediaElement.prototype, "muted", {
+                        configurable: true,
+                        get: function() {
+                            if (this && this.__landerDC2WebAudio) return Boolean(this.__landerDC2LogicalMuted);
+                            return origMutedDesc.get.call(this);
+                        },
+                        set: function(v) {
+                            if (this && this.__landerDC2WebAudio) {
+                                this.__landerDC2LogicalMuted = Boolean(v);
+                                origMutedDesc.set.call(this, true);
+                                applyElGain(this);
+                                return;
+                            }
+                            return origMutedDesc.set.call(this, v);
+                        }
+                    });
+                }
+            } catch (_) {}
+
+            try {
+                if (origVolDesc && origVolDesc.set && origVolDesc.get && !HTMLMediaElement.prototype.__landerDC2VolHooked) {
+                    HTMLMediaElement.prototype.__landerDC2VolHooked = true;
+                    Object.defineProperty(HTMLMediaElement.prototype, "volume", {
+                        configurable: true,
+                        get: function() {
+                            if (this && typeof this.__landerDC2Vol === "number") return this.__landerDC2Vol;
+                            return origVolDesc.get.call(this);
+                        },
+                        set: function(v) {
+                            const n = Number(v);
+                            const clamped = Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1.0;
+                            this.__landerDC2Vol = clamped;
+                            if (this && this.__landerDC2WebAudio) applyElGain(this);
+                            return origVolDesc.set.call(this, clamped);
+                        }
+                    });
+                }
+            } catch (_) {}
+
+            try {
+                if (origSrcDesc && origSrcDesc.set && origSrcDesc.get && !HTMLMediaElement.prototype.__landerDC2WebAudioSrcHooked) {
+                    HTMLMediaElement.prototype.__landerDC2WebAudioSrcHooked = true;
                     HTMLMediaElement.prototype.__landerMultiSrcHooked = true;
                     Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
                         configurable: true,
                         get: function() { return origSrcDesc.get.call(this); },
                         set: function(val) {
+                            if (this && this.tagName === "AUDIO" && val && typeof val.getAudioTracks === "function") {
+                                if (typeof this.__landerDC2LogicalMuted === "undefined") this.__landerDC2LogicalMuted = false;
+                                if (typeof this.__landerDC2Vol !== "number") {
+                                    try { this.__landerDC2Vol = origVolDesc && origVolDesc.get ? origVolDesc.get.call(this) : 1.0; } catch (_) { this.__landerDC2Vol = 1.0; }
+                                }
+                                try {
+                                    if (origMutedDesc && origMutedDesc.set) origMutedDesc.set.call(this, true);
+                                    else this.muted = true;
+                                } catch (_) {}
+                            }
                             origSrcDesc.set.call(this, val);
                             try {
                                 if (this && this.tagName === "AUDIO") {
                                     if (val && typeof val.getAudioTracks === "function") {
-                                        lockPlaybackAudioSession();
-                                        this.playsInline = true;
-                                        this.autoplay = true;
-                                        liveAudios.add(this);
-                                        const el = this;
-                                        if (el.paused) el.play().catch(() => {});
+                                        routeElToWebAudio(this, val);
+                                        const selfEl = this;
                                         const aTracks = val.getAudioTracks();
                                         for (let i = 0; i < aTracks.length; i++) {
                                             const tk = aTracks[i];
@@ -585,17 +686,17 @@ struct CleanMultiWebView: UIViewRepresentable {
                                                 tk.__landerDC2EndBound = true;
                                                 tk.addEventListener("ended", () => {
                                                     try {
-                                                        const cur = el.srcObject;
+                                                        const cur = selfEl.srcObject;
                                                         const rem = cur && typeof cur.getAudioTracks === "function" ? cur.getAudioTracks() : [];
                                                         if (!cur || !rem.some((t) => t && t.readyState !== "ended")) {
-                                                            liveAudios.delete(el);
+                                                            teardownEl(selfEl);
                                                         }
                                                     } catch (_) {}
                                                 }, { once: true });
                                             }
                                         }
                                     } else {
-                                        liveAudios.delete(this);
+                                        teardownEl(this);
                                     }
                                 }
                             } catch (_) {}
@@ -612,26 +713,33 @@ struct CleanMultiWebView: UIViewRepresentable {
                     }
                 } catch (_) {}
                 try {
-                    liveAudios.forEach((el) => {
-                        if (!el) { liveAudios.delete(el); return; }
+                    if (dc2Ctx && (dc2Ctx.state === "suspended" || dc2Ctx.state === "interrupted")) {
+                        dc2Ctx.resume().catch(() => {});
+                    }
+                } catch (_) {}
+                try {
+                    routedEls.forEach((el) => {
+                        if (!el) { routedEls.delete(el); return; }
                         const st = el.srcObject;
                         const tks = st && typeof st.getAudioTracks === "function" ? st.getAudioTracks() : [];
                         if (!st || !tks.some((t) => t && t.readyState !== "ended")) {
-                            liveAudios.delete(el);
+                            teardownEl(el);
                             return;
                         }
-                        if (el.paused) el.play().catch(() => {});
+                        if (origMutedDesc && origMutedDesc.set) origMutedDesc.set.call(el, true);
+                        if (!el.__landerDC2WebAudio) routeElToWebAudio(el, st);
                     });
                 } catch (_) {}
             }
             window.__landerCleanMultiKeepAlive = keepCleanAudioAlive;
             setInterval(keepCleanAudioAlive, 5000);
-            const unlockStereo = () => {
+            const unlockCtx = () => {
                 lockPlaybackAudioSession();
+                getDC2AudioCtx();
                 keepCleanAudioAlive();
             };
-            window.addEventListener("pointerdown", unlockStereo, { capture: true, passive: true });
-            window.addEventListener("touchend", unlockStereo, { capture: true, passive: true });
+            window.addEventListener("pointerdown", unlockCtx, { capture: true, passive: true });
+            window.addEventListener("touchend", unlockCtx, { capture: true, passive: true });
         })();
         """##
     }
