@@ -139,6 +139,8 @@ struct StealthHookWebView: UIViewRepresentable {
         private var meterTask: Task<Void, Never>?
         private var crashRecoveryTask: Task<Void, Never>?
         private var memoryWarningObserver: NSObjectProtocol?
+        private var orientationObserver: NSObjectProtocol?
+        private var lastRawRects: [[String: Any]] = []
         private var didCommitInitialLoad: Bool = false
         private var isMeterInFlight: Bool = false
         private var memoryWarningPauseUntil: CFAbsoluteTime = 0
@@ -154,18 +156,67 @@ struct StealthHookWebView: UIViewRepresentable {
         }
 
         func installMemoryObserver() {
-            guard memoryWarningObserver == nil else { return }
-            memoryWarningObserver = NotificationCenter.default.addObserver(
-                forName: UIApplication.didReceiveMemoryWarningNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.memoryWarningPauseUntil = CFAbsoluteTimeGetCurrent() + 3.0
-                    URLCache.shared.removeAllCachedResponses()
+            if memoryWarningObserver == nil {
+                memoryWarningObserver = NotificationCenter.default.addObserver(
+                    forName: UIApplication.didReceiveMemoryWarningNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.memoryWarningPauseUntil = CFAbsoluteTimeGetCurrent() + 3.0
+                        URLCache.shared.removeAllCachedResponses()
+                    }
                 }
             }
+            if orientationObserver == nil {
+                orientationObserver = NotificationCenter.default.addObserver(
+                    forName: UIDevice.orientationDidChangeNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isVisibleState else { return }
+                        self.remapStoredRects()
+                        self.requestForcedRectReport()
+                        for delay in [0.15, 0.45, 0.85] {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                                guard let self, self.isVisibleState else { return }
+                                self.remapStoredRects()
+                                self.requestForcedRectReport()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private func remapStoredRects() {
+            guard isVisibleState, let webView = hookWebView, !webView.isHidden, !lastRawRects.isEmpty else { return }
+            let originInWindow = webView.window.map { webView.convert(CGPoint.zero, to: $0) }
+                ?? webView.convert(CGPoint.zero, to: nil)
+            var mapped: [CGRect] = []
+            mapped.reserveCapacity(lastRawRects.count)
+            for item in lastRawRects {
+                let x = (item["x"] as? NSNumber)?.doubleValue ?? 0
+                let y = (item["y"] as? NSNumber)?.doubleValue ?? 0
+                let w = (item["w"] as? NSNumber)?.doubleValue ?? 0
+                let h = (item["h"] as? NSNumber)?.doubleValue ?? 0
+                guard w > 4, h > 4 else { continue }
+                mapped.append(CGRect(
+                    x: originInWindow.x + CGFloat(x),
+                    y: originInWindow.y + CGFloat(y),
+                    width: CGFloat(w),
+                    height: CGFloat(h)
+                ))
+            }
+            rectBox.globalRects = mapped
+        }
+
+        private func requestForcedRectReport() {
+            guard let webView = hookWebView, !webView.isHidden else { return }
+            let js = "try{if(window.__landerResetStealthRectCache)window.__landerResetStealthRectCache();if(window.__landerApplyHookScaleAll)window.__landerApplyHookScaleAll(true);else if(window.__landerReportStealthRects)window.__landerReportStealthRects(true);}catch(_){}"
+            webView.evaluateJavaScript(js, completionHandler: nil)
         }
 
         func teardown() {
@@ -175,6 +226,10 @@ struct StealthHookWebView: UIViewRepresentable {
             if let obs = memoryWarningObserver {
                 NotificationCenter.default.removeObserver(obs)
                 memoryWarningObserver = nil
+            }
+            if let oObs = orientationObserver {
+                NotificationCenter.default.removeObserver(oObs)
+                orientationObserver = nil
             }
         }
 
@@ -213,13 +268,18 @@ struct StealthHookWebView: UIViewRepresentable {
                     if (typeof window.__landerSetHookScale === 'function') {
                         window.__landerSetHookScale(%.3f);
                     }
+                    if (typeof window.__landerResetStealthRectCache === 'function') {
+                        window.__landerResetStealthRectCache();
+                    }
                     if (typeof window.__landerReportStealthRects === 'function') {
-                        window.__landerReportStealthRects();
-                        setTimeout(window.__landerReportStealthRects, 80);
+                        window.__landerReportStealthRects(true);
+                        setTimeout(() => window.__landerReportStealthRects(true), 80);
+                        setTimeout(() => window.__landerReportStealthRects(true), 280);
                     }
                 } catch (_) {}
             })();
             """, currentHookScale)
+            remapStoredRects()
             webView.evaluateJavaScript(revealJS, completionHandler: nil)
             syncEngineParamsIntoStealth()
             startMeterSync()
@@ -504,24 +564,8 @@ struct StealthHookWebView: UIViewRepresentable {
                     if !isVisibleState { rectBox.globalRects = [] }
                     return
                 }
-                let originInWindow = webView.window.map { webView.convert(CGPoint.zero, to: $0) }
-                    ?? webView.convert(CGPoint.zero, to: nil)
-                var mapped: [CGRect] = []
-                mapped.reserveCapacity(rawRects.count)
-                for item in rawRects {
-                    let x = (item["x"] as? NSNumber)?.doubleValue ?? 0
-                    let y = (item["y"] as? NSNumber)?.doubleValue ?? 0
-                    let w = (item["w"] as? NSNumber)?.doubleValue ?? 0
-                    let h = (item["h"] as? NSNumber)?.doubleValue ?? 0
-                    guard w > 4, h > 4 else { continue }
-                    mapped.append(CGRect(
-                        x: originInWindow.x + CGFloat(x),
-                        y: originInWindow.y + CGFloat(y),
-                        width: CGFloat(w),
-                        height: CGFloat(h)
-                    ))
-                }
-                rectBox.globalRects = mapped
+                lastRawRects = rawRects
+                remapStoredRects()
 
             case Self.bridgeHandlerName:
                 guard let payload = message.body as? [String: Any] else {
