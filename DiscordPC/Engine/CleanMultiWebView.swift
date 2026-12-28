@@ -68,9 +68,8 @@ final class CleanMultiWebController: ObservableObject {
         } catch (_) {}
         """
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
-        if isBackground {
-            trimTransientCacheOnly()
-        }
+        // Keep memory cache warm across DC #1 <-> DC #2 switches for instant fluid switching!
+        // Memory cache is trimmed ONLY on real iOS didReceiveMemoryWarningNotification.
     }
 
     func ensureAudioAlive() {
@@ -334,8 +333,20 @@ struct CleanMultiWebView: UIViewRepresentable {
                 host.endsWith(".discordapp.com");
             if (!isDiscordHost) return;
 
-            // IMPORTANT: NEVER touch navigator.audioSession.type in DC #2!
-            // Setting "playback" here hijacks iOS WebKit's shared AVAudioSession and silences DC #1's microphone.
+            // CRITICAL BLUETOOTH A2DP HI-FI LOCK:
+            // DC #2 is 100% listen-only -> MUST keep navigator.audioSession.type = "playback"
+            // so WebKit GPUProcess keeps Bluetooth in 48kHz Stereo A2DP + iPhone built-in mic in DC #1
+            // with ZERO drop to 8kHz mono HFP and ZERO AVAudioSession force-cycle chopping!
+            function lockPlaybackAudioSession() {
+                try {
+                    if (navigator.audioSession && "type" in navigator.audioSession) {
+                        if (navigator.audioSession.type !== "playback") {
+                            navigator.audioSession.type = "playback";
+                        }
+                    }
+                } catch (_) {}
+            }
+            lockPlaybackAudioSession();
 
             // 1. Keep visibility "visible" so Discord Web NEVER suspends WebRTC remote audio behind DC #1.
             try {
@@ -382,16 +393,21 @@ struct CleanMultiWebView: UIViewRepresentable {
                                         el.autoplay = true;
                                         if (!el.__landerMultiPauseBound) {
                                             el.__landerMultiPauseBound = true;
+                                            el.__landerLastResumeTs = 0;
                                             el.addEventListener("pause", () => {
+                                                const now = Date.now();
+                                                if (now - (el.__landerLastResumeTs || 0) < 500) return;
+                                                el.__landerLastResumeTs = now;
                                                 setTimeout(() => {
                                                     try {
                                                         const st = el.srcObject;
                                                         const tks = st && typeof st.getAudioTracks === "function" ? st.getAudioTracks() : [];
                                                         if (el.paused && !el.ended && tks.some((t) => t && t.readyState === "live")) {
+                                                            lockPlaybackAudioSession();
                                                             el.play().catch(() => {});
                                                         }
                                                     } catch (_) {}
-                                                }, 180);
+                                                }, 220);
                                             });
                                         }
                                         if (el.paused) {
@@ -444,7 +460,9 @@ struct CleanMultiWebView: UIViewRepresentable {
                     }
                     const baseTrack = silentDest.stream.getAudioTracks()[0];
                     if (baseTrack && baseTrack.readyState === "live") {
-                        return new MediaStream([baseTrack.clone ? baseTrack.clone() : baseTrack]);
+                        const t = baseTrack.clone ? baseTrack.clone() : baseTrack;
+                        t.enabled = false;
+                        return new MediaStream([t]);
                     }
                 } catch (_) {}
                 return new MediaStream();
@@ -514,6 +532,7 @@ struct CleanMultiWebView: UIViewRepresentable {
 
             // 4. Event-driven + light 4s Keepalive on tracked detached <audio> elements (ZERO querySelectorAll DOM scans!)
             function keepCleanAudioAlive() {
+                lockPlaybackAudioSession();
                 try {
                     if (silentCtx && (silentCtx.state === "suspended" || silentCtx.state === "interrupted")) {
                         silentCtx.resume().catch(() => {});
@@ -615,6 +634,12 @@ struct CleanMultiWebView: UIViewRepresentable {
             guard webView === mainWebView else { return }
             controller.loadError = nil
             controller.isLoading = true
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            guard webView === mainWebView else { return }
+            controller.loadError = nil
+            controller.isLoading = false
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
