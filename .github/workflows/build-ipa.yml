@@ -1,4 +1,4 @@
-name: Build Discord PC by lander IPA (iOS v11.2 Pro — Autoescucha 1:1 Sin Cortes · Reverb Clean · Módulos 100% · Anti-Lag)
+name: Build Discord PC by lander IPA (iOS v11.3 Pro — Dual-DC Simultáneo · Ultra Low-RAM · OTA Dual)
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v11.2 Pro — Autoescucha 1:1 Sin Cortes + Reverb Clean + Módulos 100% + Anti-Lag)
+    name: Compilar DiscordPC-Lander.ipa (v11.3 Pro Dual-DC Simultáneo + OTA Dual)
     runs-on: macos-26-intel
 
     steps:
@@ -20,7 +20,7 @@ jobs:
       - name: Configurar Rust ARM64 iOS (aarch64-apple-ios)
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            curl --proto '=https' --tlsv1.2 --connect-timeout 20 --max-time 180 --retry 3 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
           export PATH="$HOME/.cargo/bin:$PATH"

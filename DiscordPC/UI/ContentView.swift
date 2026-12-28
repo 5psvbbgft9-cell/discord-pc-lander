@@ -100,6 +100,7 @@ struct ContentView: View {
                         controller: multiController,
                         releaseChannel: preferences.releaseChannel
                     )
+                    .id("clean-multi-\(otaUpdater.otaRevision)")
                     .ignoresSafeArea(.container, edges: [.bottom, .horizontal])
                     .ignoresSafeArea(.keyboard, edges: .all)
 

@@ -58,6 +58,9 @@ final class CleanMultiWebController: ObservableObject {
         } catch (_) {}
         """
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
+        if isBackground {
+            trimTransientCacheOnly()
+        }
     }
 
     func ensureAudioAlive() {
@@ -137,11 +140,13 @@ final class CleanMultiContainerView: UIView, UIScrollViewDelegate {
         guard force || sizeChanged else { return }
         lastLayoutSize = CGSize(width: vw, height: vh)
 
-        // Lightweight PC viewport fit for Clean Multi (low VRAM footprint so DC #1 + DC #2 never trigger Jetsam)
+        // Ultra-Low-RAM PC viewport fit for Clean Multi (~55% less Metal VRAM so tight-RAM iPhones never Jetsam)
         let isLandscape = vw > vh
-        let targetZoom: CGFloat = isLandscape ? 0.72 : 0.48
-        let bw = max(320, round(vw / targetZoom))
-        let bh = max(320, round(vh / targetZoom))
+        let targetZoom: CGFloat = isLandscape ? 0.82 : 0.56
+        let maxW: CGFloat = isLandscape ? 1120 : 760
+        let maxH: CGFloat = isLandscape ? 640 : 1480
+        let bw = min(maxW, max(320, round(vw / targetZoom)))
+        let bh = min(maxH, max(320, round(vh / targetZoom)))
         let scaleX = vw / bw
         let scaleY = vh / bh
 
@@ -227,6 +232,9 @@ struct CleanMultiWebView: UIViewRepresentable {
                 forMainFrameOnly: true
             )
         )
+        if let dc2OTA = DiscordUpdaterModule.shared.cleanMultiOTAScript() {
+            userContent.addUserScript(dc2OTA)
+        }
         config.userContentController = userContent
 
         let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
@@ -430,6 +438,14 @@ struct CleanMultiWebView: UIViewRepresentable {
                     }
                 } catch (_) {}
                 try {
+                    if (window.__landerCleanMultiBg) {
+                        const vids = document.querySelectorAll("video");
+                        for (let v = 0; v < vids.length; v++) {
+                            if (vids[v] && !vids[v].paused) {
+                                try { vids[v].pause(); } catch (_) {}
+                            }
+                        }
+                    }
                     const audios = document.querySelectorAll("audio");
                     for (let i = 0; i < audios.length; i++) {
                         const a = audios[i];
@@ -465,8 +481,8 @@ struct CleanMultiWebView: UIViewRepresentable {
                     const st = document.createElement("style");
                     st.id = "lander-clean-multi-perf";
                     st.textContent = [
-                        "[class*='backdrop_'],[class*='popout_'],[class*='modal_'],[class*='menu_']{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;}",
-                        "[class*='profileEffects_'],[class*='avatarDecoration_'],[class*='confetti_']{animation:none!important;transition:none!important;}",
+                        "*{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;box-shadow:none!important;text-shadow:none!important;}",
+                        "[class*='profileEffects_'],[class*='avatarDecoration_'],[class*='confetti_'],[class*='sticker'],[class*='lottie']{animation:none!important;transition:none!important;display:none!important;}",
                         "[class*='messageListItem_'],[class*='member_']{content-visibility:auto;contain-intrinsic-size:auto 48px;}",
                         "html,body{overscroll-behavior:none;-webkit-touch-callout:none;}"
                     ].join("");

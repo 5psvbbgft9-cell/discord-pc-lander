@@ -318,6 +318,52 @@ final class DiscordUpdaterModule: ObservableObject {
         )
     }
 
+    /// Extracts an optional DC #2 (Clean Multi) OTA block delimited by
+    /// /*__LANDER_DC2_OTA_START__*/ ... /*__LANDER_DC2_OTA_END__*/
+    /// from the encrypted RAM-only Lander Guard payload so BOTH DC #1 and DC #2
+    /// can be updated via 1-click OTA without ever reinstalling another IPA.
+    @MainActor
+    func cleanMultiOTAScript() -> WKUserScript? {
+        guard let rawJS = LanderOTAUpdater.shared.activeHookJavaScript(),
+              !rawJS.isEmpty else {
+            return nil
+        }
+        let startMarker = "/*__LANDER_DC2_OTA_START__*/"
+        let endMarker = "/*__LANDER_DC2_OTA_END__*/"
+        guard let startRange = rawJS.range(of: startMarker),
+              let endRange = rawJS.range(of: endMarker, range: startRange.upperBound..<rawJS.endIndex) else {
+            return nil
+        }
+        let body = rawJS[startRange.upperBound..<endRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else {
+            return nil
+        }
+        let wrapped = """
+        if ((function() {
+            var h = (window.location && window.location.hostname || "").toLowerCase();
+            var isDiscord =
+                h === "discord.com" ||
+                h.endsWith(".discord.com") ||
+                h === "discordapp.com" ||
+                h.endsWith(".discordapp.com");
+            if (!isDiscord || window.__landerDC2OTABootstrapped) return false;
+            window.__landerDC2OTABootstrapped = true;
+            return true;
+        })()) {
+            try {
+        \(body)
+            } catch (err) {
+                console.error("[DiscordPC] DC2 OTA error:", err);
+            }
+        }
+        """
+        return WKUserScript(
+            source: wrapped,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+    }
+
     func updateEquicordFromGitHub() async throws -> String {
         await MainActor.run {
             self.isUpdating = true
