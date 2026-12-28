@@ -86,7 +86,7 @@ jobs:
           chmod +x "$XCODEGEN_BIN"
           echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
 
-      - name: Generar proyecto DiscordPC.xcodeproj (v11.2 Pro)
+      - name: Generar proyecto DiscordPC.xcodeproj (v11.3 Pro Dual-DC)
         run: xcodegen generate
 
       - name: Compilar aplicación iOS sin firma (.xcarchive)
@@ -102,7 +102,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v11.2 Pro — Autoescucha 1:1 Sin Cortes + Reverb Clean + Módulos 100% + Anti-Lag)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v11.3 Pro — Dual-DC Simultáneo: DC 1 Optimizado + DC 2 Multi Limpio Sin Cortes)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
@@ -128,15 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v11.2 Pro — 1) Autoescucha 1:1 REAL sin cortes cuando 2+ personas saturan en VC: las voces de los demás quedan 100% nativas en WebKit/CoreAudio (como una multi real, sin secuestrar <audio> ni compresor 20:1 que bombeaba/cortaba ni doble WaveShaper 4x), y tu monitor local replica 1:1 exacto el techo WebRTC 0 dBFS + volumen de salida 1.0x (sin recorte de 0.78x); 2) Reverb Studio 100% CLEAN (Pre-Gain): reescrito con difusores allpass en cascada + normalización exacta por energía de feedback y movido ANTES de Gain/LOUD MAX/Overdrive para sonar cristalino a 0 dB y saturar solo cuando tú subes dB; 3) Módulos 100% conectados: Krisp conectado en vivo al pipeline de voz + arreglo de reconexión micOnlyMute al cambiar ruta BT/iPhone; 4) Optimización Anti-Lag y Anti-Reinicios: área virtual ajustada a la RAM real del iPhone (3.4M/5.4M/8.5M pt²), pausa automática de fondos video/GIF en VC, descarga del Hook oculto al haber aviso de memoria, 0 Hz XPC en silencio y polling de medidor a 380 ms; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v11.3 Pro Dual-DC — 1) DC 1 Principal Optimizado sin quitar ninguna opción ni tocar el autoescuchar (GPU/VRAM/DOM ligero + puente Dual-DC); 2) DC 2 Multi 100% Limpio integrado dentro de la misma app con sesión persistente separada (WKWebsiteDataStore propio), cero Hook/DSP y guardia de micrófono silencioso para NO robar ni cortar el mic de DC 1; 3) Audio simultáneo continuo: DC 1 y DC 2 permanecen montados a opacity 1 para que al estar en DC 1 NUNCA se corte el audio de DC 2 + botón rápido para silenciar solo el audio remoto de DC 1 y escucharte 100% limpio desde DC 2; tamaño: ${IPA_SIZE})."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v11.2 Pro (Autoescucha 1:1 Sin Cortes · Reverb Clean · Módulos 100% · Anti-Lag)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v11.3 Pro (Dual-DC Simultáneo · DC 1 Optimizado + DC 2 Multi Limpio Sin Cortes)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v11.2 Pro (Autoescucha 1:1 Sin Cortes · Reverb Clean · Módulos 100% · Anti-Lag)" \
+              --title "Discord PC by lander v11.3 Pro (Dual-DC Simultáneo · DC 1 Optimizado + DC 2 Multi Limpio Sin Cortes)" \
               --notes "$RELEASE_NOTES"
           fi
 

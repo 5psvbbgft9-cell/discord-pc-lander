@@ -3,6 +3,7 @@ import WebKit
 
 struct ContentView: View {
     @StateObject private var controller = DesktopWebController()
+    @StateObject private var multiController = CleanMultiWebController()
     @ObservedObject private var preferences: DiscordPreferences
     @ObservedObject private var backgroundManager = DiscordBackgroundManager.shared
     @ObservedObject private var otaUpdater = LanderOTAUpdater.shared
@@ -17,9 +18,15 @@ struct ContentView: View {
     @State private var modalDragOffset: CGFloat = 0
     @State private var stealthHookRectBox = StealthRectBox()
     @State private var draggingQuickZoom: Double? = nil
+    // Dual-DC state: DC #1 (Pro Optimizado) + DC #2 (Clean Multi simultáneo sin cortes)
+    @State private var activeDC: Int = 1
+    @State private var isMultiMounted: Bool = false
+    @State private var dc1RemoteMuted: Bool = false
+    @State private var dualPillOffset: CGSize = .zero
+    @GestureState private var dualPillDragDelta: CGSize = .zero
 
     private var isHookOverlayVisible: Bool {
-        preferences.hookVisible && !controller.isLoading && controller.loadError == nil
+        activeDC == 1 && preferences.hookVisible && !controller.isLoading && controller.loadError == nil
     }
 
     private let discordDarkBG = Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255)
@@ -57,6 +64,17 @@ struct ContentView: View {
         )
     }
 
+    private var multiPopupSheetPresented: Binding<Bool> {
+        Binding(
+            get: { multiController.popupWebView != nil },
+            set: { isPresented in
+                if !isPresented {
+                    multiController.dismissPopup()
+                }
+            }
+        )
+    }
+
     private var liveZoomBinding: Binding<Double> {
         Binding(
             get: {
@@ -74,6 +92,60 @@ struct ContentView: View {
         ZStack {
             DiscordBackgroundLayer(preferences: preferences, manager: backgroundManager)
 
+            // DC #2 (Clean Multi): mounted permanently once opened, ALWAYS opacity(1) so WebKit
+            // NEVER pauses or cuts out DC #2 audio while you use DC #1!
+            if isMultiMounted {
+                ZStack {
+                    CleanMultiWebView(
+                        controller: multiController,
+                        releaseChannel: preferences.releaseChannel
+                    )
+                    .ignoresSafeArea(.container, edges: [.bottom, .horizontal])
+                    .ignoresSafeArea(.keyboard, edges: .all)
+
+                    if activeDC == 2 && multiController.isLoading && multiController.loadError == nil {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .progressViewStyle(.circular)
+                                .tint(discordGreen)
+                                .scaleEffect(1.15)
+                            Text("Cargando DC 2 (Multi Limpio)...")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.85))
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(discordDarkBG.ignoresSafeArea())
+                    }
+
+                    if activeDC == 2, let multiErr = multiController.loadError {
+                        VStack(spacing: 12) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.system(size: 28, weight: .bold))
+                                .foregroundColor(discordRed)
+                            Text(multiErr)
+                                .font(.system(size: 12))
+                                .foregroundColor(.white.opacity(0.8))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                            Button("Reintentar DC 2") {
+                                multiController.reload()
+                            }
+                            .font(.system(size: 13, weight: .bold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(discordGreen))
+                            .foregroundColor(.white)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(discordDarkBG.opacity(0.95).ignoresSafeArea())
+                    }
+                }
+                .ignoresSafeArea(.keyboard, edges: .all)
+                .allowsHitTesting(activeDC == 2)
+                .zIndex(activeDC == 2 ? 2 : 1)
+            }
+
+            // DC #1 (Principal Optimizado — todas las opciones y hook intactos, opacity 1 ALWAYS)
             VStack(spacing: 0) {
                 DesktopWebView(
                     controller: controller,
@@ -99,8 +171,10 @@ struct ContentView: View {
                 .ignoresSafeArea(.keyboard, edges: .all)
             }
             .ignoresSafeArea(.keyboard, edges: .all)
+            .allowsHitTesting(activeDC == 1)
+            .zIndex(activeDC == 1 ? 2 : 1)
 
-            if controller.isLoading && controller.loadError == nil {
+            if activeDC == 1 && controller.isLoading && controller.loadError == nil {
                 DesktopLaunchSplash(
                     releaseChannel: preferences.releaseChannel,
                     equicordEnabled: preferences.equicordEnabled,
@@ -146,13 +220,13 @@ struct ContentView: View {
                 .zIndex(55)
             }
 
-            if let errorMessage = controller.loadError {
+            if activeDC == 1, let errorMessage = controller.loadError {
                 errorOverlay(message: errorMessage)
                     .transition(.opacity)
                     .zIndex(30)
             }
 
-            if preferences.showOverlayHUD && !controller.isLoading && controller.loadError == nil {
+            if activeDC == 1 && preferences.showOverlayHUD && !controller.isLoading && controller.loadError == nil {
                 SecureStealthOverlay(
                     passThroughTransparent: true,
                     isProtected: preferences.streamProofMode
@@ -190,7 +264,7 @@ struct ContentView: View {
                 .zIndex(5000)
             }
 
-            if preferences.showFloatingControlPill {
+            if activeDC == 1 && preferences.showFloatingControlPill {
                 SecureStealthOverlay(
                     passThroughTransparent: true,
                     isProtected: preferences.streamProofMode
@@ -200,6 +274,17 @@ struct ContentView: View {
                 .ignoresSafeArea()
                 .transition(.opacity)
                 .zIndex(9999)
+            }
+
+            if !controller.isLoading || isMultiMounted {
+                SecureStealthOverlay(
+                    passThroughTransparent: true,
+                    isProtected: preferences.streamProofMode
+                ) {
+                    dualDCSwitcherOverlay
+                }
+                .ignoresSafeArea()
+                .zIndex(9998)
             }
 
             if showControls {
@@ -309,6 +394,28 @@ struct ContentView: View {
                 }
                 .preferredColorScheme(.dark)
                 .tint(discordBlurple)
+            }
+        }
+        .sheet(isPresented: multiPopupSheetPresented) {
+            if let popup = multiController.popupWebView {
+                NavigationStack {
+                    PopupWebViewSheet(webView: popup)
+                        .ignoresSafeArea(edges: .bottom)
+                        .navigationTitle(popup.url?.host ?? "DC 2 Multi")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbarBackground(discordDarkBG, for: .navigationBar)
+                        .toolbarBackground(.visible, for: .navigationBar)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("Listo") {
+                                    multiController.dismissPopup()
+                                }
+                                .fontWeight(.semibold)
+                            }
+                        }
+                }
+                .preferredColorScheme(.dark)
+                .tint(discordGreen)
             }
         }
     }
@@ -707,6 +814,174 @@ struct ContentView: View {
         .shadow(color: .black.opacity(0.55), radius: 14, x: 0, y: 6)
     }
 
+    // MARK: - Dual-DC Switcher (DC 1 Pro Optimizado <-> DC 2 Multi Limpio Sin Cortes)
+
+    private var dualDCSwitcherOverlay: some View {
+        let liveOffset = CGSize(
+            width: dualPillOffset.width + dualPillDragDelta.width,
+            height: dualPillOffset.height + dualPillDragDelta.height
+        )
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                dualDCSwitcherBody
+                    .fixedSize()
+                    .stealthInteractiveHitArea(offset: liveOffset)
+                    .offset(x: liveOffset.width, y: liveOffset.height)
+                    .gesture(
+                        DragGesture(minimumDistance: 6)
+                            .updating() { value, state, _ in
+                                state = value.translation
+                            }
+                            .onEnded { value in
+                                dualPillOffset.width += value.translation.width
+                                dualPillOffset.height += value.translation.height
+                            }
+                    )
+                Spacer()
+            }
+            Spacer()
+        }
+        .padding(.top, 8)
+        .padding(.leading, 10)
+        .padding(.trailing, 10)
+    }
+
+    private var dualDCSwitcherBody: some View {
+        HStack(spacing: 4) {
+            Button {
+                switchToDC(1)
+            } label: {
+                Text("DC 1")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(activeDC == 1 ? .white : .white.opacity(0.72))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(activeDC == 1 ? discordBlurple : Color.white.opacity(0.08))
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cambiar a Discord 1 principal")
+
+            Button {
+                switchToDC(2)
+            } label: {
+                HStack(spacing: 4) {
+                    if isMultiMounted {
+                        Circle()
+                            .fill(discordGreen)
+                            .frame(width: 6, height: 6)
+                    }
+                    Text(isMultiMounted ? "DC 2" : "+DC 2")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(activeDC == 2 ? .white : .white.opacity(0.82))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(activeDC == 2 ? discordGreen : Color.white.opacity(0.08))
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cambiar a Discord 2 Multi limpio")
+
+            if isMultiMounted {
+                Button {
+                    toggleDC1RemoteMute()
+                } label: {
+                    Image(systemName: dc1RemoteMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(dc1RemoteMuted ? .white : .white.opacity(0.88))
+                        .frame(width: 24, height: 24)
+                        .background(
+                            Circle()
+                                .fill(dc1RemoteMuted ? discordRed : Color.white.opacity(0.10))
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(dc1RemoteMuted ? "Activar audio remoto de DC 1" : "Silenciar audio remoto de DC 1 para escuchar solo DC 2")
+            }
+
+            if activeDC == 2 && isMultiMounted {
+                Button {
+                    DiscordUtilsModule.shared.triggerLightHaptic()
+                    multiController.reload()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .frame(width: 22, height: 24)
+                        .background(Circle().fill(Color.white.opacity(0.10)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Recargar DC 2 Multi")
+
+                Button {
+                    closeDC2Multi()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .frame(width: 22, height: 24)
+                        .background(Circle().fill(discordRed.opacity(0.85)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cerrar DC 2 Multi y liberar RAM")
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background(
+            Capsule(style: .continuous)
+                .fill(discordSurface.opacity(0.95))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke((activeDC == 2 ? discordGreen : discordBlurple).opacity(0.55), lineWidth: 1.2)
+                )
+        )
+        .shadow(color: .black.opacity(0.5), radius: 10, x: 0, y: 4)
+    }
+
+    private func switchToDC(_ target: Int) {
+        DiscordUtilsModule.shared.triggerLightHaptic()
+        if target == 2 {
+            if !isMultiMounted {
+                isMultiMounted = true
+            }
+            activeDC = 2
+            showQuickZoomBar = false
+            controller.setDualDCBackgroundMode(true)
+            multiController.setBackgroundMode(false)
+            multiController.ensureAudioAlive()
+        } else {
+            activeDC = 1
+            controller.setDualDCBackgroundMode(false)
+            if isMultiMounted {
+                multiController.setBackgroundMode(true)
+                multiController.ensureAudioAlive()
+            }
+        }
+    }
+
+    private func toggleDC1RemoteMute() {
+        DiscordUtilsModule.shared.triggerLightHaptic()
+        dc1RemoteMuted.toggle()
+        controller.setDualDCRemoteMuted(dc1RemoteMuted)
+    }
+
+    private func closeDC2Multi() {
+        DiscordUtilsModule.shared.triggerLightHaptic()
+        activeDC = 1
+        isMultiMounted = false
+        controller.setDualDCBackgroundMode(false)
+        if dc1RemoteMuted {
+            dc1RemoteMuted = false
+            controller.setDualDCRemoteMuted(false)
+        }
+    }
+
     // MARK: - Helpers
 
     private func openControlsSheet() {
@@ -817,7 +1092,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v11.2")
+                    Text("Discord PC · v11.3")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }
