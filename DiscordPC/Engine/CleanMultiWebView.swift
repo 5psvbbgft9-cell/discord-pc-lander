@@ -456,18 +456,31 @@ struct CleanMultiWebView: UIViewRepresentable {
                 } catch (_) {}
                 return desc;
             }
+            const dc2LivePCs = new Set();
             function stabilizeAudioReceivers(pc) {
                 try {
                     if (!pc || typeof pc.getReceivers !== "function") return;
+                    if (pc.connectionState === "closed" || pc.signalingState === "closed") { dc2LivePCs.delete(pc); return; }
+                    dc2LivePCs.add(pc);
+                    if (!pc.__landerDC2TrackStabBound) {
+                        pc.__landerDC2TrackStabBound = true;
+                        try {
+                            pc.addEventListener("track", () => stabilizeAudioReceivers(pc));
+                            pc.addEventListener("connectionstatechange", () => {
+                                if (pc.connectionState === "closed" || pc.connectionState === "failed") dc2LivePCs.delete(pc);
+                                else if (pc.connectionState === "connected") stabilizeAudioReceivers(pc);
+                            });
+                        } catch (_) {}
+                    }
                     const recs = pc.getReceivers();
                     for (let i = 0; i < recs.length; i++) {
                         const r = recs[i];
                         if (!r || !r.track || r.track.kind !== "audio") continue;
                         try {
-                            if ("jitterBufferTarget" in r && r.jitterBufferTarget !== 60) {
-                                r.jitterBufferTarget = 60;
-                            } else if ("playoutDelayHint" in r && r.playoutDelayHint !== 0.06) {
-                                r.playoutDelayHint = 0.06;
+                            if ("jitterBufferTarget" in r && r.jitterBufferTarget !== 90) {
+                                r.jitterBufferTarget = 90;
+                            } else if ("playoutDelayHint" in r && r.playoutDelayHint !== 0.09) {
+                                r.playoutDelayHint = 0.09;
                             }
                         } catch (_) {}
                     }
@@ -669,6 +682,9 @@ struct CleanMultiWebView: UIViewRepresentable {
                     if (dc2SilentCtx && dc2SilentCtx.state === "running") {
                         dc2SilentCtx.suspend().catch(() => {});
                     }
+                } catch (_) {}
+                try {
+                    dc2LivePCs.forEach((pc) => stabilizeAudioReceivers(pc));
                 } catch (_) {}
                 try {
                     liveAudios.forEach((el) => {
