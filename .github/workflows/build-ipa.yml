@@ -102,7 +102,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Empaquetar archivo DiscordPC-Lander.ipa (v11.3 Pro — Dual-DC Simultáneo: DC 1 Optimizado + DC 2 Multi Limpio Sin Cortes)
+      - name: Empaquetar archivo DiscordPC-Lander.ipa (v11.3 Pro Dual-DC Simultáneo)
         run: |
           mkdir -p build/Payload
           cp -a build/DiscordPC.xcarchive/Products/Applications/DiscordPC.app build/Payload/
