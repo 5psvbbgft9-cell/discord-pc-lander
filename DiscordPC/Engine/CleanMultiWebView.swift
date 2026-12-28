@@ -332,15 +332,15 @@ struct CleanMultiWebView: UIViewRepresentable {
                 host.endsWith(".discordapp.com");
             if (!isDiscordHost) return;
 
-            // 1. Keep iOS WebKit AudioSession on "playback" (matches DC #1 A2DP Split -> 48kHz Stereo A2DP + iPhone mic)
-            function ensurePlaybackSession() {
+            // 1. Keep iOS WebKit AudioSession on mixable "ambient" (never exclusive playback) (matches DC #1 A2DP Split -> 48kHz Stereo A2DP + iPhone mic)
+            function ensureAmbientMixSession() {
                 try {
-                    if (navigator.audioSession && typeof navigator.audioSession === "object" && navigator.audioSession.type !== "playback") {
-                        navigator.audioSession.type = "playback";
+                    if (navigator.audioSession && typeof navigator.audioSession === "object" && navigator.audioSession.type !== "ambient") {
+                        navigator.audioSession.type = "ambient";
                     }
                 } catch (_) {}
             }
-            ensurePlaybackSession();
+            ensureAmbientMixSession();
 
             // 2. Keep document visibility permanently "visible" so Discord Web never pauses remote audio in background
             try {
@@ -460,7 +460,7 @@ struct CleanMultiWebView: UIViewRepresentable {
                 if (md) {
                     const origGUM = typeof md.getUserMedia === "function" ? md.getUserMedia.bind(md) : null;
                     md.getUserMedia = function(constraints) {
-                        ensurePlaybackSession();
+                        ensureAmbientMixSession();
                         const wantsAudio = Boolean(constraints && constraints.audio);
                         const wantsVideo = Boolean(constraints && constraints.video);
                         if (wantsAudio && !wantsVideo) {
@@ -597,7 +597,7 @@ struct CleanMultiWebView: UIViewRepresentable {
             window.__landerCleanMultiKeepAlive = keepCleanAudioAlive;
             setInterval(keepCleanAudioAlive, 6000);
             const unlockStereo = () => {
-                ensurePlaybackSession();
+                ensureAmbientMixSession();
                 keepCleanAudioAlive();
             };
             window.addEventListener("pointerdown", unlockStereo, { capture: true, passive: true });
