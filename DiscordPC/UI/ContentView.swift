@@ -90,7 +90,9 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            DiscordBackgroundLayer(preferences: preferences, manager: backgroundManager)
+            if activeDC == 1 {
+                DiscordBackgroundLayer(preferences: preferences, manager: backgroundManager)
+            }
 
             // DC #2 (Clean Multi): mounted permanently once opened, ALWAYS opacity(1) so WebKit
             // NEVER pauses or cuts out DC #2 audio while you use DC #1!
@@ -1093,7 +1095,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v11.3")
+                    Text("Discord PC · v11.3.1")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }

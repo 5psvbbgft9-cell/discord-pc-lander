@@ -1835,6 +1835,13 @@ enum DesktopIdentityScripts {
                         if (el && !el.__yexOwn && !el.__landerBoostAnchor) {
                             const baseVol = readRealElementVolume(el);
                             writeNativeElementVolume(el, baseVol * scalar);
+                            if (window.__landerDualDCRemoteMuted) {
+                                el.__landerMutedByDualDC = true;
+                                el.muted = true;
+                            } else if (el.__landerMutedByDualDC) {
+                                el.__landerMutedByDualDC = false;
+                                el.muted = false;
+                            }
                         }
                     } catch (_) {}
                 }
@@ -1860,6 +1867,14 @@ enum DesktopIdentityScripts {
                 for (const el of Array.from(trackedRemoteAudioEls)) {
                     try {
                         if (!el || el.__yexOwn || el.__landerBoostAnchor) continue;
+                        if (window.__landerDualDCRemoteMuted) {
+                            el.__landerMutedByDualDC = true;
+                            if (!el.muted) el.muted = true;
+                            continue;
+                        } else if (el.__landerMutedByDualDC) {
+                            el.__landerMutedByDualDC = false;
+                            if (!el.__landerBoostState) el.muted = false;
+                        }
                         if (!el.__landerBoostState && el.__landerMutedByBooster) {
                             el.__landerMutedByBooster = false;
                             el.muted = false;
@@ -1885,6 +1900,16 @@ enum DesktopIdentityScripts {
                 if (!tracks || tracks.length === 0 || tracks.some((t) => t && t.__landerIsLocalMic)) {
                     teardownBoostForAudioEl(el);
                     return;
+                }
+                if (window.__landerDualDCRemoteMuted) {
+                    teardownBoostForAudioEl(el);
+                    el.__landerMutedByDualDC = true;
+                    el.muted = true;
+                    window.__landerRemoteRoutedToMasterBus = true;
+                    return;
+                } else if (el.__landerMutedByDualDC) {
+                    el.__landerMutedByDualDC = false;
+                    el.muted = false;
                 }
                 const scalar = Math.max(0.5, Math.min(3.0, remoteVoiceBoostPct / 100.0));
                 const liveCount = countLiveTrackedRemoteAudioEls();
@@ -2053,6 +2078,32 @@ enum DesktopIdentityScripts {
                 if (window.__landerHookBridge && typeof window.__landerHookBridge.syncTxGate === "function") {
                     try { window.__landerHookBridge.syncTxGate(); } catch (_) {}
                 }
+            };
+            window.__landerSetDualDCRemoteMuted = function (muted) {
+                const m = Boolean(muted);
+                window.__landerDualDCRemoteMuted = m;
+                if (m) {
+                    bypassAllRemoteWebAudioBoost();
+                    for (const el of Array.from(trackedRemoteAudioEls)) {
+                        try {
+                            if (!el || el.__yexOwn || el.__landerBoostAnchor || el.__landerSelfMonEl) continue;
+                            el.__landerMutedByDualDC = true;
+                            el.muted = true;
+                        } catch (_) {}
+                    }
+                } else {
+                    for (const el of Array.from(trackedRemoteAudioEls)) {
+                        try {
+                            if (!el || el.__yexOwn || el.__landerBoostAnchor || el.__landerSelfMonEl) continue;
+                            if (el.__landerMutedByDualDC) {
+                                el.__landerMutedByDualDC = false;
+                                el.muted = false;
+                            }
+                        } catch (_) {}
+                    }
+                    healRemoteAudioElements();
+                }
+                return m;
             };
 
             function applyX10ToPipeline(pipe) {

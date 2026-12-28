@@ -361,6 +361,9 @@ final class DesktopWebController: ObservableObject {
         let js = """
         try {
             window.__landerDualDCBg = \(flag);
+            if (document.documentElement) {
+                document.documentElement.classList.toggle('lander-dc1-bg', \(flag));
+            }
             if (window.__landerDualDC && typeof window.__landerDualDC.setBackgroundMode === 'function') {
                 window.__landerDualDC.setBackgroundMode(\(flag));
             }
@@ -379,21 +382,10 @@ final class DesktopWebController: ObservableObject {
         let js = """
         try {
             window.__landerDualDCRemoteMuted = \(flag);
-            if (window.__landerDualDC && typeof window.__landerDualDC.setRemotePlaybackMuted === 'function') {
+            if (typeof window.__landerSetDualDCRemoteMuted === 'function') {
+                window.__landerSetDualDCRemoteMuted(\(flag));
+            } else if (window.__landerDualDC && typeof window.__landerDualDC.setRemotePlaybackMuted === 'function') {
                 window.__landerDualDC.setRemotePlaybackMuted(\(flag));
-            } else {
-                var els = document.querySelectorAll('audio');
-                for (var i = 0; i < els.length; i++) {
-                    var a = els[i];
-                    if (!a || a.__landerSelfMonEl) continue;
-                    if (\(flag)) {
-                        if (a.__landerPreDualMute === undefined) a.__landerPreDualMute = Boolean(a.muted);
-                        a.muted = true;
-                    } else if (a.__landerPreDualMute !== undefined) {
-                        a.muted = a.__landerPreDualMute;
-                        delete a.__landerPreDualMute;
-                    }
-                }
             }
         } catch (_) {}
         """
@@ -1368,46 +1360,27 @@ struct DesktopWebView: UIViewRepresentable {
             )
         }
 
-        // 5. v11.3 Pro DC #1 Zero-Feature-Loss GPU/VRAM/DOM Optimization (keeps 100% of options intact)
+        // 5. v11.3.1 Pro DC #1 Zero-Lag Dual-DC Helper (ZERO content-visibility thrashing, ZERO querySelectorAll polling)
         userContent.addUserScript(
             WKUserScript(
                 source: #"""
                 (() => {
                     if (window.__landerDC1SwiftPerfInstalled) return;
                     window.__landerDC1SwiftPerfInstalled = true;
-                    function applyPerfCSS() {
+                    function applyDualBgCSS() {
                         try {
-                            if (document.getElementById('lander-dc1-swift-perf')) return;
+                            if (document.getElementById('lander-dc1-bg-css')) return;
                             const st = document.createElement('style');
-                            st.id = 'lander-dc1-swift-perf';
-                            st.textContent = [
-                                "[class*='backdrop_'],[class*='popout_'],[class*='modal_'],[class*='menu_']{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;}",
-                                "[class*='profileEffects_'],[class*='avatarDecoration_'],[class*='confetti_'],[class*='sparkle_']{animation:none!important;transition:none!important;}",
-                                "[class*='messageListItem_'],[class*='member_']{content-visibility:auto;contain-intrinsic-size:auto 48px;}"
-                            ].join('');
+                            st.id = 'lander-dc1-bg-css';
+                            st.textContent = "html.lander-dc1-bg video,html.lander-dc1-bg canvas{visibility:hidden!important;}";
                             (document.head || document.documentElement).appendChild(st);
                         } catch (_) {}
                     }
                     if (document.readyState === 'loading') {
-                        document.addEventListener('DOMContentLoaded', applyPerfCSS, { once: true });
+                        document.addEventListener('DOMContentLoaded', applyDualBgCSS, { once: true });
                     } else {
-                        applyPerfCSS();
+                        applyDualBgCSS();
                     }
-                    // Keep remote-mute enforced if DC #1 creates new <audio> tags while Dual-DC mute is active
-                    setInterval(() => {
-                        if (!window.__landerDualDCRemoteMuted) return;
-                        try {
-                            const els = document.querySelectorAll('audio');
-                            for (let i = 0; i < els.length; i++) {
-                                const a = els[i];
-                                if (!a || a.__landerSelfMonEl) continue;
-                                if (!a.muted) {
-                                    if (a.__landerPreDualMute === undefined) a.__landerPreDualMute = false;
-                                    a.muted = true;
-                                }
-                            }
-                        } catch (_) {}
-                    }, 1500);
                 })();
                 """#,
                 injectionTime: .atDocumentStart,

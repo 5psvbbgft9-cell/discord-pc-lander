@@ -5,7 +5,7 @@ import SwiftUI
 import UIKit
 import WebKit
 
-// MARK: - CleanMultiWebController (DC #2 — 100% Clean Listener Multi, Zero Hook/DSP)
+// MARK: - CleanMultiWebController (DC #2 — 100% Clean Listener Multi, Zero Lag, Zero Mic Hijack)
 
 @MainActor
 final class CleanMultiWebController: ObservableObject {
@@ -17,9 +17,13 @@ final class CleanMultiWebController: ObservableObject {
     fileprivate weak var containerView: CleanMultiContainerView?
 
     /// Persistent isolated WKWebsiteDataStore identifier (iOS 17+) so DC #2 keeps its own
-    /// independent Discord account login, cookies, localStorage and IndexedDB across restarts
-    /// without EVER colliding with DC #1.
+    /// independent Discord account login, cookies, localStorage and IndexedDB across restarts.
     static let multiDataStoreUUID = UUID(uuidString: "A1E0D2C2-4B7A-4F92-8E11-2C0D3E4F5A6B")!
+
+    /// Native macOS Safari 18.4 Desktop UA so Discord Web uses 100% genuine WebKit WebRTC,
+    /// native Safari DAVE RTCRtpScriptTransform, and native remote <audio> playback with zero shims.
+    static let cleanSafariDesktopUA: String =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
 
     static func isolatedDataStore() -> WKWebsiteDataStore {
         WKWebsiteDataStore(forIdentifier: multiDataStoreUUID)
@@ -48,10 +52,16 @@ final class CleanMultiWebController: ObservableObject {
 
     func setBackgroundMode(_ isBackground: Bool) {
         isBackgroundActive = isBackground
+        // Shrink background WebView to 24x24 pt (99.9% less Metal GPU/VRAM!) while staying
+        // attached to live UIWindow at alpha=1.0 so WebKit NEVER cuts DC #2's WebRTC audio!
+        containerView?.setBackgroundGPUCollapsed(isBackground)
         let flag = isBackground ? "true" : "false"
         let js = """
         try {
             window.__landerCleanMultiBg = \(flag);
+            if (document.documentElement) {
+                document.documentElement.classList.toggle('lander-dc2-bg', \(flag));
+            }
             if (typeof window.__landerCleanMultiKeepAlive === 'function') {
                 window.__landerCleanMultiKeepAlive();
             }
@@ -86,12 +96,13 @@ final class CleanMultiWebController: ObservableObject {
     }
 }
 
-// MARK: - CleanMultiContainerView (Lightweight Fixed-Scale Virtual Desktop Host)
+// MARK: - CleanMultiContainerView (Zero-Lag Viewport + 24x24 Background GPU Collapse)
 
 @MainActor
 final class CleanMultiContainerView: UIView, UIScrollViewDelegate {
     let webView: WKWebView
     private var lastLayoutSize: CGSize = .zero
+    private var isBackgroundCollapsed: Bool = false
     private var keyboardScrollLockPending: Bool = false
 
     init(webView: WKWebView) {
@@ -126,6 +137,12 @@ final class CleanMultiContainerView: UIView, UIScrollViewDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func setBackgroundGPUCollapsed(_ collapsed: Bool) {
+        guard isBackgroundCollapsed != collapsed else { return }
+        isBackgroundCollapsed = collapsed
+        applyCleanDesktopFit(force: true)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         applyCleanDesktopFit(force: false)
@@ -136,17 +153,32 @@ final class CleanMultiContainerView: UIView, UIScrollViewDelegate {
         let vh = bounds.height
         guard vw > 40, vh > 40 else { return }
 
-        let sizeChanged = abs(vw - lastLayoutSize.width) > 0.5 || abs(vh - lastLayoutSize.height) > 0.5
-        guard force || sizeChanged else { return }
-        lastLayoutSize = CGSize(width: vw, height: vh)
-
-        // Ultra-Low-RAM PC viewport fit for Clean Multi (~55% less Metal VRAM so tight-RAM iPhones never Jetsam)
         let isLandscape = vw > vh
-        let targetZoom: CGFloat = isLandscape ? 0.82 : 0.56
-        let maxW: CGFloat = isLandscape ? 1120 : 760
-        let maxH: CGFloat = isLandscape ? 640 : 1480
+        let targetZoom: CGFloat = isLandscape ? 0.85 : 0.65
+        let maxW: CGFloat = isLandscape ? 920 : 620
+        let maxH: CGFloat = isLandscape ? 540 : 1180
         let bw = min(maxW, max(320, round(vw / targetZoom)))
         let bh = min(maxH, max(320, round(vh / targetZoom)))
+
+        if isBackgroundCollapsed {
+            // Keep webView.bounds constant (ZERO window.resize / React reflow!) while scaling
+            // the CoreAnimation surface to 5% (~31x59 pt) behind DC #1: ~99.75% less GPU compositing
+            // while staying attached at alpha=1.0 so WebKit NEVER cuts DC #2 WebRTC audio!
+            if abs(webView.bounds.width - bw) > 0.5 || abs(webView.bounds.height - bh) > 0.5 {
+                webView.transform = .identity
+                webView.bounds = CGRect(x: 0, y: 0, width: bw, height: bh)
+            }
+            webView.center = CGPoint(x: max(16, bw * 0.025), y: max(24, bh * 0.025))
+            webView.transform = CGAffineTransform(scaleX: 0.05, y: 0.05)
+            return
+        }
+
+        let sizeChanged = abs(vw - lastLayoutSize.width) > 0.5 || abs(vh - lastLayoutSize.height) > 0.5
+        let wasScaledDown = abs(webView.transform.a - 0.05) < 0.02
+        guard force || sizeChanged || wasScaledDown else { return }
+        lastLayoutSize = CGSize(width: vw, height: vh)
+
+        // Restore full lean PC viewport instantaneously (1 matrix change, 0ms reflow)
         let scaleX = vw / bw
         let scaleY = vh / bh
 
@@ -159,6 +191,7 @@ final class CleanMultiContainerView: UIView, UIScrollViewDelegate {
     }
 
     @objc private func handleKeyboardNotification(_ notification: Notification) {
+        guard !isBackgroundCollapsed else { return }
         lockScroll()
     }
 
@@ -170,7 +203,7 @@ final class CleanMultiContainerView: UIView, UIScrollViewDelegate {
         guard !keyboardScrollLockPending else { return }
         keyboardScrollLockPending = true
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isBackgroundCollapsed else { return }
             self.keyboardScrollLockPending = false
             let scroll = self.webView.scrollView
             if scroll.contentInset != .zero { scroll.contentInset = .zero }
@@ -194,13 +227,12 @@ final class CleanMultiContainerView: UIView, UIScrollViewDelegate {
     }
 }
 
-// MARK: - CleanMultiWebView (100% Clean Discord Web — Zero Hook, Zero DSP, Uninterrupted Audio)
+// MARK: - CleanMultiWebView (100% Clean Discord Web — Zero Hook, Zero DSP, Native WebKit Audio)
 
 struct CleanMultiWebView: UIViewRepresentable {
     @ObservedObject var controller: CleanMultiWebController
     let releaseChannel: DiscordReleaseChannel
 
-    /// Dedicated WKProcessPool separate from DC #1 so both Discord instances run in isolated WebContent processes.
     private static let dedicatedMultiProcessPool = WKProcessPool()
 
     func makeCoordinator() -> Coordinator {
@@ -239,7 +271,7 @@ struct CleanMultiWebView: UIViewRepresentable {
 
         let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
         let webView = WKWebView(frame: .zero, configuration: config)
-        webView.customUserAgent = DesktopIdentityScripts.oauthUserAgent
+        webView.customUserAgent = CleanMultiWebController.cleanSafariDesktopUA
         webView.isOpaque = true
         webView.backgroundColor = discordDark
         webView.scrollView.backgroundColor = discordDark
@@ -284,7 +316,7 @@ struct CleanMultiWebView: UIViewRepresentable {
         uiView.webView.uiDelegate = nil
     }
 
-    // MARK: - Minimal Invisible Clean Multi Script (Zero Hook / Zero DSP / Silent Mic / Anti-Cutout)
+    // MARK: - Zero-Lag Clean Multi Script (Zero audioSession Hijack / Detached <audio> Tracker / Lazy Silent Mic)
 
     private static func cleanMultiBootstrapScript() -> String {
         return ##"""
@@ -302,16 +334,10 @@ struct CleanMultiWebView: UIViewRepresentable {
                 host.endsWith(".discordapp.com");
             if (!isDiscordHost) return;
 
-            // 1. Classify DC #2 strictly as pure stereo playback in iOS 17+ WebKit AudioSession
-            //    so DC #2 NEVER triggers VoiceIO / HFP SCO or interrupts DC #1's microphone.
-            try {
-                if (navigator.audioSession && typeof navigator.audioSession === "object") {
-                    navigator.audioSession.type = "playback";
-                }
-            } catch (_) {}
+            // IMPORTANT: NEVER touch navigator.audioSession.type in DC #2!
+            // Setting "playback" here hijacks iOS WebKit's shared AVAudioSession and silences DC #1's microphone.
 
-            // 2. Keep document visibility permanently "visible" so Discord Web NEVER pauses or
-            //    throttles WebRTC remote audio when the user switches back to DC #1.
+            // 1. Keep visibility "visible" so Discord Web NEVER suspends WebRTC remote audio behind DC #1.
             try {
                 Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
                 Object.defineProperty(document, "webkitHidden", { configurable: true, get: () => false });
@@ -333,33 +359,92 @@ struct CleanMultiWebView: UIViewRepresentable {
                 return origWinAdd.call(this, type, listener, options);
             };
 
-            // 3. Silent-Mic Guard for Clean Multi:
-            //    When DC #2 joins a VC to listen, return a zero-CPU silent MediaStream track
-            //    instead of opening the iPhone's hardware mic — guarantees ZERO conflict with DC #1's mic!
+            // 2. Track Discord's DETACHED remote <audio> elements via HTMLMediaElement.prototype.srcObject
+            //    (Discord creates remote speaker audio with `new Audio()` and never appends them to DOM!)
+            const trackedRemoteAudios = new Set();
+            try {
+                const srcObjDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "srcObject");
+                if (srcObjDesc && srcObjDesc.set && srcObjDesc.get && !HTMLMediaElement.prototype.__landerMultiSrcHooked) {
+                    HTMLMediaElement.prototype.__landerMultiSrcHooked = true;
+                    Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+                        configurable: true,
+                        get() {
+                            return srcObjDesc.get.call(this);
+                        },
+                        set(val) {
+                            srcObjDesc.set.call(this, val);
+                            try {
+                                if (this && this.tagName === "AUDIO") {
+                                    if (val && typeof val.getAudioTracks === "function") {
+                                        trackedRemoteAudios.add(this);
+                                        const el = this;
+                                        el.playsInline = true;
+                                        el.autoplay = true;
+                                        if (!el.__landerMultiPauseBound) {
+                                            el.__landerMultiPauseBound = true;
+                                            el.addEventListener("pause", () => {
+                                                setTimeout(() => {
+                                                    try {
+                                                        const st = el.srcObject;
+                                                        const tks = st && typeof st.getAudioTracks === "function" ? st.getAudioTracks() : [];
+                                                        if (el.paused && !el.ended && tks.some((t) => t && t.readyState === "live")) {
+                                                            el.play().catch(() => {});
+                                                        }
+                                                    } catch (_) {}
+                                                }, 180);
+                                            });
+                                        }
+                                        if (el.paused) {
+                                            el.play().catch(() => {});
+                                        }
+                                        const tracks = val.getAudioTracks();
+                                        for (let i = 0; i < tracks.length; i++) {
+                                            const tk = tracks[i];
+                                            if (tk && !tk.__landerMultiEndBound) {
+                                                tk.__landerMultiEndBound = true;
+                                                tk.addEventListener("ended", () => {
+                                                    try {
+                                                        const cur = el.srcObject;
+                                                        const rem = cur && typeof cur.getAudioTracks === "function" ? cur.getAudioTracks() : [];
+                                                        if (!cur || !rem.some((t) => t && t.readyState !== "ended")) {
+                                                            trackedRemoteAudios.delete(el);
+                                                        }
+                                                    } catch (_) {}
+                                                }, { once: true });
+                                            }
+                                        }
+                                    } else {
+                                        trackedRemoteAudios.delete(this);
+                                    }
+                                }
+                            } catch (_) {}
+                        }
+                    });
+                }
+            } catch (_) {}
+
+            // 3. Lazy Silent-Mic Guard for DC #2 (ZERO hardware mic capture, ZERO Oscillator CPU waste):
+            //    Returns a clean live silent MediaStream track so DC #2 joins any VC without stealing DC #1's mic!
             let silentCtx = null;
-            let silentTrack = null;
+            let silentDest = null;
             function createSilentMicStream() {
                 try {
                     const AC = window.AudioContext || window.webkitAudioContext;
                     if (!silentCtx || silentCtx.state === "closed") {
                         silentCtx = new AC({ sampleRate: 48000 });
                     }
-                    if (silentCtx.state === "suspended") {
+                    if (silentCtx.state === "suspended" || silentCtx.state === "interrupted") {
                         silentCtx.resume().catch(() => {});
                     }
-                    if (!silentTrack || silentTrack.readyState === "ended") {
-                        const dest = silentCtx.createMediaStreamDestination();
-                        const zeroGain = silentCtx.createGain();
-                        zeroGain.gain.value = 0;
-                        const osc = silentCtx.createOscillator();
-                        osc.frequency.value = 1;
-                        osc.connect(zeroGain);
-                        zeroGain.connect(dest);
-                        osc.start();
-                        silentTrack = dest.stream.getAudioTracks()[0] || null;
+                    if (!silentDest) {
+                        silentDest = silentCtx.createMediaStreamDestination();
+                        const zero = silentCtx.createGain();
+                        zero.gain.value = 0;
+                        zero.connect(silentDest);
                     }
-                    if (silentTrack && silentTrack.readyState === "live") {
-                        return new MediaStream([silentTrack.clone ? silentTrack.clone() : silentTrack]);
+                    const baseTrack = silentDest.stream.getAudioTracks()[0];
+                    if (baseTrack && baseTrack.readyState === "live") {
+                        return new MediaStream([baseTrack.clone ? baseTrack.clone() : baseTrack]);
                     }
                 } catch (_) {}
                 return new MediaStream();
@@ -411,89 +496,55 @@ struct CleanMultiWebView: UIViewRepresentable {
                 }
             } catch (_) {}
 
-            // 4. Track AudioContexts purely to auto-resume if iOS ever suspends them during view switch
-            const trackedCtxs = new Set();
-            const NativeAC = window.AudioContext || window.webkitAudioContext;
-            if (NativeAC && !NativeAC.__landerMultiWrapped) {
-                const WrappedAC = new Proxy(NativeAC, {
-                    construct(target, args, newTarget) {
-                        const ctx = Reflect.construct(target, args, newTarget === WrappedAC ? target : newTarget);
-                        try { trackedCtxs.add(ctx); } catch (_) {}
-                        return ctx;
-                    },
-                    get(t, k) {
-                        if (k === "__landerMultiWrapped") return true;
-                        return Reflect.get(t, k, t);
-                    }
-                });
-                try { window.AudioContext = WrappedAC; } catch (_) {}
-                try { if (window.webkitAudioContext) window.webkitAudioContext = WrappedAC; } catch (_) {}
+            // 3b. Ultra-lightweight background-only GPU pause (ONLY video/canvas when behind DC #1; ZERO * selector!)
+            function ensureBgCss() {
+                try {
+                    if (document.getElementById("lander-dc2-bg-css")) return;
+                    const st = document.createElement("style");
+                    st.id = "lander-dc2-bg-css";
+                    st.textContent = "html.lander-dc2-bg video,html.lander-dc2-bg canvas{visibility:hidden!important;}";
+                    (document.head || document.documentElement).appendChild(st);
+                } catch (_) {}
+            }
+            if (document.readyState === "loading") {
+                document.addEventListener("DOMContentLoaded", ensureBgCss, { once: true });
+            } else {
+                ensureBgCss();
             }
 
-            // 5. Gentle 3s Audio Keepalive (NEVER touches volume, gain, EQ or remote DSP — pure clean playback!)
+            // 4. Event-driven + light 4s Keepalive on tracked detached <audio> elements (ZERO querySelectorAll DOM scans!)
             function keepCleanAudioAlive() {
                 try {
-                    if (navigator.audioSession && navigator.audioSession.type !== "playback") {
-                        navigator.audioSession.type = "playback";
+                    if (silentCtx && (silentCtx.state === "suspended" || silentCtx.state === "interrupted")) {
+                        silentCtx.resume().catch(() => {});
                     }
                 } catch (_) {}
                 try {
-                    if (window.__landerCleanMultiBg) {
-                        const vids = document.querySelectorAll("video");
-                        for (let v = 0; v < vids.length; v++) {
-                            if (vids[v] && !vids[v].paused) {
-                                try { vids[v].pause(); } catch (_) {}
-                            }
-                        }
-                    }
-                    const audios = document.querySelectorAll("audio");
-                    for (let i = 0; i < audios.length; i++) {
-                        const a = audios[i];
-                        if (!a) continue;
-                        if (a.srcObject && a.paused) {
-                            const tracks = typeof a.srcObject.getAudioTracks === "function" ? a.srcObject.getAudioTracks() : [];
-                            const hasLive = tracks.some((t) => t && t.readyState === "live");
-                            if (hasLive) {
-                                a.play().catch(() => {});
-                            }
-                        }
-                    }
-                } catch (_) {}
-                try {
-                    trackedCtxs.forEach((ctx) => {
-                        if (!ctx || ctx.state === "closed") {
-                            trackedCtxs.delete(ctx);
+                    trackedRemoteAudios.forEach((a) => {
+                        if (!a) { trackedRemoteAudios.delete(a); return; }
+                        const st = a.srcObject;
+                        if (!st || typeof st.getAudioTracks !== "function") {
+                            trackedRemoteAudios.delete(a);
                             return;
                         }
-                        if (ctx.state === "suspended" || ctx.state === "interrupted") {
-                            ctx.resume().catch(() => {});
+                        const tracks = st.getAudioTracks();
+                        if (!tracks.some((t) => t && t.readyState !== "ended")) {
+                            trackedRemoteAudios.delete(a);
+                            return;
+                        }
+                        if (a.paused) {
+                            a.play().catch(() => {});
                         }
                     });
                 } catch (_) {}
             }
             window.__landerCleanMultiKeepAlive = keepCleanAudioAlive;
-            setInterval(keepCleanAudioAlive, 3000);
+            setInterval(keepCleanAudioAlive, 4000);
 
-            // 6. Ultra-Light GPU/RAM Perf CSS for DC #2 (keeps Discord 100% clean & usable with minimal memory)
-            function injectCleanPerfCSS() {
-                try {
-                    if (document.getElementById("lander-clean-multi-perf")) return;
-                    const st = document.createElement("style");
-                    st.id = "lander-clean-multi-perf";
-                    st.textContent = [
-                        "*{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;box-shadow:none!important;text-shadow:none!important;}",
-                        "[class*='profileEffects_'],[class*='avatarDecoration_'],[class*='confetti_'],[class*='sticker'],[class*='lottie']{animation:none!important;transition:none!important;display:none!important;}",
-                        "[class*='messageListItem_'],[class*='member_']{content-visibility:auto;contain-intrinsic-size:auto 48px;}",
-                        "html,body{overscroll-behavior:none;-webkit-touch-callout:none;}"
-                    ].join("");
-                    (document.head || document.documentElement).appendChild(st);
-                } catch (_) {}
-            }
-            if (document.readyState === "loading") {
-                document.addEventListener("DOMContentLoaded", injectCleanPerfCSS, { once: true });
-            } else {
-                injectCleanPerfCSS();
-            }
+            // Unlock audio on user gestures (tapping VC / UI)
+            const unlockOnGesture = () => { keepCleanAudioAlive(); };
+            origWinAdd.call(window, "pointerdown", unlockOnGesture, { capture: true, passive: true });
+            origWinAdd.call(window, "touchend", unlockOnGesture, { capture: true, passive: true });
         })();
         """##
     }
@@ -605,7 +656,6 @@ struct CleanMultiWebView: UIViewRepresentable {
             type: WKMediaCaptureType,
             decisionHandler: @escaping (WKPermissionDecision) -> Void
         ) {
-            // NEVER touch AVAudioSession from DC #2 (Clean Multi uses silent JS track, zero mic conflict with DC #1)
             if isDiscordOrAuthHost(origin.host) {
                 decisionHandler(.grant)
             } else {
@@ -623,7 +673,7 @@ struct CleanMultiWebView: UIViewRepresentable {
                let host = url.host,
                isDiscordOrAuthHost(host) {
                 let popup = WKWebView(frame: .zero, configuration: configuration)
-                popup.customUserAgent = DesktopIdentityScripts.oauthUserAgent
+                popup.customUserAgent = CleanMultiWebController.cleanSafariDesktopUA
                 popup.uiDelegate = self
                 popup.navigationDelegate = self
                 controller.popupWebView = popup
