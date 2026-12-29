@@ -683,6 +683,38 @@ struct StealthHookWebView: UIViewRepresentable {
                     return false;
                 }
 
+                function ensureMinClearOfTopPills(rEl) {
+                    if (!rEl) return;
+                    try {
+                        const pill = rEl.querySelector(".ym-pill");
+                        if (pill && !pill.__landerTapReopen) {
+                            pill.__landerTapReopen = true;
+                            pill.addEventListener("click", (ev) => {
+                                if (ev && ev.target && ev.target.closest && ev.target.closest("button")) return;
+                                const exp = rEl.querySelector("#ym-p-exp");
+                                if (exp && typeof exp.click === "function") exp.click();
+                            });
+                        }
+                        if (rEl.classList && rEl.classList.contains("ym-min")) {
+                            const curTop = parseFloat(rEl.style.top);
+                            const curLeft = parseFloat(rEl.style.left);
+                            const rect = (typeof rEl.getBoundingClientRect === "function") ? rEl.getBoundingClientRect() : null;
+                            const topPx = isFinite(curTop) ? curTop : (rect ? rect.top : 0);
+                            const leftPx = isFinite(curLeft) ? curLeft : (rect ? rect.left : 0);
+                            // Keep minimized pill clear of top-left DC 1 / +DC 2 switcher (zIndex 9998 at y:8..48, x:8..210)
+                            if (topPx < 58 && leftPx < 225) {
+                                rEl.style.top = "60px";
+                                if (typeof window.__landerResetStealthRectCache === "function") {
+                                    window.__landerResetStealthRectCache();
+                                }
+                                if (typeof window.__landerReportStealthRects === "function") {
+                                    window.__landerReportStealthRects(true);
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                }
+
                 function mountRealMeter() {
                     injectMeterCSS();
                     const root = document.getElementById("yex-root");
@@ -691,6 +723,7 @@ struct StealthHookWebView: UIViewRepresentable {
                     let box = document.getElementById("lander-real-meter");
                     if (box) {
                         placeMeterAfterHeader(root, box);
+                        ensureMinClearOfTopPills(root);
                         return;
                     }
 
@@ -722,6 +755,7 @@ struct StealthHookWebView: UIViewRepresentable {
 
                     // Always place BELOW .ym-hdr ("by lander" + minimize/close buttons), NEVER above .ym-pill!
                     placeMeterAfterHeader(root, box);
+                    ensureMinClearOfTopPills(root);
 
                     const rstBtn = document.getElementById("lrm-rst");
                     if (rstBtn) {
@@ -736,15 +770,17 @@ struct StealthHookWebView: UIViewRepresentable {
                         root.__landerLegacyObs = true;
                         let obsTimer = null;
                         const obs = new MutationObserver(() => {
+                            ensureMinClearOfTopPills(root);
                             if (obsTimer) return;
                             obsTimer = setTimeout(() => {
                                 obsTimer = null;
                                 hideLegacyMeterAndButtons();
                                 const cur = document.getElementById("lander-real-meter");
                                 if (cur) placeMeterAfterHeader(root, cur);
-                            }, 180);
+                                ensureMinClearOfTopPills(root);
+                            }, 120);
                         });
-                        obs.observe(root, { childList: true, subtree: true });
+                        obs.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
                     }
                 }
 

@@ -295,9 +295,32 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         }
     }
 
-    func stop() {
+    func stop(reason: String = "", preserveError: Bool = false) {
         stateQueue.async { [weak self] in
-            self?.stopInternal(emitClosed: true)
+            guard let self else { return }
+            let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            let keepErr = preserveError || !cleanReason.isEmpty
+            self.stopInternal(emitClosed: !keepErr)
+            if keepErr {
+                let errText = !cleanReason.isEmpty ? cleanReason : (self.lastFailureReason.isEmpty ? "ws_closed" : self.lastFailureReason)
+                self.publishUI(stage: "fallback", label: "Fallback WebKit (\(errText))", connected: false, error: errText)
+            }
+        }
+    }
+
+    func recordJSBridgeTrace(stage: String, detail: String, isError: Bool = false) {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            if self.isTransportReady && !isError {
+                return
+            }
+            let st = stage.isEmpty ? "trace" : stage
+            let msg = detail.isEmpty ? st : detail
+            if isError {
+                self.publishUI(stage: st, label: msg, connected: false, error: msg)
+            } else if !self.isTransportReady {
+                self.publishUI(stage: st, label: msg, connected: false)
+            }
         }
     }
 

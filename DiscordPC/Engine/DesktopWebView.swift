@@ -2058,7 +2058,16 @@ struct DesktopWebView: UIViewRepresentable {
                     )
                     replyHandler(["ok": true], nil)
                 case "nativeStop":
-                    DiscordNativeVoiceEngine.shared.stop()
+                    let reason = (body["reason"] as? String) ?? ""
+                    let code = (body["code"] as? NSNumber)?.intValue ?? 1000
+                    let preserveErr = (code >= 4000) || !reason.isEmpty
+                    DiscordNativeVoiceEngine.shared.stop(reason: reason, preserveError: preserveErr)
+                    replyHandler(["ok": true], nil)
+                case "nativeTrace":
+                    let stage = (body["stage"] as? String) ?? "trace"
+                    let detail = (body["detail"] as? String) ?? ""
+                    let isErr = (body["isError"] as? NSNumber)?.boolValue ?? false
+                    DiscordNativeVoiceEngine.shared.recordJSBridgeTrace(stage: stage, detail: detail, isError: isErr)
                     replyHandler(["ok": true], nil)
                 case "nativeState":
                     let sMute = body["selfMute"] as? Bool

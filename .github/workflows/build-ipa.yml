@@ -128,15 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="DiscordPC-Lander.ipa v12.4 Pro — Fix Hook Minimizar/Reabrir + Medidor TX Vivo + Handshake Shakaz Voice v8/v9 Exacto: 1) Corregida la posición de #lander-real-meter (ahora siempre debajo de .ym-hdr y oculto en .ym-min para que al minimizar/cerrar nunca se tapen los botones de reabrir); 2) Corregida lectura en vivo de h.txDb / h.shakazPeakDb y n.txPeakDb + diagnóstico compacto real en el medidor; 3) Corregido op:4 WebRTC SDP al formato exacto de 7 líneas de Discord (m=audio ICE/SDP sin v=0/o=/s=/t= ni campo UDP mode), proxy WebSocket puro con Symbol.hasInstance compatible con Safari/WebKit, y soporte Voice Gateway v8/v9 con channel_id + codecs Opus PT 120 + op:3 inmediato; tamaño: ${IPA_SIZE}."
+          RELEASE_NOTES="DiscordPC-Lander.ipa v12.5 Pro — Bloqueo Inmutable Shakaz Voice v8/v9 + Replay ICE + Traza Real Swift + Fix Minimizar Hook: 1) Bloqueado window.__landerNativeVoiceEnabled=true (configurable:false, writable:false) y desactivados los setters legacy ('safe'/false) para que hooks viejos de Lander Guard nunca apaguen Shakaz; 2) Eliminado el cache bridgeSupported al inicio y ampliado el detector wss://*.discord.media* + replay de candidatos ICE tempranos hacia sinkPC; 3) Traza en vivo nativeTrace a Swift y nativeStop sin borrar errores reales a IDLE; 4) Despeje automático de #yex-root.ym-min por debajo de DC 1/+DC 2 (top>=60px) + toque directo en toda la píldora minimizada para reabrir; tamaño: ${IPA_SIZE}."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v12.4 Pro — Fix Hook + Medidor TX Vivo + Shakaz Voice v8/v9" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v12.5 Pro — Shakaz Voice v8/v9 Bloqueado + Replay ICE + Fix Hook" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v12.4 Pro — Fix Hook + Medidor TX Vivo + Shakaz Voice v8/v9" \
+              --title "Discord PC by lander v12.5 Pro — Shakaz Voice v8/v9 Bloqueado + Replay ICE + Fix Hook" \
               --notes "$RELEASE_NOTES"
           fi
 

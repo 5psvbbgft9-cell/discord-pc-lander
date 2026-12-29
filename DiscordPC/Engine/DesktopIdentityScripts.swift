@@ -2412,17 +2412,10 @@ enum DesktopIdentityScripts {
 
                 window.__landerAttachDirectShakazNow = function (_pc) {};
                 window.__landerAttachShakazToPC = function (_pc) {};
-                window.__landerSetShakazTxMode = function (m) {
-                    var mode = String(m || "").toLowerCase();
-                    if (mode === "off" || mode === "safe" || mode === "webkit") {
-                        if (typeof window.__landerSetNativeVoiceEnabled === "function") {
-                            window.__landerSetNativeVoiceEnabled(false);
-                        }
-                        return "safe";
-                    }
-                    if (typeof window.__landerSetNativeVoiceEnabled === "function") {
-                        window.__landerSetNativeVoiceEnabled(true);
-                    }
+                window.__landerSetShakazTxMode = function (_m) {
+                    // v12.5: Shakaz Native Voice is ALWAYS ON like PC discord_voice.node (legacy "safe" calls cannot disable it!)
+                    window.__landerNativeVoiceFallback = false;
+                    window.__landerNativeVoiceFallbackAt = 0;
                     return "native-udp-v8";
                 };
                 window.__landerGetShakazEncodeBitrate = function () {
@@ -2431,11 +2424,10 @@ enum DesktopIdentityScripts {
                 window.__landerSetShakazOpusActive = function (on) {
                     isActive = Boolean(on);
                 };
-                window.__landerSetShakazInjectorEnabled = function (on) {
-                    if (typeof window.__landerSetNativeVoiceEnabled === "function") {
-                        return window.__landerSetNativeVoiceEnabled(Boolean(on));
-                    }
-                    return false;
+                window.__landerSetShakazInjectorEnabled = function (_on) {
+                    window.__landerNativeVoiceFallback = false;
+                    window.__landerNativeVoiceFallbackAt = 0;
+                    return true;
                 };
                 window.__landerPushShakazOpusPacket = function (u8) {
                     if (!isActive || !u8 || !u8.byteLength) return;
@@ -2449,7 +2441,7 @@ enum DesktopIdentityScripts {
                         supported: true,
                         mode: natReady ? "native-udp-v8" : "safe",
                         encodeBitrate: window.__landerGetShakazEncodeBitrate(),
-                        enabled: Boolean(window.__landerNativeVoiceEnabled),
+                        enabled: true,
                         active: natReady || isActive,
                         nativeVoiceReady: natReady,
                         ports: natReady ? 1 : 0,
@@ -2475,10 +2467,19 @@ enum DesktopIdentityScripts {
             (function installNativeVoiceBypass() {
                 if (window.__landerNativeVoiceInstalled) return;
                 window.__landerNativeVoiceInstalled = true;
-                // v12.3: ALWAYS ON BY DEFAULT like PC discord_voice.node (never disabled by stale legacy toggles!)
+                // v12.5: PERMANENTLY ON BY DEFAULT like PC discord_voice.node (locked so legacy Lander Guard hooks can NEVER disable it!)
                 var STORAGE_KEY = "lander_native_voice_v1";
                 try { localStorage.setItem(STORAGE_KEY, "1"); } catch (_) {}
-                window.__landerNativeVoiceEnabled = true;
+                try {
+                    Object.defineProperty(window, "__landerNativeVoiceEnabled", {
+                        configurable: false,
+                        writable: false,
+                        enumerable: true,
+                        value: true
+                    });
+                } catch (_) {
+                    window.__landerNativeVoiceEnabled = true;
+                }
                 window.__landerNativeVoiceFallback = false;
                 window.__landerNativeVoiceFallbackAt = 0;
                 window.__landerVoiceChannelId = window.__landerVoiceChannelId || "";
@@ -2500,6 +2501,19 @@ enum DesktopIdentityScripts {
                     } catch (_) { return null; }
                 };
 
+                function sendNativeTrace(stage, detail, isError) {
+                    var h = getHandler();
+                    if (!h) return;
+                    try {
+                        h.postMessage({
+                            op: "nativeTrace",
+                            stage: String(stage || "trace"),
+                            detail: String(detail || ""),
+                            isError: Boolean(isError)
+                        }).catch(function () {});
+                    } catch (_) {}
+                }
+
                 function syncNativeAudioState() {
                     var h = getHandler();
                     if (!h) return;
@@ -2512,17 +2526,11 @@ enum DesktopIdentityScripts {
                     } catch (_) {}
                 }
 
-                window.__landerSetNativeVoiceEnabled = function (on) {
-                    var v = Boolean(on);
-                    window.__landerNativeVoiceEnabled = v;
+                window.__landerSetNativeVoiceEnabled = function (_on) {
                     window.__landerNativeVoiceFallback = false;
                     window.__landerNativeVoiceFallbackAt = 0;
-                    try { localStorage.setItem(STORAGE_KEY, v ? "1" : "0"); } catch (_) {}
-                    if (!v) {
-                        var h = getHandler();
-                        if (h) { try { h.postMessage({ op: "nativeStop" }).catch(function () {}); } catch (_) {} }
-                    }
-                    return v;
+                    try { localStorage.setItem(STORAGE_KEY, "1"); } catch (_) {}
+                    return true;
                 };
 
                 var NativeWS = window.WebSocket;
@@ -2743,7 +2751,15 @@ enum DesktopIdentityScripts {
                         }
 
                         return sinkPC.setRemoteDescription({ type: "offer", sdp: fullOffer })
-                            .then(function () { return sinkPC.createAnswer(); })
+                            .then(function () {
+                                // Replay any host ICE candidates voicePC already gathered BEFORE sinkPC existed!
+                                if (voicePC && Array.isArray(voicePC.__landerGatheredCandidates)) {
+                                    for (var ci = 0; ci < voicePC.__landerGatheredCandidates.length; ci++) {
+                                        try { sinkPC.addIceCandidate(voicePC.__landerGatheredCandidates[ci]).catch(function () {}); } catch (_) {}
+                                    }
+                                }
+                                return sinkPC.createAnswer();
+                            })
                             .then(function (ans) { return sinkPC.setLocalDescription(ans); })
                             .then(function () {
                                 if (sinkPC.iceGatheringState === "complete" && sinkPC.localDescription && sinkPC.localDescription.sdp) {
@@ -2901,6 +2917,7 @@ enum DesktopIdentityScripts {
                                 };
                             }
                             // Exact Discord WebRTC op:4 Session Description schema (NO UDP `mode` field!)
+                            sendNativeTrace("op4_sent", "op:4 SDP entregado a Discord Web", false);
                             deliverJSON({
                                 op: 4,
                                 d: {
@@ -2919,16 +2936,17 @@ enum DesktopIdentityScripts {
                         clearTimers();
                         closeSinkPeer();
                         stopFallbackNativeTxTap();
+                        var rStr = String(reason || "fallback");
                         window.__landerNativeVoiceFallback = true;
                         window.__landerNativeVoiceFallbackAt = Date.now();
                         window.__landerNativeVoiceStats = Object.assign({}, window.__landerNativeVoiceStats, {
-                            ready: false, active: false, fallbackReason: String(reason || "fallback")
+                            ready: false, active: false, fallbackReason: rStr
                         });
                         var h = getHandler();
-                        if (h) { try { h.postMessage({ op: "nativeStop" }).catch(function () {}); } catch (_) {} }
+                        if (h) { try { h.postMessage({ op: "nativeStop", code: 4000, reason: rStr }).catch(function () {}); } catch (_) {} }
                         if (self.readyState < 3) {
                             self.readyState = 3;
-                            emit("close", new CloseEvent("close", { code: 4000, reason: String(reason || "native_fallback"), wasClean: false }));
+                            emit("close", new CloseEvent("close", { code: 4000, reason: rStr, wasClean: false }));
                         }
                         if (activeProxy === self) activeProxy = null;
                     }
@@ -3031,6 +3049,7 @@ enum DesktopIdentityScripts {
                                 ? msg.d.sdp
                                 : (typeof msg.d.data === "string" ? msg.d.data : "op1_ready");
                             lastOp1Data = sdpStr;
+                            sendNativeTrace("op1_webrtc", "Recibido op:1 WebRTC de Discord Web", false);
                             deliverOp4ForOffer();
                         } else if (msg.op === 3) {
                             var tVal = (msg.d && typeof msg.d === "object" && msg.d.t !== undefined) ? msg.d.t : msg.d;
@@ -3056,7 +3075,11 @@ enum DesktopIdentityScripts {
                             ready: false, active: false, fallbackReason: errInfo
                         });
                         var h = getHandler();
-                        if (h) { try { h.postMessage({ op: "nativeStop" }).catch(function () {}); } catch (_) {} }
+                        if (h) {
+                            try {
+                                h.postMessage({ op: "nativeStop", code: cNum, reason: errInfo }).catch(function () {});
+                            } catch (_) {}
+                        }
                         self.readyState = 3;
                         if (activeProxy === self) activeProxy = null;
                         emit("close", new CloseEvent("close", { code: cNum, reason: reason || "", wasClean: cNum === 1000 }));
@@ -3078,28 +3101,23 @@ enum DesktopIdentityScripts {
                     return self;
                 }
 
-                // Synchronous bridge presence check (eliminates async race at boot) + live verification
-                var bridgeSupported = Boolean(getHandler());
-                var hProbe = getHandler();
-                if (hProbe) {
-                    try {
-                        hProbe.postMessage({ op: "stats" }).then(function (r) {
-                            bridgeSupported = Boolean(r && r.ok && typeof r.nativeStats === "string");
-                        }).catch(function () { bridgeSupported = false; });
-                    } catch (_) {}
-                }
-
                 function WrappedVoiceWebSocket(url, protocols) {
                     var u = String(url || "");
-                    var isVoiceMedia = /^wss:\/\/[^/]*\.discord\.media\b/i.test(u) && /[?&]v=\d+/i.test(u);
+                    var isVoiceMedia = /^\s*wss:\/\/[^/]*\.discord\.media(?::\d+)?(?:\/|\?|$)/i.test(u);
                     // Auto-clear transient fallback after 15s so a single hiccup never locks out Native Voice
                     if (window.__landerNativeVoiceFallback && window.__landerNativeVoiceFallbackAt > 0 && (Date.now() - window.__landerNativeVoiceFallbackAt) > 15000) {
                         window.__landerNativeVoiceFallback = false;
                         window.__landerNativeVoiceFallbackAt = 0;
                     }
-                    var hasLiveVoiceProxy = Boolean(activeProxy && activeProxy.readyState === 1);
-                    if (isVoiceMedia && !hasLiveVoiceProxy && bridgeSupported && window.__landerNativeVoiceEnabled === true && window.__landerNativeVoiceFallback !== true) {
-                        return createVoiceProxy(url, protocols);
+                    if (isVoiceMedia) {
+                        var hasLiveVoiceProxy = Boolean(activeProxy && activeProxy.readyState === 1);
+                        var hasHandlerNow = Boolean(getHandler());
+                        if (!hasLiveVoiceProxy && hasHandlerNow && window.__landerNativeVoiceFallback !== true) {
+                            sendNativeTrace("ws_intercept", "Interceptando " + u.replace(/^wss:\/\//i, "").split("/")[0], false);
+                            return createVoiceProxy(url, protocols);
+                        }
+                        var skipWhy = !hasHandlerNow ? "no_handler" : (hasLiveVoiceProxy ? "already_active" : "fallback_cooldown");
+                        sendNativeTrace("ws_skip", "Omitido (" + skipWhy + ")", skipWhy !== "already_active");
                     }
                     return protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
                 }
@@ -3126,6 +3144,14 @@ enum DesktopIdentityScripts {
             function registerTrackedPC(pc) {
                 if (!pc || pc.__landerSelfLoopback || pc.__landerTrackedPC) return;
                 pc.__landerTrackedPC = true;
+                pc.__landerGatheredCandidates = [];
+                try {
+                    pc.addEventListener("icecandidate", function (ev) {
+                        if (ev && ev.candidate && pc.__landerGatheredCandidates.length < 32) {
+                            pc.__landerGatheredCandidates.push(ev.candidate);
+                        }
+                    });
+                } catch (_) {}
                 window.__landerAllPCs.add(pc);
                 if (typeof window.__landerCleanupPreviousVC === "function") {
                     window.__landerCleanupPreviousVC(pc);
