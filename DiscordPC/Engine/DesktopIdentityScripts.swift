@@ -2850,14 +2850,18 @@ enum DesktopIdentityScripts {
                             if (origClose) { try { return origClose(); } catch (_) {} }
                         };
 
-                        emitPCStateEvents(pc, ["signalingstatechange", "iceconnectionstatechange", "connectionstatechange"], 5);
+                        emitPCStateEvents(pc, ["signalingstatechange", "iceconnectionstatechange"], 5);
                         setTimeout(function () {
                             if (st.closed) return;
                             st.iceGatheringState = "complete";
                             st.iceConnectionState = "connected";
+                            emitPCStateEvents(pc, ["icegatheringstatechange", "iceconnectionstatechange"], 0);
+                        }, 15);
+                        setTimeout(function () {
+                            if (st.closed) return;
                             st.connectionState = "connected";
                             sendNativeTrace("rtc_connected", "Voz conectada · Shakaz UDP", false);
-                            emitPCStateEvents(pc, ["icegatheringstatechange", "iceconnectionstatechange", "connectionstatechange"], 0);
+                            emitPCStateEvents(pc, ["connectionstatechange"], 0);
                         }, 25);
                     } else {
                         pc.__landerVirtState.remoteDesc = ansObj;
@@ -2938,17 +2942,18 @@ enum DesktopIdentityScripts {
                     var op1VideoCodec = "H264";
                     var nativeConnected = false;
                     var nativeMediaSessionId = "";
+                    var nativeDaveProto = 1;
                     var identified = false;
                     var closedByUser = false;
                     var connectWatchdog = null;
                     var currentPollMs = 80;
                     var endpointHost = "";
-                    var gatewayVersion = 8;
+                    var gatewayVersion = 9;
                     try {
                         var parsedUrl = new URL(String(url));
                         endpointHost = parsedUrl.host;
-                        var vParam = parseInt(parsedUrl.searchParams.get("v") || "8", 10);
-                        if (vParam >= 8 && vParam <= 9) gatewayVersion = vParam;
+                        var vParam = parseInt(parsedUrl.searchParams.get("v") || "9", 10);
+                        if (vParam >= 8) gatewayVersion = Math.min(9, vParam);
                     } catch (_) {}
 
                     function clearVirtualVoiceState() {
@@ -2974,7 +2979,9 @@ enum DesktopIdentityScripts {
                             window.__landerVirtualVoicePC = window.__landerLatestVoiceOffer.pc;
                         }
                         // Exact 7-line Discord WebRTC op:4 Session Description schema (NO UDP `mode` field!)
-                        sendNativeTrace("op4_sent", "op:4 SDP entregado -> virtualizando RTC", false);
+                        // CRITICAL (v12.7): MUST pass real DAVE protocol version (>= 1 on normal VCs/DMs) — sending 0 causes
+                        // Discord Web's _ensureDaveProtocolVersionAllowed("init", 0) to disconnect IMMEDIATELY with close code 4804!
+                        sendNativeTrace("op4_sent", "op:4 SDP (DAVE v" + nativeDaveProto + ") -> virtualizando RTC", false);
                         deliverJSON({
                             op: 4,
                             d: {
@@ -2983,7 +2990,7 @@ enum DesktopIdentityScripts {
                                 media_session_id: nativeMediaSessionId || "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
                                 sdp: formatDiscordCompactAnswerSDP(""),
                                 keyframe_interval: 0,
-                                dave_protocol_version: 0
+                                dave_protocol_version: nativeDaveProto
                             }
                         });
                     }
@@ -3043,6 +3050,9 @@ enum DesktopIdentityScripts {
                                             if (typeof ev.mediaSessionId === "string" && ev.mediaSessionId) {
                                                 nativeMediaSessionId = ev.mediaSessionId;
                                             }
+                                            if (typeof ev.daveProto === "number" && ev.daveProto >= 0) {
+                                                nativeDaveProto = ev.daveProto;
+                                            }
                                             if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
                                             if (currentPollMs < 240) schedulePolling(250);
                                             syncNativeAudioState();
@@ -3094,11 +3104,15 @@ enum DesktopIdentityScripts {
                             }, 10500);
                         } else if (msg.op === 1 && msg.d) {
                             if (Array.isArray(msg.d.codecs)) {
+                                var pickedVideo = false;
                                 for (var ci = 0; ci < msg.d.codecs.length; ci++) {
                                     var c = msg.d.codecs[ci];
                                     if (!c || !c.name) continue;
                                     if (c.type === "audio") op1AudioCodec = String(c.name);
-                                    else if (c.type === "video" && op1VideoCodec === "H264") op1VideoCodec = String(c.name);
+                                    else if (c.type === "video" && !pickedVideo) {
+                                        op1VideoCodec = String(c.name);
+                                        pickedVideo = true;
+                                    }
                                 }
                             }
                             var sdpStr = (typeof msg.d.sdp === "string" && msg.d.sdp)
@@ -3179,8 +3193,10 @@ enum DesktopIdentityScripts {
                             sendNativeTrace("ws_intercept", "Interceptando " + u.replace(/^wss:\/\//i, "").split("/")[0], false);
                             return createVoiceProxy(url, protocols);
                         }
-                        var skipWhy = !hasHandlerNow ? "no_handler" : (hasLiveVoiceProxy ? "already_active" : "fallback_cooldown");
-                        sendNativeTrace("ws_skip", "Omitido (" + skipWhy + ")", skipWhy !== "already_active");
+                        // Never overwrite Swift's real fallback error with "fallback_cooldown"!
+                        if (!hasHandlerNow) {
+                            sendNativeTrace("ws_skip", "Omitido (no_handler)", true);
+                        }
                     }
                     return protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
                 }
