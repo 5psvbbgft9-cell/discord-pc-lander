@@ -2190,6 +2190,7 @@ enum DesktopIdentityScripts {
                     const discordVolGain = ctx.createGain();
                     discordVolGain.gain.value = scalarToProgressiveGain(currentDiscordInputVol);
                     const dest = ctx.createMediaStreamDestination();
+                    dest.__landerX10TxDest = true;
                     const wantStereo = Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && VOICE_X10_CONFIG.stereo);
                     dest.channelCount = wantStereo ? 2 : 1;
 
@@ -2577,17 +2578,49 @@ enum DesktopIdentityScripts {
                     };
                 }
 
-                // Passively capture the pre-dest unclipped Float32 master bus whenever Hook or X10 connects to MediaStreamDestination
+                // v12.9 AUTHORITATIVE TX BUS RESOLVER + DC #1 GREEN RING ANALYSER HOOK:
+                // 1) Records exact dest -> bus mapping for EVERY MediaStreamAudioDestinationNode so Hook's real
+                //    `window.BienNodes.dest` (master.bus, post-mute + post-MP3 + post-FX) ALWAYS beats nativeMicDest / X10 / recDest!
+                // 2) Tags Discord Web's local mic VAD AnalyserNode so getFloatFrequencyData reflects real Shakaz UDP TX
+                //    (fixing BOTH iOS virtualized-PC -Infinity silence AND >0 dBFS rejection in Discord Web 510098.js:148!).
+                var txDestToBus = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+                var latestHookOrGenericBus = null;
+                var latestX10Bus = null;
+                var latestRawNativeMicBus = null;
+
                 if (typeof AudioNode !== "undefined" && AudioNode.prototype && !AudioNode.prototype.__landerTxBusSniff) {
                     AudioNode.prototype.__landerTxBusSniff = true;
                     var origConnect = AudioNode.prototype.connect;
                     AudioNode.prototype.connect = function (dest) {
                         try {
-                            if (dest && !dest.__landerIgnoreTxSniff && typeof MediaStreamAudioDestinationNode !== "undefined" && dest instanceof MediaStreamAudioDestinationNode && dest.context && this !== dest) {
-                                var curBus = window.__landerMasterTxBus;
-                                var hookOwnsLive = Boolean(curBus && curBus.hookOwned === true && curBus.ctx && curBus.ctx.state !== "closed");
-                                if (!hookOwnsLive && (!curBus || curBus.ctx !== dest.context || curBus.dest === dest)) {
-                                    window.__landerMasterTxBus = { ctx: dest.context, bus: this, dest: dest };
+                            if (dest && typeof MediaStreamAudioDestinationNode !== "undefined" && dest instanceof MediaStreamAudioDestinationNode && dest.context && this !== dest) {
+                                var entry = { ctx: dest.context, bus: this, dest: dest };
+                                if (dest.__landerNativeMicRawDest) {
+                                    latestRawNativeMicBus = entry;
+                                } else if (!dest.__landerIgnoreTxSniff) {
+                                    if (txDestToBus) txDestToBus.set(dest, entry);
+                                    if (dest.__landerX10TxDest) {
+                                        latestX10Bus = entry;
+                                    } else {
+                                        latestHookOrGenericBus = entry;
+                                    }
+                                    var curBus = window.__landerMasterTxBus;
+                                    var hookOwnsLive = Boolean(curBus && curBus.hookOwned === true && curBus.ctx && curBus.ctx.state !== "closed");
+                                    if (!hookOwnsLive && !dest.__landerX10TxDest) {
+                                        window.__landerMasterTxBus = entry;
+                                    }
+                                }
+                            } else if (dest && typeof AnalyserNode !== "undefined" && dest instanceof AnalyserNode && typeof MediaStreamAudioSourceNode !== "undefined" && this instanceof MediaStreamAudioSourceNode) {
+                                var ms = this.mediaStream;
+                                var isLocal = Boolean(ms && (ms.__landerIsLocalMic || (window.BienNodes && window.BienNodes.dest && window.BienNodes.dest.stream === ms)));
+                                if (!isLocal && ms && typeof ms.getAudioTracks === "function") {
+                                    var trs = ms.getAudioTracks();
+                                    for (var ti = 0; ti < trs.length; ti++) {
+                                        if (trs[ti] && trs[ti].__landerIsLocalMic) { isLocal = true; break; }
+                                    }
+                                }
+                                if (isLocal) {
+                                    dest.__landerIsDiscordMicAnalyser = true;
                                 }
                             }
                         } catch (_) {}
@@ -2595,97 +2628,287 @@ enum DesktopIdentityScripts {
                     };
                 }
 
+                if (typeof AnalyserNode !== "undefined" && AnalyserNode.prototype && typeof AnalyserNode.prototype.getFloatFrequencyData === "function" && !AnalyserNode.prototype.__landerVadRingPatched) {
+                    AnalyserNode.prototype.__landerVadRingPatched = true;
+                    var origGetFloatFreq = AnalyserNode.prototype.getFloatFrequencyData;
+                    AnalyserNode.prototype.getFloatFrequencyData = function (arr) {
+                        origGetFloatFreq.call(this, arr);
+                        if (!arr || !arr.length) return;
+                        try {
+                            // 1) Clamp >= 0 dB FFT bins (from >0 dBFS Shakaz Float32) to -0.5 dB so Discord Web's
+                            //    `t[e] > n && t[e] < 0` check NEVER discards >0 dBFS speech!
+                            for (var fi = 0; fi < arr.length; fi++) {
+                                if (arr[fi] >= 0) arr[fi] = -0.5;
+                            }
+                            // 2) For Discord Web's local mic VAD AnalyserNode while Shakaz Native UDP is active,
+                            //    mirror the exact live TX level going over UDP so DC #1's green ring matches DC #2 1:1!
+                            if (this.__landerIsDiscordMicAnalyser && window.__landerNativeVoiceStats && window.__landerNativeVoiceStats.ready) {
+                                if (window.__landerVoiceSelfMute) {
+                                    for (var mi = 4; mi < arr.length; mi++) arr[mi] = -100;
+                                } else {
+                                    var fresh = (Date.now() - (window.__landerLiveTxPeakAt || 0)) < 240;
+                                    var liveDb = fresh ? Number(window.__landerLiveTxPeakDb) : -80;
+                                    if (isFinite(liveDb) && liveDb > -58) {
+                                        var injectDb = Math.min(-0.5, Math.max(-52, liveDb));
+                                        var hi = Math.min(arr.length, 24);
+                                        for (var bi = 4; bi < hi; bi++) {
+                                            if (!(arr[bi] > injectDb && arr[bi] < 0)) arr[bi] = injectDb;
+                                        }
+                                    } else if (window.__landerHookMicHardMuted && !window.__landerHookMp3Playing) {
+                                        for (var si = 4; si < arr.length; si++) arr[si] = -100;
+                                    }
+                                }
+                            }
+                        } catch (_) {}
+                    };
+                }
+
+                function resolveAuthoritativeTxBus() {
+                    // Priority 1: Hook's exact active master.dest -> master.bus (works on ALL Lander Guard Hook versions!)
+                    try {
+                        var bn = window.BienNodes;
+                        if (bn && bn.dest && txDestToBus) {
+                            var hookEntry = txDestToBus.get(bn.dest);
+                            if (hookEntry && hookEntry.ctx && hookEntry.bus && hookEntry.ctx.state !== "closed") {
+                                return hookEntry;
+                            }
+                        }
+                    } catch (_) {}
+                    // Priority 2: Explicit hookOwned master bus (v12.8+ Hook)
+                    var cur = window.__landerMasterTxBus;
+                    if (cur && cur.hookOwned === true && cur.ctx && cur.bus && cur.ctx.state !== "closed") {
+                        return cur;
+                    }
+                    // Priority 3: Latest non-X10, non-raw-mic destination (Hook master.dest before BienNodes assigned)
+                    if (latestHookOrGenericBus && latestHookOrGenericBus.ctx && latestHookOrGenericBus.bus && latestHookOrGenericBus.ctx.state !== "closed") {
+                        return latestHookOrGenericBus;
+                    }
+                    // Priority 4: X10 bus (when Hook is disabled)
+                    if (latestX10Bus && latestX10Bus.ctx && latestX10Bus.bus && latestX10Bus.ctx.state !== "closed") {
+                        return latestX10Bus;
+                    }
+                    // Priority 5: Raw native mic fallback ONLY if neither Hook nor X10 exists
+                    if (!window.__landerHookActive && latestRawNativeMicBus && latestRawNativeMicBus.ctx && latestRawNativeMicBus.bus && latestRawNativeMicBus.ctx.state !== "closed") {
+                        return latestRawNativeMicBus;
+                    }
+                    return null;
+                }
+
+                var v129WorkletCode = [
+                    "class LanderNativeTxV129 extends AudioWorkletProcessor {",
+                    "  constructor(){",
+                    "    super();",
+                    "    this.step = sampleRate / 48000;",
+                    "    this.direct = Math.abs(sampleRate - 48000) < 10;",
+                    "    this.ph = 0; this.pL = 0; this.pR = 0;",
+                    "    this.batch = new Float32Array(3840); this.idx = 0; this.pk = 0;",
+                    "  }",
+                    "  process(inputs){",
+                    "    var inp = inputs && inputs[0];",
+                    "    if(!inp || !inp.length || !inp[0]) return true;",
+                    "    var iL = inp[0], iR = inp.length > 1 && inp[1] ? inp[1] : iL;",
+                    "    var len = iL.length, b = this.batch;",
+                    "    if(this.direct){",
+                    "      for(var k = 0; k < len; k++){",
+                    "        var l = iL[k]; if(l !== l) l = 0;",
+                    "        var r = iR[k]; if(r !== r) r = 0;",
+                    "        var aL = l < 0 ? -l : l; if(aL > this.pk) this.pk = aL;",
+                    "        var aR = r < 0 ? -r : r; if(aR > this.pk) this.pk = aR;",
+                    "        b[this.idx++] = l; b[this.idx++] = r;",
+                    "        if(this.idx >= 3840){",
+                    "          var out = new Float32Array(b);",
+                    "          this.port.postMessage({ buf: out.buffer, pk: this.pk }, [out.buffer]);",
+                    "          this.idx = 0; this.pk = 0;",
+                    "        }",
+                    "      }",
+                    "    }else{",
+                    "      while(this.ph < len){",
+                    "        var i0 = this.ph | 0, frac = this.ph - i0;",
+                    "        var s0L = i0 === 0 ? this.pL : iL[i0 - 1], s1L = iL[i0];",
+                    "        var s0R = i0 === 0 ? this.pR : iR[i0 - 1], s1R = iR[i0];",
+                    "        var sL = s0L + (s1L - s0L) * frac, sR = s0R + (s1R - s0R) * frac;",
+                    "        if(sL !== sL) sL = 0; if(sR !== sR) sR = 0;",
+                    "        var xL = sL < 0 ? -sL : sL; if(xL > this.pk) this.pk = xL;",
+                    "        var xR = sR < 0 ? -sR : sR; if(xR > this.pk) this.pk = xR;",
+                    "        b[this.idx++] = sL; b[this.idx++] = sR;",
+                    "        if(this.idx >= 3840){",
+                    "          var out2 = new Float32Array(b);",
+                    "          this.port.postMessage({ buf: out2.buffer, pk: this.pk }, [out2.buffer]);",
+                    "          this.idx = 0; this.pk = 0;",
+                    "        }",
+                    "        this.ph += this.step;",
+                    "      }",
+                    "      this.ph -= len; this.pL = iL[len - 1] || 0; this.pR = iR[len - 1] || 0;",
+                    "    }",
+                    "    return true;",
+                    "  }",
+                    "}",
+                    "try { registerProcessor('lander-native-tx-v129', LanderNativeTxV129); } catch(_) {}"
+                ].join("\n");
+
                 var fallbackTapState = null;
+                var tapAttachInFlight = false;
+                var tapWorkletLoadedCtx = typeof WeakSet !== "undefined" ? new WeakSet() : null;
                 function stopFallbackNativeTxTap() {
+                    window.__landerNativeV129TxTapActive = false;
                     if (!fallbackTapState) return;
-                    try { fallbackTapState.bus.disconnect(fallbackTapState.sp); } catch (_) {}
-                    try { fallbackTapState.sp.disconnect(); } catch (_) {}
+                    try { fallbackTapState.bus.disconnect(fallbackTapState.node); } catch (_) {}
+                    try { if (fallbackTapState.node && fallbackTapState.node.port) fallbackTapState.node.port.onmessage = null; } catch (_) {}
+                    try { fallbackTapState.node.disconnect(); } catch (_) {}
                     try { fallbackTapState.sink.disconnect(); } catch (_) {}
                     fallbackTapState = null;
                 }
                 function ensureFallbackNativeTxTap() {
-                    if (window.__landerShakazTap50Hz === true) {
-                        stopFallbackNativeTxTap();
-                        return;
-                    }
-                    var ref = window.__landerMasterTxBus;
+                    var ref = resolveAuthoritativeTxBus();
                     if (!ref || !ref.ctx || !ref.bus || ref.ctx.state === "closed") return;
                     if (fallbackTapState && fallbackTapState.bus === ref.bus && fallbackTapState.ctx === ref.ctx) return;
-                    stopFallbackNativeTxTap();
+                    if (tapAttachInFlight) return;
                     var h = getHandler();
-                    if (!h || typeof ref.ctx.createScriptProcessor !== "function") return;
-                    try {
-                        var ctx = ref.ctx;
-                        var sp = ctx.createScriptProcessor(1024, 2, 2);
-                        var sink = ctx.createGain();
-                        sink.gain.value = 1e-8;
-                        var sr = ctx.sampleRate || 48000;
-                        var step = sr / 48000;
-                        var ph = 0, pL = 0, pR = 0, idx = 0, inFlight = 0, quietStreak = 99;
-                        var acc = new Float32Array(1920);
-                        var u8ToB64 = function (u8) {
-                            var ch = "", i = 0, n = u8.length;
-                            for (; i < n; i += 3072) {
-                                ch += String.fromCharCode.apply(null, u8.subarray(i, Math.min(n, i + 3072)));
-                            }
-                            return btoa(ch);
-                        };
-                        var pumpFrame = function (f32) {
-                            if (window.__landerShakazTap50Hz === true) { stopFallbackNativeTxTap(); return; }
-                            if (!window.__landerNativeVoiceStats || !window.__landerNativeVoiceStats.ready) return;
-                            if (window.__landerVoiceSelfMute) { quietStreak = 99; return; }
-                            var pk = 0;
-                            for (var k = 0; k < 1920; k += 2) {
-                                var aL = f32[k]; if (aL < 0) aL = -aL; if (aL > pk) pk = aL;
-                                var aR = f32[k + 1]; if (aR < 0) aR = -aR; if (aR > pk) pk = aR;
-                            }
-                            if (pk >= 0.0005) { quietStreak = 0; }
-                            else { quietStreak++; if (quietStreak > 14) return; }
-                            if (inFlight >= 3) return;
-                            inFlight++;
-                            try {
-                                var br = Math.max(64000, Math.min(510000, Math.round(Number((VOICE_X10_CONFIG && VOICE_X10_CONFIG.bitrateKbps) || 510)) * 1000));
-                                var bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
-                                var prom = h.postMessage({ op: "encode", pcm: u8ToB64(bytes), gain: 1.0, bitrate: br, loopback: false });
-                                if (prom && typeof prom.then === "function") {
-                                    prom.then(function () { inFlight = Math.max(0, inFlight - 1); })
-                                        .catch(function () { inFlight = Math.max(0, inFlight - 1); });
-                                } else { inFlight = Math.max(0, inFlight - 1); }
-                            } catch (_) { inFlight = Math.max(0, inFlight - 1); }
-                        };
-                        sp.onaudioprocess = function (ev) {
-                            var inp = ev.inputBuffer, out = ev.outputBuffer;
-                            if (out) { for (var c = 0; c < out.numberOfChannels; c++) out.getChannelData(c).fill(0); }
-                            if (!inp || !inp.numberOfChannels) return;
-                            var iL = inp.getChannelData(0);
-                            var iR = inp.numberOfChannels > 1 ? inp.getChannelData(1) : iL;
-                            var len = iL.length;
-                            if (Math.abs(sr - 48000) < 10) {
-                                for (var k = 0; k < len; k++) {
-                                    var l = iL[k]; if (l !== l) l = 0;
-                                    var r = iR[k]; if (r !== r) r = 0;
-                                    acc[idx++] = l; acc[idx++] = r;
-                                    if (idx >= 1920) { pumpFrame(new Float32Array(acc)); idx = 0; }
+                    if (!h) return;
+                    stopFallbackNativeTxTap();
+
+                    var ctx = ref.ctx;
+                    var bus = ref.bus;
+                    var inFlight = 0;
+                    var quietBatches = 99;
+                    var u8ToB64 = function (u8) {
+                        var ch = "", i = 0, n = u8.length;
+                        for (; i < n; i += 3072) {
+                            ch += String.fromCharCode.apply(null, u8.subarray(i, Math.min(n, i + 3072)));
+                        }
+                        return btoa(ch);
+                    };
+                    var pumpBatch40ms = function (buf, pk) {
+                        if (!window.__landerNativeVoiceStats || !window.__landerNativeVoiceStats.ready) return;
+                        var inDb = pk > 0.00001 ? Math.max(-80, Math.min(30.1, 20 * Math.log10(pk))) : -80;
+                        window.__landerLiveTxPeakDb = inDb;
+                        window.__landerLiveTxPeakAt = Date.now();
+                        if (window.__landerShakazTapStats) {
+                            window.__landerShakazTapStats.peakF32 = pk;
+                            window.__landerShakazTapStats.peakDb = inDb;
+                        }
+                        if (window.__landerVoiceSelfMute) { quietBatches = 99; return; }
+                        if (pk >= 0.00025) { quietBatches = 0; }
+                        else { quietBatches++; if (quietBatches > 15) return; }
+                        if (inFlight >= 6) return;
+                        inFlight++;
+                        try {
+                            var br = Math.max(64000, Math.min(510000, Math.round(Number((VOICE_X10_CONFIG && VOICE_X10_CONFIG.bitrateKbps) || 510)) * 1000));
+                            var bytes = new Uint8Array(buf);
+                            var prom = h.postMessage({ op: "encode", src: "v129_tx", pcm: u8ToB64(bytes), gain: 1.0, bitrate: br, loopback: false });
+                            if (prom && typeof prom.then === "function") {
+                                prom.then(function () { inFlight = Math.max(0, inFlight - 1); })
+                                    .catch(function () { inFlight = Math.max(0, inFlight - 1); });
+                            } else { inFlight = Math.max(0, inFlight - 1); }
+                        } catch (_) { inFlight = Math.max(0, inFlight - 1); }
+                    };
+
+                    var attachScriptFallback = function () {
+                        if (typeof ctx.createScriptProcessor !== "function" || ctx.state === "closed") return;
+                        try {
+                            var sp = ctx.createScriptProcessor(2048, 2, 2);
+                            var sink = ctx.createGain();
+                            sink.gain.value = 1e-8;
+                            var sr = ctx.sampleRate || 48000;
+                            var step = sr / 48000;
+                            var ph = 0, pL = 0, pR = 0, idx = 0, pk = 0;
+                            var acc = new Float32Array(3840);
+                            sp.onaudioprocess = function (ev) {
+                                var inp = ev.inputBuffer, out = ev.outputBuffer;
+                                if (out) { for (var c = 0; c < out.numberOfChannels; c++) out.getChannelData(c).fill(0); }
+                                if (!inp || !inp.numberOfChannels) return;
+                                var iL = inp.getChannelData(0);
+                                var iR = inp.numberOfChannels > 1 ? inp.getChannelData(1) : iL;
+                                var len = iL.length;
+                                if (Math.abs(sr - 48000) < 10) {
+                                    for (var k = 0; k < len; k++) {
+                                        var l = iL[k]; if (l !== l) l = 0;
+                                        var r = iR[k]; if (r !== r) r = 0;
+                                        var aL = l < 0 ? -l : l; if (aL > pk) pk = aL;
+                                        var aR = r < 0 ? -r : r; if (aR > pk) pk = aR;
+                                        acc[idx++] = l; acc[idx++] = r;
+                                        if (idx >= 3840) {
+                                            pumpBatch40ms(new Float32Array(acc).buffer, pk);
+                                            idx = 0; pk = 0;
+                                        }
+                                    }
+                                } else {
+                                    while (ph < len) {
+                                        var i0 = ph | 0, frac = ph - i0;
+                                        var s0L = i0 === 0 ? pL : iL[i0 - 1], s1L = iL[i0];
+                                        var s0R = i0 === 0 ? pR : iR[i0 - 1], s1R = iR[i0];
+                                        var sL = s0L + (s1L - s0L) * frac, sR = s0R + (s1R - s0R) * frac;
+                                        if (sL !== sL) sL = 0; if (sR !== sR) sR = 0;
+                                        var xL = sL < 0 ? -sL : sL; if (xL > pk) pk = xL;
+                                        var xR = sR < 0 ? -sR : sR; if (xR > pk) pk = xR;
+                                        acc[idx++] = sL; acc[idx++] = sR;
+                                        if (idx >= 3840) {
+                                            pumpBatch40ms(new Float32Array(acc).buffer, pk);
+                                            idx = 0; pk = 0;
+                                        }
+                                        ph += step;
+                                    }
+                                    ph -= len; pL = iL[len - 1] || 0; pR = iR[len - 1] || 0;
                                 }
-                            } else {
-                                while (ph < len) {
-                                    var i0 = ph | 0, frac = ph - i0;
-                                    var aL = i0 === 0 ? pL : iL[i0 - 1], bL = iL[i0];
-                                    var aR = i0 === 0 ? pR : iR[i0 - 1], bR = iR[i0];
-                                    var sL = aL + (bL - aL) * frac, sR = aR + (bR - aR) * frac;
-                                    if (sL !== sL) sL = 0; if (sR !== sR) sR = 0;
-                                    acc[idx++] = sL; acc[idx++] = sR;
-                                    if (idx >= 1920) { pumpFrame(new Float32Array(acc)); idx = 0; }
-                                    ph += step;
-                                }
-                                ph -= len; pL = iL[len - 1] || 0; pR = iR[len - 1] || 0;
-                            }
-                        };
-                        ref.bus.connect(sp);
-                        sp.connect(sink);
-                        sink.connect(ctx.destination);
-                        fallbackTapState = { ctx: ctx, bus: ref.bus, sp: sp, sink: sink };
-                    } catch (_) {}
+                            };
+                            bus.connect(sp);
+                            sp.connect(sink);
+                            sink.connect(ctx.destination);
+                            fallbackTapState = { ctx: ctx, bus: bus, node: sp, sink: sink };
+                            window.__landerNativeV129TxTapActive = true;
+                        } catch (_) {}
+                    };
+
+                    if (!ctx.audioWorklet || typeof AudioWorkletNode !== "function") {
+                        attachScriptFallback();
+                        return;
+                    }
+
+                    var mountWorkletNode = function () {
+                        try {
+                            if (ctx.state === "closed") return;
+                            var tap = new AudioWorkletNode(ctx, "lander-native-tx-v129", {
+                                numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
+                                channelCount: 2, channelCountMode: "explicit", channelInterpretation: "speakers"
+                            });
+                            var sink = ctx.createGain();
+                            sink.gain.value = 1e-8;
+                            tap.port.onmessage = function (ev) {
+                                var d = ev && ev.data;
+                                if (d && d.buf) pumpBatch40ms(d.buf, Number(d.pk || 0));
+                            };
+                            bus.connect(tap);
+                            tap.connect(sink);
+                            sink.connect(ctx.destination);
+                            fallbackTapState = { ctx: ctx, bus: bus, node: tap, sink: sink };
+                            window.__landerNativeV129TxTapActive = true;
+                        } catch (_) {
+                            attachScriptFallback();
+                        }
+                    };
+
+                    if (tapWorkletLoadedCtx && tapWorkletLoadedCtx.has(ctx)) {
+                        mountWorkletNode();
+                        return;
+                    }
+
+                    tapAttachInFlight = true;
+                    var blobUrl = "";
+                    try { blobUrl = URL.createObjectURL(new Blob([v129WorkletCode], { type: "application/javascript" })); } catch (_) {}
+                    var dataUrl = "data:application/javascript;base64," + btoa(unescape(encodeURIComponent(v129WorkletCode)));
+                    var loadP = blobUrl
+                        ? ctx.audioWorklet.addModule(blobUrl).catch(function () { return ctx.audioWorklet.addModule(dataUrl); })
+                        : ctx.audioWorklet.addModule(dataUrl);
+                    loadP.then(function () {
+                        tapAttachInFlight = false;
+                        if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} }
+                        if (tapWorkletLoadedCtx) tapWorkletLoadedCtx.add(ctx);
+                        mountWorkletNode();
+                    }).catch(function () {
+                        tapAttachInFlight = false;
+                        if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} }
+                        attachScriptFallback();
+                    });
                 }
 
                 var activeProxy = null;
@@ -3542,6 +3765,7 @@ enum DesktopIdentityScripts {
                         // Subtle pull-graph anchor (1e-8) keeps WebKit's audio render thread clocked continuously
                         const keepAliveSink = ctx.createGain();
                         keepAliveSink.gain.value = 1e-8;
+                        bus.gain.value = window.__landerHookMicHardMuted ? 0.0 : 1.0;
                         bus.connect(keepAliveSink);
                         keepAliveSink.connect(ctx.destination);
 
@@ -3560,6 +3784,33 @@ enum DesktopIdentityScripts {
                     } catch (_) {}
                     nativeMicBusHolder.bus.connect(tap);
                     return tap;
+                };
+
+                window.__landerSetHookMicHardMuted = function (muted) {
+                    const m = Boolean(muted);
+                    window.__landerHookMicHardMuted = m;
+                    try {
+                        if (nativeMicBusHolder && nativeMicBusHolder.bus && nativeMicBusHolder.ctx && nativeMicBusHolder.ctx.state !== "closed") {
+                            const t0 = nativeMicBusHolder.ctx.currentTime || 0;
+                            try { nativeMicBusHolder.bus.gain.cancelScheduledValues(t0); } catch (_) {}
+                            try { nativeMicBusHolder.bus.gain.setValueAtTime(m ? 0.0 : 1.0, t0); } catch (_) {}
+                            nativeMicBusHolder.bus.gain.value = m ? 0.0 : 1.0;
+                        }
+                    } catch (_) {}
+                    try {
+                        const bn = window.BienNodes;
+                        const srcStream = bn && bn.source && bn.source.mediaStream;
+                        const outStream = bn && bn.dest && bn.dest.stream;
+                        if (srcStream && srcStream !== outStream && typeof srcStream.getAudioTracks === "function") {
+                            const trs = srcStream.getAudioTracks();
+                            for (let i = 0; i < trs.length; i++) {
+                                const tr = trs[i];
+                                if (tr && !tr.__yexHooked && tr.readyState === "live") {
+                                    tr.enabled = !m;
+                                }
+                            }
+                        }
+                    } catch (_) {}
                 };
 
                 function acquireNativeMicBuffer(ctx, count, sr, now) {
@@ -3587,6 +3838,7 @@ enum DesktopIdentityScripts {
 
                 window.__landerPushNativeMicPCM = function (b64, srcSampleRate) {
                     if (!nativeMicRunning || !b64) return;
+                    if (window.__landerHookMicHardMuted) return;
                     nativeMicPacketCount++;
                     const activeCtx = (nativeMicBusHolder && nativeMicBusHolder.ctx && nativeMicBusHolder.ctx.state !== "closed")
                         ? nativeMicBusHolder.ctx
@@ -3685,6 +3937,8 @@ enum DesktopIdentityScripts {
                                 nativeMicVolGain = null;
                             }
                             nativeMicDest = nativeMicCtx.createMediaStreamDestination();
+                            nativeMicDest.__landerIgnoreTxSniff = true;
+                            nativeMicDest.__landerNativeMicRawDest = true;
                             nativeMicDest.channelCount = 2;
                             nativeMicDest.channelCountMode = "explicit";
                             nativeMicDest.channelInterpretation = "speakers";
@@ -4400,6 +4654,7 @@ enum DesktopIdentityScripts {
                             const audioCtx = getOrCreateSharedAudioContext();
                             if (audioCtx && audioCtx.state !== "closed") {
                                 const dest = audioCtx.createMediaStreamDestination();
+                                dest.__landerIgnoreTxSniff = true;
                                 const gain = audioCtx.createGain();
                                 gain.gain.value = 0.0;
                                 const osc = audioCtx.createOscillator();

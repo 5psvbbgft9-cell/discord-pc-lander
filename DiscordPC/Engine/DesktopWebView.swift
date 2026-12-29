@@ -2094,13 +2094,15 @@ struct DesktopWebView: UIViewRepresentable {
                     }
                     let gain = (body["gain"] as? NSNumber)?.floatValue ?? 1.0
                     let wantLoopback = (body["loopback"] as? NSNumber)?.boolValue ?? false
+                    let txSource = (body["src"] as? String) ?? "legacy"
                     let nativeReady = DiscordNativeVoiceEngine.shared.isTransportReady
                     if nativeReady && !wantLoopback {
                         // Fast non-blocking batched Float32 UDP enqueue -> 20.00ms Swift RTP pacer!
                         DiscordNativeVoiceEngine.shared.sendTxPCMBase64(
                             pcmB64,
                             txGain: gain,
-                            bitrateBps: br
+                            bitrateBps: br,
+                            source: txSource
                         ) { peakDb in
                             replyHandler([
                                 "ok": true,
@@ -2115,7 +2117,8 @@ struct DesktopWebView: UIViewRepresentable {
                         DiscordNativeVoiceEngine.shared.sendTxPCMBase64(
                             pcmB64,
                             txGain: gain,
-                            bitrateBps: br
+                            bitrateBps: br,
+                            source: txSource
                         )
                     }
                     DiscordRustBridge.shared.encodeShakazOpusFrameAsync(

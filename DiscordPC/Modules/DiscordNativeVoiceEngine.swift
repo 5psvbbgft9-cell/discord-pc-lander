@@ -65,6 +65,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     }
     private var txFrameQueue: [TxQueuedFrame] = []
     private var txPrimed: Bool = false
+    private var txEmptyStreak: Int = 0
+    private var txAuthSourceActiveAt: CFAbsoluteTime = 0
     private var txPacerTimer: DispatchSourceTimer?
     private var lastSpeakingState: Bool = false
     private var lastSpeakingSentAt: CFAbsoluteTime = 0
@@ -828,6 +830,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             self.txPacerTimer?.cancel()
             self.txFrameQueue.removeAll(keepingCapacity: true)
             self.txPrimed = false
+            self.txEmptyStreak = 0
+            self.txAuthSourceActiveAt = 0
             self.setLatestTxPeakDb(-80.0)
             let timer = DispatchSource.makeTimerSource(flags: .strict, queue: self.txQueue)
             timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(1))
@@ -846,6 +850,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             self.txPacerTimer = nil
             self.txFrameQueue.removeAll(keepingCapacity: false)
             self.txPrimed = false
+            self.txEmptyStreak = 0
+            self.txAuthSourceActiveAt = 0
             self.setLatestTxPeakDb(-80.0)
         }
     }
@@ -854,27 +860,38 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         guard isTransportReady, let conn = currentUDPConn() else {
             txFrameQueue.removeAll(keepingCapacity: true)
             txPrimed = false
+            txEmptyStreak = 0
             return
         }
         let audioState = readAudioState()
         if audioState.selfMute {
             txFrameQueue.removeAll(keepingCapacity: true)
             txPrimed = false
+            txEmptyStreak = 0
             setLatestTxPeakDb(-80.0)
             emitSilenceTailAndStopSpeakingLocked(conn: conn)
             return
         }
         if !txPrimed {
-            // 40 ms (2-frame) jitter cushion absorbs WKWebView IPC bursts before starting playback
-            if txFrameQueue.count < 2 {
+            // 60 ms (3-frame) jitter cushion absorbs 40ms AudioWorklet batches & WKWebView IPC jitter
+            if txFrameQueue.count < 3 {
                 return
             }
             txPrimed = true
+            txEmptyStreak = 0
         }
-        guard !txFrameQueue.isEmpty else {
-            txPrimed = false
+        if txFrameQueue.isEmpty {
+            // v12.9 ANTI-STUTTER HYSTERESIS: NEVER reset txPrimed on a single 1..7 tick clock-drift gap!
+            // Previously resetting txPrimed=false on 1 empty tick caused a 40ms stall every ~40-80ms (25 Hz buzz).
+            txEmptyStreak += 1
+            if txEmptyStreak >= 8 {
+                txPrimed = false
+                setLatestTxPeakDb(-80.0)
+                emitSilenceTailAndStopSpeakingLocked(conn: conn)
+            }
             return
         }
+        txEmptyStreak = 0
         let item = txFrameQueue.removeFirst()
 
         var outPkt = [UInt8](repeating: 0, count: 1600)
@@ -898,8 +915,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         setLatestTxPeakDb(peakDb)
         guard pktLen > 0 else { return }
 
-        // Smooth -62 dB gate + 500 ms (25-frame) hang prevents chopping quiet intros/pauses in MP3s!
-        let isActiveSpeech = peakDb > -62.0
+        // Smooth -64 dB gate + 600 ms (30-frame) hang prevents chopping quiet intros/pauses in MP3s!
+        let isActiveSpeech = peakDb > -64.0
         if isActiveSpeech {
             quietFrameStreak = 0
             if !lastSpeakingState {
@@ -921,7 +938,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             lastTxSentAt = CFAbsoluteTimeGetCurrent()
         } else if lastSpeakingState {
             quietFrameStreak += 1
-            if quietFrameStreak <= 25 {
+            if quietFrameStreak <= 30 {
                 conn.send(content: Data(outPkt[0..<pktLen]), completion: .contentProcessed { _ in })
                 lastTxSentAt = CFAbsoluteTimeGetCurrent()
             } else {
@@ -935,6 +952,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         _ pcmB64: String,
         txGain: Float,
         bitrateBps: Int32,
+        source: String = "legacy",
         completion: ((Float) -> Void)? = nil
     ) {
         guard isTransportReady, let raw = Data(base64Encoded: pcmB64) else {
@@ -957,21 +975,31 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             let end = start + frameBytes
             slices.append(TxQueuedFrame(pcm: raw.subdata(in: start..<end), gain: txGain, bitrateBps: bitrateBps))
         }
+        let isAuthoritative = (source == "v129_tx")
 
         txQueue.async { [weak self] in
             guard let self, self.isTransportReady else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            if isAuthoritative {
+                self.txAuthSourceActiveAt = now
+            } else if (now - self.txAuthSourceActiveAt) < 2.5 {
+                // v12.9 SINGLE-SOURCE GUARD: drop duplicate/out-of-order frames from legacy Lander Guard Hook
+                // while our authoritative AudioWorklet TX tap (`v129_tx`) is live!
+                return
+            }
             let audioState = self.readAudioState()
             if audioState.selfMute {
                 self.txFrameQueue.removeAll(keepingCapacity: true)
                 self.txPrimed = false
+                self.txEmptyStreak = 0
                 if let conn = self.currentUDPConn() {
                     self.emitSilenceTailAndStopSpeakingLocked(conn: conn)
                 }
                 return
             }
             self.txFrameQueue.append(contentsOf: slices)
-            // Keep max latency <= 160 ms (8 frames): trim oldest frames smoothly only on extreme burst
-            if self.txFrameQueue.count > 10 {
+            // Keep max latency <= 280 ms (14 frames): trim oldest frames smoothly only on extreme burst
+            if self.txFrameQueue.count > 14 {
                 let dropN = self.txFrameQueue.count - 6
                 self.txFrameQueue.removeFirst(dropN)
             }

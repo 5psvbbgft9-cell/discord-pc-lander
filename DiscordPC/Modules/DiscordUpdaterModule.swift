@@ -282,6 +282,150 @@ final class DiscordUpdaterModule: ObservableObject {
             } catch (err) {
                 console.error("[DiscordPC] Audio Hook bootstrap error:", err);
             }
+            try {
+                (function () {
+                    if (window.__landerV129PostHookEnforcer) return;
+                    window.__landerV129PostHookEnforcer = true;
+                    var st = { micMutedManual: false, muteMicOnMp3: false, mp3: false };
+                    function readStoredMuteFlags() {
+                        try {
+                            var raw = localStorage.getItem("yex_params_v1");
+                            if (raw) {
+                                var p = JSON.parse(raw);
+                                if (p && typeof p === "object") {
+                                    if (typeof p.micMutedManual === "boolean") st.micMutedManual = p.micMutedManual;
+                                    if (typeof p.muteMicOnMp3 === "boolean") st.muteMicOnMp3 = p.muteMicOnMp3;
+                                }
+                            }
+                        } catch (_) {}
+                        try {
+                            var br = window.__landerHookBridge;
+                            if (br && typeof br.getState === "function") {
+                                var gs = JSON.parse(br.getState() || "{}");
+                                if (typeof gs.micMutedManual === "boolean") st.micMutedManual = gs.micMutedManual;
+                                if (typeof gs.muteMicOnMp3 === "boolean") st.muteMicOnMp3 = gs.muteMicOnMp3;
+                                if (typeof gs.isMp3Playing === "boolean") st.mp3 = gs.isMp3Playing;
+                            }
+                            if (br && typeof br.getMeter === "function") {
+                                var gm = JSON.parse(br.getMeter() || "{}");
+                                if (typeof gm.isMp3Playing === "boolean" || typeof gm.isMp3Playing2 === "boolean") {
+                                    st.mp3 = Boolean(gm.isMp3Playing || gm.isMp3Playing2);
+                                }
+                            }
+                        } catch (_) {}
+                    }
+                    function applyHardMicSeal() {
+                        var shouldMute = Boolean(st.micMutedManual || (st.muteMicOnMp3 && st.mp3));
+                        window.__landerHookMp3Playing = Boolean(st.mp3);
+                        if (typeof window.__landerSetHookMicHardMuted === "function") {
+                            window.__landerSetHookMicHardMuted(shouldMute);
+                        } else {
+                            window.__landerHookMicHardMuted = shouldMute;
+                        }
+                    }
+                    function syncFromBridge() {
+                        try {
+                            var br = window.__landerHookBridge;
+                            if (br && typeof br.exportParams === "function") {
+                                var ep = JSON.parse(br.exportParams() || "{}");
+                                if (typeof ep.micMutedManual === "boolean") st.micMutedManual = ep.micMutedManual;
+                                if (typeof ep.muteMicOnMp3 === "boolean") st.muteMicOnMp3 = ep.muteMicOnMp3;
+                            }
+                            if (br && typeof br.getMeter === "function") {
+                                var gm = JSON.parse(br.getMeter() || "{}");
+                                if (typeof gm.isMp3Playing === "boolean" || typeof gm.isMp3Playing2 === "boolean") {
+                                    st.mp3 = Boolean(gm.isMp3Playing || gm.isMp3Playing2);
+                                }
+                            }
+                        } catch (_) {}
+                        applyHardMicSeal();
+                    }
+                    function wrapBridge() {
+                        var br = window.__landerHookBridge;
+                        if (!br || br.__landerV129Wrapped) return Boolean(br);
+                        br.__landerV129Wrapped = true;
+                        readStoredMuteFlags();
+                        applyHardMicSeal();
+                        if (typeof br.applyFromStealthUI === "function") {
+                            var origApply = br.applyFromStealthUI;
+                            br.applyFromStealthUI = function (rawJson) {
+                                try {
+                                    var msg = (typeof rawJson === "string") ? JSON.parse(rawJson) : rawJson;
+                                    if (msg && typeof msg === "object") {
+                                        if (msg.action === "resetParams") {
+                                            st.micMutedManual = false;
+                                            st.muteMicOnMp3 = false;
+                                        }
+                                        if (msg.params && typeof msg.params === "object") {
+                                            if (typeof msg.params.micMutedManual === "boolean") st.micMutedManual = msg.params.micMutedManual;
+                                            if (typeof msg.params.muteMicOnMp3 === "boolean") st.muteMicOnMp3 = msg.params.muteMicOnMp3;
+                                        }
+                                        if (msg.action === "playMp3" || msg.action === "playMp32") st.mp3 = true;
+                                        if (msg.action === "stopMp3" || msg.action === "stopMp32") st.mp3 = false;
+                                    }
+                                } catch (_) {}
+                                var res = origApply.apply(this, arguments);
+                                applyHardMicSeal();
+                                setTimeout(syncFromBridge, 80);
+                                setTimeout(syncFromBridge, 260);
+                                return res;
+                            };
+                        }
+                        if (typeof br.playMp3 === "function") {
+                            var origPlay = br.playMp3;
+                            br.playMp3 = function () {
+                                st.mp3 = true;
+                                applyHardMicSeal();
+                                var r = origPlay.apply(this, arguments);
+                                setTimeout(syncFromBridge, 120);
+                                return r;
+                            };
+                        }
+                        if (typeof br.stopMp3 === "function") {
+                            var origStop = br.stopMp3;
+                            br.stopMp3 = function () {
+                                st.mp3 = false;
+                                var r = origStop.apply(this, arguments);
+                                applyHardMicSeal();
+                                setTimeout(syncFromBridge, 100);
+                                return r;
+                            };
+                        }
+                        if (typeof br.setParam === "function") {
+                            var origSet = br.setParam;
+                            br.setParam = function (k, v) {
+                                if (k === "micMutedManual") st.micMutedManual = Boolean(v);
+                                if (k === "muteMicOnMp3") st.muteMicOnMp3 = Boolean(v);
+                                var r = origSet.apply(this, arguments);
+                                applyHardMicSeal();
+                                return r;
+                            };
+                        }
+                        if (typeof br.switchMicStream === "function") {
+                            var origSw = br.switchMicStream;
+                            br.switchMicStream = function () {
+                                var r = origSw.apply(this, arguments);
+                                setTimeout(syncFromBridge, 60);
+                                setTimeout(syncFromBridge, 260);
+                                return r;
+                            };
+                        }
+                        return true;
+                    }
+                    if (!wrapBridge()) {
+                        var tries = 0;
+                        var waitIv = setInterval(function () {
+                            tries++;
+                            if (wrapBridge() || tries > 30) clearInterval(waitIv);
+                        }, 150);
+                    }
+                    setInterval(function () {
+                        if (document.hidden) return;
+                        wrapBridge();
+                        syncFromBridge();
+                    }, 450);
+                })();
+            } catch (_) {}
         }
         """
 

@@ -1327,6 +1327,11 @@ _ensureMasterDest:function(ctx){
 
           var isNativeTx = Boolean(window.__landerNativeVoiceStats && window.__landerNativeVoiceStats.ready);
           if(isNativeTx){
+            // v12.9: Yield cleanly when DesktopIdentityScripts authoritative AudioWorklet tap (`v129_tx`) owns UDP TX
+            if(window.__landerNativeV129TxTapActive === true){
+              batchCount = 0;
+              return;
+            }
             // v12.8 40ms-BATCHED UNCLIPPED FLOAT32 TX -> 20.00ms Swift RTP Pacer (ZERO MP3/voice chopping!)
             if(window.__landerVoiceSelfMute){
               nativeQuietStreak = 99;
