@@ -1,24 +1,49 @@
 import AVFoundation
-import Darwin
+import Combine
 import Foundation
+import Network
 
-/// Native Discord Voice Gateway v8 + UDP + AEAD + DAVE MLS E2EE bypass engine (v12.1 Pro).
-/// Completely bypasses iOS WKWebView's closed libwebrtc ±1.0 (0.0 dBFS) TX clamp so
-/// unclipped Float32 libopus 1.5.2 packets (up to ±32.0 / +30.1 dBFS, 510 kbps CBR Stereo Fullband)
-/// leave the device directly over UDP with full DAVE end-to-end encryption and true per-SSRC RX mixing.
-final class DiscordNativeVoiceEngine: NSObject {
+/// Clean-slate Native Discord Voice Gateway v8 + Apple Network.framework UDP + AEAD + DAVE MLS E2EE engine (v12.2 Pro).
+///
+/// Replicates 100% of PC Shakaz `discord_voice.node` wire behavior natively on iOS ARM64:
+/// - Unclipped IEEE-754 Float32 PCM (up to ±32.0 / +30.1 dBFS) -> `libopus 1.5.2` `opus_encode_float`
+/// - 510 kbps CBR · 48 kHz Stereo · Fullband · `OPUS_APPLICATION_AUDIO` · `OPUS_SIGNAL_MUSIC` · DTX=0
+/// - Transport encryption: `aead_xchacha20_poly1305_rtpsize` over Apple `NWConnection` UDP (IPv4 + IPv6 + Cellular NAT64)
+/// - E2EE: `davey` DAVE MLS protocol v1 (opcodes 21..31, binary `seq_ack`, immediate `transition_id == 0`)
+/// - Per-SSRC jitter buffer + simultaneous Float32 summing RX mixer in Rust
+final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     static let shared = DiscordNativeVoiceEngine()
+
+    // MARK: - Live Published Telemetry (observed by ControlCenterSheet SwiftUI)
+    @Published private(set) var liveStateLabel: String = "En espera de VC"
+    @Published private(set) var liveConnected: Bool = false
+    @Published private(set) var liveLastError: String = ""
+    @Published private(set) var liveStage: String = "idle"
+    @Published private(set) var liveTxPeakDb: Double = -80.0
+    @Published private(set) var liveTxPackets: UInt64 = 0
+    @Published private(set) var liveRxPackets: UInt64 = 0
+    @Published private(set) var liveDaveReady: Bool = false
 
     private let stateQueue = DispatchQueue(label: "com.lander.native.voice.state", qos: .userInteractive)
     private let txQueue = DispatchQueue(label: "com.lander.native.voice.tx", qos: .userInteractive)
+    private let udpQueue = DispatchQueue(label: "com.lander.native.voice.udp", qos: .userInteractive)
 
+    // Generation token prevents stale async callbacks from previous VC sessions interfering with a new session
+    private var sessionToken: UInt64 = 0
+
+    // WebSocket transport
     private var urlSession: URLSession?
     private var wsTask: URLSessionWebSocketTask?
     private var heartbeatTimer: DispatchSourceTimer?
-    private var udpFD: Int32 = -1
-    private var udpReadRunning: Bool = false
-    private var udpReadThread: Thread?
 
+    // Apple Network.framework UDP transport (native IPv4 + IPv6 + 4G/5G NAT64)
+    private var udpConn: NWConnection?
+    private var udpReady: Bool = false
+    private var ipDiscoveryDone: Bool = false
+    private var ipDiscoveryAttempts: Int = 0
+    private var ipDiscoveryTimer: DispatchSourceTimer?
+
+    // Voice session identity
     private var serverId: String = ""
     private var channelId: String = ""
     private var userId: String = ""
@@ -29,61 +54,72 @@ final class DiscordNativeVoiceEngine: NSObject {
     private var seqAck: Int = -1
     private var daveProtoVer: UInt16 = 0
     private var readySent: Bool = false
+    private var currentStage: String = "idle"
+    private var lastFailureReason: String = ""
 
-    // TX speaking & silence tail state (accessed exclusively on txQueue)
+    // TX speaking & silence tail state (txQueue only)
     private var lastSpeakingState: Bool = false
     private var lastSpeakingSentAt: CFAbsoluteTime = 0
     private var lastTxSentAt: CFAbsoluteTime = 0
     private var quietFrameStreak: Int = 0
 
-    // Thread-safe atomic flags read from WKWebView audio tap & CoreAudio render thread
-    private let connectedLock = NSLock()
+    // Lock-protected atomic flags shared across WKWebView IPC, UDP, and CoreAudio render thread
+    private let stateLock = NSLock()
     private var _isTransportReady: Bool = false
     private var _isActive: Bool = false
     private var _selfMute: Bool = false
     private var _selfDeaf: Bool = false
     private var _remoteGain: Float = 1.0
+    private var _activeUDPConn: NWConnection? = nil
 
-    // AVAudioEngine RX playback (pulls mixed stereo directly from Rust per-SSRC jitter mixer)
+    // CoreAudio RX playback pulling directly from Rust per-SSRC summing mixer
     private var audioEngine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var engineConfigObserver: NSObjectProtocol?
 
-    // Event callback into WKWebView JS shim (always called on main thread)
+    // Event callback & poll queue into WKWebView JS proxy
     var onEvent: (([String: Any]) -> Void)?
-
-    // Pending event queue (for reliable delivery via polling if push misses)
     private let evtLock = NSLock()
     private var pendingEvents: [[String: Any]] = []
+    private var lastTelemetryPushAt: CFAbsoluteTime = 0
 
     var isTransportReady: Bool {
-        connectedLock.lock()
-        defer { connectedLock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return _isTransportReady
     }
 
     var isActive: Bool {
-        connectedLock.lock()
-        defer { connectedLock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return _isActive
     }
 
-    private func setFlags(active: Bool, ready: Bool) {
-        connectedLock.lock()
+    private func setFlags(active: Bool, ready: Bool, udp: NWConnection? = nil, updateUDP: Bool = false) {
+        stateLock.lock()
         _isActive = active
         _isTransportReady = ready
-        connectedLock.unlock()
+        if updateUDP {
+            _activeUDPConn = udp
+        }
+        stateLock.unlock()
+    }
+
+    private func currentUDPConn() -> NWConnection? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _activeUDPConn
     }
 
     private func readAudioState() -> (selfMute: Bool, selfDeaf: Bool, remoteGain: Float) {
-        connectedLock.lock()
-        defer { connectedLock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return (_selfMute, _selfDeaf, _remoteGain)
     }
 
     func setAudioState(selfMute: Bool? = nil, selfDeaf: Bool? = nil, remoteGain: Float? = nil) {
         var didMute = false
-        connectedLock.lock()
+        stateLock.lock()
         if let m = selfMute {
             didMute = m && !_selfMute
             _selfMute = m
@@ -95,12 +131,13 @@ final class DiscordNativeVoiceEngine: NSObject {
             _remoteGain = max(0.0, min(3.0, g))
         }
         let ready = _isTransportReady
-        connectedLock.unlock()
+        let conn = _activeUDPConn
+        stateLock.unlock()
 
-        if didMute && ready {
+        if didMute && ready, let conn {
             txQueue.async { [weak self] in
-                guard let self, self.isTransportReady, self.udpFD >= 0 else { return }
-                self.emitSilenceTailAndStopSpeakingLocked(fd: self.udpFD)
+                guard let self, self.isTransportReady else { return }
+                self.emitSilenceTailAndStopSpeakingLocked(conn: conn)
             }
         }
     }
@@ -108,6 +145,48 @@ final class DiscordNativeVoiceEngine: NSObject {
     func setRemoteGainPercent(_ percent: Double) {
         let clamped = Float(max(0.0, min(3.0, percent / 100.0)))
         setAudioState(remoteGain: clamped)
+    }
+
+    private func publishUI(stage: String, label: String, connected: Bool, error: String? = nil) {
+        currentStage = stage
+        if let error {
+            lastFailureReason = error
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.liveStage = stage
+            self.liveStateLabel = label
+            self.liveConnected = connected
+            if let error {
+                self.liveLastError = error
+            } else if connected {
+                self.liveLastError = ""
+            }
+        }
+    }
+
+    private func refreshTelemetryIfNeeded(force: Bool = false) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if !force && (now - lastTelemetryPushAt) < 0.45 {
+            return
+        }
+        lastTelemetryPushAt = now
+        let raw = statsJSON()
+        guard let data = raw.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return
+        }
+        let txP = (obj["txPackets"] as? NSNumber)?.uint64Value ?? 0
+        let rxP = (obj["rxPackets"] as? NSNumber)?.uint64Value ?? 0
+        let peak = (obj["txPeakDb"] as? NSNumber)?.doubleValue ?? -80.0
+        let dave = (obj["daveReady"] as? Bool) ?? false
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.liveTxPackets = txP
+            self.liveRxPackets = rxP
+            self.liveTxPeakDb = peak
+            self.liveDaveReady = dave
+        }
     }
 
     private func emitEvent(_ dict: [String: Any]) {
@@ -130,6 +209,8 @@ final class DiscordNativeVoiceEngine: NSObject {
         return out
     }
 
+    // MARK: - Lifecycle
+
     func start(
         endpoint: String,
         serverId: String,
@@ -149,6 +230,7 @@ final class DiscordNativeVoiceEngine: NSObject {
               !userId.isEmpty,
               !sessionId.isEmpty,
               !token.isEmpty else {
+            publishUI(stage: "error", label: "Credenciales de voz inválidas", connected: false, error: "invalid_credentials")
             emitEvent(["type": "fallback", "reason": "invalid_credentials"])
             return
         }
@@ -156,6 +238,8 @@ final class DiscordNativeVoiceEngine: NSObject {
         stateQueue.async { [weak self] in
             guard let self else { return }
             self.stopInternal(emitClosed: false)
+            self.sessionToken &+= 1
+            let myToken = self.sessionToken
 
             self.endpoint = cleanEndpoint
             self.serverId = serverId
@@ -167,18 +251,30 @@ final class DiscordNativeVoiceEngine: NSObject {
             self.seqAck = -1
             self.daveProtoVer = 0
             self.readySent = false
+            self.udpReady = false
+            self.ipDiscoveryDone = false
+            self.ipDiscoveryAttempts = 0
+            self.lastFailureReason = ""
             self.txQueue.sync {
                 self.lastSpeakingState = false
                 self.lastSpeakingSentAt = 0
                 self.lastTxSentAt = 0
                 self.quietFrameStreak = 0
             }
-            self.setFlags(active: true, ready: false)
+            self.setFlags(active: true, ready: false, udp: nil, updateUDP: true)
 
             guard let url = URL(string: "wss://\(cleanEndpoint)/?v=8") else {
                 self.triggerFallback("bad_ws_url")
                 return
             }
+
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 15
+            req.setValue("https://discord.com", forHTTPHeaderField: "Origin")
+            req.setValue(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+                forHTTPHeaderField: "User-Agent"
+            )
 
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 15
@@ -186,11 +282,14 @@ final class DiscordNativeVoiceEngine: NSObject {
             let session = URLSession(configuration: config)
             self.urlSession = session
 
-            let task = session.webSocketTask(with: url)
+            let task = session.webSocketTask(with: req)
+            task.maximumMessageSize = 4 * 1024 * 1024
             self.wsTask = task
             task.resume()
+
+            self.publishUI(stage: "ws_connect", label: "Conectando Voice v8...", connected: false)
             self.emitEvent(["type": "status", "state": "connecting", "endpoint": cleanEndpoint])
-            self.receiveNextWSMessage()
+            self.receiveNextWSMessage(expectedToken: myToken)
         }
     }
 
@@ -201,17 +300,23 @@ final class DiscordNativeVoiceEngine: NSObject {
     }
 
     private func triggerFallback(_ reason: String) {
+        let diag = "\(currentStage):\(reason)"
+        publishUI(stage: "fallback", label: "Fallback WebKit (\(diag))", connected: false, error: diag)
         stopInternal(emitClosed: false)
-        emitEvent(["type": "fallback", "reason": reason])
+        emitEvent(["type": "fallback", "reason": diag])
     }
 
     private func stopInternal(emitClosed: Bool) {
-        setFlags(active: false, ready: false)
+        sessionToken &+= 1
+        setFlags(active: false, ready: false, udp: nil, updateUDP: true)
         readySent = false
-        udpReadRunning = false
+        udpReady = false
+        ipDiscoveryDone = false
 
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
+        ipDiscoveryTimer?.cancel()
+        ipDiscoveryTimer = nil
 
         if let task = wsTask {
             task.cancel(with: .normalClosure, reason: nil)
@@ -220,16 +325,17 @@ final class DiscordNativeVoiceEngine: NSObject {
         urlSession?.invalidateAndCancel()
         urlSession = nil
 
-        if udpFD >= 0 {
-            close(udpFD)
-            udpFD = -1
+        if let conn = udpConn {
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+            udpConn = nil
         }
-        udpReadThread = nil
 
         stopAudioOutput()
         discord_rs_voice_stop()
 
         if emitClosed {
+            publishUI(stage: "idle", label: "En espera de VC", connected: false)
             emitEvent(["type": "status", "state": "stopped"])
         }
     }
@@ -268,38 +374,41 @@ final class DiscordNativeVoiceEngine: NSObject {
         }
     }
 
-    private func receiveNextWSMessage() {
+    private func receiveNextWSMessage(expectedToken: UInt64) {
         guard let task = wsTask else { return }
         task.receive { [weak self] result in
             guard let self else { return }
             self.stateQueue.async {
+                guard self.sessionToken == expectedToken, self.isActive else { return }
                 switch result {
                 case .failure(let err):
-                    if self.isActive {
-                        if !self.readySent {
-                            self.triggerFallback("ws_err:\(err.localizedDescription)")
-                        } else {
-                            self.stopInternal(emitClosed: true)
-                        }
+                    let code = task.closeCode.rawValue
+                    let reasonTxt = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    let detail = "ws_code_\(code)_\(reasonTxt.isEmpty ? err.localizedDescription : reasonTxt)"
+                    if !self.readySent {
+                        self.triggerFallback(detail)
+                    } else {
+                        self.publishUI(stage: "closed", label: "Desconectado (\(code))", connected: false, error: detail)
+                        self.stopInternal(emitClosed: true)
                     }
                 case .success(let msg):
                     switch msg {
                     case .string(let text):
-                        self.handleWSText(text)
+                        self.handleWSText(text, expectedToken: expectedToken)
                     case .data(let data):
                         self.handleWSBinary(data)
                     @unknown default:
                         break
                     }
-                    if self.isActive {
-                        self.receiveNextWSMessage()
+                    if self.sessionToken == expectedToken && self.isActive {
+                        self.receiveNextWSMessage(expectedToken: expectedToken)
                     }
                 }
             }
         }
     }
 
-    private func handleWSText(_ text: String) {
+    private func handleWSText(_ text: String, expectedToken: UInt64) {
         guard let data = text.data(using: .utf8),
               let msg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let op = (msg["op"] as? NSNumber)?.intValue else {
@@ -312,9 +421,9 @@ final class DiscordNativeVoiceEngine: NSObject {
 
         switch op {
         case 8: // Hello
+            publishUI(stage: "ws_hello", label: "Identificando en Voice v8...", connected: false)
             let intervalMs = max(5000.0, (d["heartbeat_interval"] as? NSNumber)?.doubleValue ?? 13750.0)
-            startHeartbeat(intervalSec: intervalMs / 1000.0)
-            // Identify with DAVE protocol v1
+            startHeartbeat(intervalSec: intervalMs / 1000.0, expectedToken: expectedToken)
             sendWSJSON([
                 "op": 0,
                 "d": [
@@ -342,10 +451,10 @@ final class DiscordNativeVoiceEngine: NSObject {
             ssrc = ssrcVal
             let uid = UInt64(userId) ?? 0
             let cid = UInt64(channelId) ?? UInt64(serverId) ?? 0
-            // Initialize Rust Voice + DAVE session NOW (on op:2 Ready) so early op:11/op:25 frames are preserved!
             _ = discord_rs_voice_reset(uid, cid, ssrcVal, 1)
+            publishUI(stage: "udp_connect", label: "Abriendo UDP NAT64/IPv4...", connected: false)
             emitEvent(["type": "ws_relay", "raw": text])
-            openUDPAndSelectProtocol(host: ip, port: UInt16(portVal), ssrc: ssrcVal)
+            openNWUDPAndDiscoverIP(host: ip, port: UInt16(portVal), ssrc: ssrcVal, expectedToken: expectedToken)
 
         case 4: // Session Description
             guard let keyArr = d["secret_key"] as? [NSNumber], keyArr.count == 32 else {
@@ -359,7 +468,6 @@ final class DiscordNativeVoiceEngine: NSObject {
             let uid = UInt64(userId) ?? 0
             let cid = UInt64(channelId) ?? UInt64(serverId) ?? 0
 
-            // Non-destructive configuration: sets AEAD key & DAVE version WITHOUT wiping early op:11/op:5/op:25 state
             let cfgOK = keyBytes.withUnsafeBufferPointer { buf -> Bool in
                 guard let base = buf.baseAddress else { return false }
                 return discord_rs_voice_configure_session(uid, cid, ssrc, daveVer, base, buf.count)
@@ -369,9 +477,20 @@ final class DiscordNativeVoiceEngine: NSObject {
                 return
             }
             readySent = true
-            setFlags(active: true, ready: true)
+            setFlags(active: true, ready: true, udp: udpConn, updateUDP: true)
             startAudioOutput()
-            startUDPReadLoop()
+
+            // Immediately punch NAT pinhole with 1 silence packet so SFU opens our SSRC path right away
+            if let conn = udpConn {
+                txQueue.async { [weak self] in
+                    guard let self, self.isTransportReady else { return }
+                    self.sendSingleSilencePacketLocked(conn: conn)
+                }
+            }
+
+            let daveTxt = daveVer > 0 ? "DAVE E2EE" : "AEAD"
+            publishUI(stage: "connected", label: "CONECTADO · >0 dBFS UDP (\(daveTxt))", connected: true)
+            refreshTelemetryIfNeeded(force: true)
             emitEvent([
                 "type": "status",
                 "state": "connected",
@@ -420,6 +539,7 @@ final class DiscordNativeVoiceEngine: NSObject {
         case 22: // dave_protocol_execute_transition
             let trId = UInt16(max(0, (d["transition_id"] as? NSNumber)?.intValue ?? 0))
             _ = discord_rs_voice_dave_execute_transition(trId)
+            refreshTelemetryIfNeeded(force: true)
 
         case 24: // dave_protocol_prepare_epoch
             let ep = UInt64(max(0, (d["epoch"] as? NSNumber)?.int64Value ?? 0))
@@ -434,7 +554,7 @@ final class DiscordNativeVoiceEngine: NSObject {
 
     private func handleWSBinary(_ data: Data) {
         guard data.count >= 3 else { return }
-        // Voice Gateway v8: first 2 bytes of every binary server frame are the big-endian sequence number!
+        // Voice Gateway v8: every binary frame starts with big-endian u16 sequence number
         let seq = (UInt16(data[0]) << 8) | UInt16(data[1])
         self.seqAck = Int(seq)
         data.withUnsafeBytes { raw in
@@ -442,30 +562,29 @@ final class DiscordNativeVoiceEngine: NSObject {
             let actions = discord_rs_voice_dave_handle_binary(ptr, data.count)
             dispatchRustActionsJSON(actions)
         }
+        refreshTelemetryIfNeeded(force: false)
     }
 
-    private func startHeartbeat(intervalSec: TimeInterval) {
+    private func startHeartbeat(intervalSec: TimeInterval, expectedToken: UInt64) {
         heartbeatTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: stateQueue)
         timer.schedule(deadline: .now() + intervalSec, repeating: intervalSec)
         timer.setEventHandler { [weak self] in
-            guard let self, self.isActive else { return }
+            guard let self, self.sessionToken == expectedToken, self.isActive else { return }
             let nonce = Int(Date().timeIntervalSince1970 * 1000)
-            self.sendWSJSON([
-                "op": 3,
-                "d": [
-                    "t": nonce,
-                    "seq_ack": self.seqAck
-                ]
-            ])
-            // NAT pinhole keepalive: if no UDP TX packet left in >20s while connected, send 1 silence frame.
-            if self.isTransportReady, self.udpFD >= 0 {
-                let fd = self.udpFD
+            var payload: [String: Any] = ["t": nonce]
+            if self.seqAck >= 0 {
+                payload["seq_ack"] = self.seqAck
+            }
+            self.sendWSJSON(["op": 3, "d": payload])
+            self.refreshTelemetryIfNeeded(force: true)
+
+            // NAT pinhole keepalive every >20s while idle
+            if self.isTransportReady, let conn = self.currentUDPConn() {
                 self.txQueue.async { [weak self] in
-                    guard let self, self.isTransportReady, fd == self.udpFD else { return }
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - self.lastTxSentAt > 20.0 {
-                        self.sendSingleSilencePacketLocked(fd: fd)
+                    guard let self, self.isTransportReady else { return }
+                    if CFAbsoluteTimeGetCurrent() - self.lastTxSentAt > 20.0 {
+                        self.sendSingleSilencePacketLocked(conn: conn)
                     }
                 }
             }
@@ -474,105 +593,149 @@ final class DiscordNativeVoiceEngine: NSObject {
         heartbeatTimer = timer
     }
 
-    // MARK: - POSIX UDP + Discord IP Discovery (74 bytes)
+    // MARK: - Apple Network.framework UDP + 4x Retry Discord IP Discovery (IPv4 + IPv6 + Cellular NAT64)
 
-    private func openUDPAndSelectProtocol(host: String, port: UInt16, ssrc: UInt32) {
-        var hints = addrinfo()
-        hints.ai_family = AF_INET
-        hints.ai_socktype = SOCK_DGRAM
-        hints.ai_protocol = IPPROTO_UDP
-
-        var res: UnsafeMutablePointer<addrinfo>?
-        let gai = getaddrinfo(host, String(port), &hints, &res)
-        guard gai == 0, let info = res else {
-            triggerFallback("udp_dns_failed")
+    private func openNWUDPAndDiscoverIP(host: String, port: UInt16, ssrc: UInt32, expectedToken: UInt64) {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            triggerFallback("invalid_udp_port")
             return
         }
-        defer { freeaddrinfo(res) }
+        let params = NWParameters.udp
+        params.serviceClass = .interactiveVoice
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        self.udpConn = conn
 
-        let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
-        guard fd >= 0 else {
-            triggerFallback("udp_socket_failed")
-            return
+        conn.stateUpdateHandler = { [weak self] newState in
+            guard let self else { return }
+            self.stateQueue.async {
+                guard self.sessionToken == expectedToken, self.isActive else { return }
+                switch newState {
+                case .ready:
+                    if !self.udpReady {
+                        self.udpReady = true
+                        self.publishUI(stage: "ip_discovery", label: "Descubriendo IP UDP...", connected: false)
+                        self.startUDPReceiveLoop(conn: conn, expectedToken: expectedToken)
+                        self.beginIPDiscoveryWithRetries(conn: conn, ssrc: ssrc, expectedToken: expectedToken)
+                    }
+                case .failed(let err):
+                    if !self.readySent {
+                        self.triggerFallback("nw_udp_failed_\(err.localizedDescription)")
+                    }
+                case .waiting(let err):
+                    // Network path momentarily constrained; let retries/watchdog decide before failing
+                    self.lastFailureReason = "nw_waiting:\(err.localizedDescription)"
+                default:
+                    break
+                }
+            }
         }
-        var tv = timeval(tv_sec: 3, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        conn.start(queue: udpQueue)
+    }
 
-        guard connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 else {
-            close(fd)
-            triggerFallback("udp_connect_failed")
-            return
+    private func beginIPDiscoveryWithRetries(conn: NWConnection, ssrc: UInt32, expectedToken: UInt64) {
+        ipDiscoveryAttempts = 0
+        ipDiscoveryDone = false
+        sendIPDiscoveryOnce(conn: conn, ssrc: ssrc)
+
+        ipDiscoveryTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: stateQueue)
+        timer.schedule(deadline: .now() + 0.75, repeating: 0.75)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.sessionToken == expectedToken, self.isActive else { return }
+            if self.ipDiscoveryDone {
+                self.ipDiscoveryTimer?.cancel()
+                self.ipDiscoveryTimer = nil
+                return
+            }
+            self.ipDiscoveryAttempts += 1
+            if self.ipDiscoveryAttempts >= 5 {
+                self.ipDiscoveryTimer?.cancel()
+                self.ipDiscoveryTimer = nil
+                self.triggerFallback("ip_discovery_timeout_5x")
+                return
+            }
+            self.sendIPDiscoveryOnce(conn: conn, ssrc: ssrc)
         }
+        timer.resume()
+        ipDiscoveryTimer = timer
+    }
 
-        // Send 74-byte IP discovery request
-        var req = [UInt8](repeating: 0, count: 74)
+    private func sendIPDiscoveryOnce(conn: NWConnection, ssrc: UInt32) {
+        var req = Data(count: 74)
         req[0] = 0x00; req[1] = 0x01 // Request
         req[2] = 0x00; req[3] = 0x46 // Length = 70
         let ssrcBE = ssrc.bigEndian
         withUnsafeBytes(of: ssrcBE) { bytes in
             for i in 0..<4 { req[4 + i] = bytes[i] }
         }
-        let sent = req.withUnsafeBytes { send(fd, $0.baseAddress, 74, 0) }
-        guard sent == 74 else {
-            close(fd)
-            triggerFallback("ip_discovery_send_failed")
-            return
-        }
-
-        var resp = [UInt8](repeating: 0, count: 74)
-        let n = resp.withUnsafeMutableBytes { recv(fd, $0.baseAddress, 74, 0) }
-        guard n >= 74, resp[0] == 0x00, resp[1] == 0x02 else {
-            close(fd)
-            triggerFallback("ip_discovery_recv_failed")
-            return
-        }
-
-        let ipBytes = Array(resp[8..<72])
-        let extIP = ipBytes.prefix(while: { $0 != 0 })
-            .withUnsafeBufferPointer { String(decoding: $0, as: UTF8.self) }
-        let extPort = (UInt16(resp[72]) << 8) | UInt16(resp[73])
-        guard !extIP.isEmpty, extPort > 0 else {
-            close(fd)
-            triggerFallback("ip_discovery_parse_failed")
-            return
-        }
-
-        // Switch receive timeout to short poll interval for clean thread shutdown
-        var shortTv = timeval(tv_sec: 0, tv_usec: 100_000)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &shortTv, socklen_t(MemoryLayout<timeval>.size))
-        self.udpFD = fd
-
-        sendWSJSON([
-            "op": 1,
-            "d": [
-                "protocol": "udp",
-                "data": [
-                    "address": extIP,
-                    "port": Int(extPort),
-                    "mode": "aead_xchacha20_poly1305_rtpsize"
-                ]
-            ]
-        ])
+        conn.send(content: req, completion: .contentProcessed { _ in })
     }
 
-    // MARK: - Unclipped Float32 TX (called directly from WKWebView 50 Hz AudioWorklet tap)
+    private func startUDPReceiveLoop(conn: NWConnection, expectedToken: UInt64) {
+        conn.receiveMessage { [weak self] content, _, _, error in
+            guard let self else { return }
+            if let data = content, !data.isEmpty {
+                if !self.ipDiscoveryDone && data.count >= 74 && data[0] == 0x00 && data[1] == 0x02 {
+                    self.handleIPDiscoveryResponse(data, expectedToken: expectedToken)
+                } else if self.isTransportReady {
+                    data.withUnsafeBytes { raw in
+                        guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                        _ = discord_rs_voice_ingest_rx_packet(ptr, data.count)
+                    }
+                }
+            }
+            if error == nil && self.isActive {
+                self.startUDPReceiveLoop(conn: conn, expectedToken: expectedToken)
+            }
+        }
+    }
 
-    private func sendSingleSilencePacketLocked(fd: Int32) {
+    private func handleIPDiscoveryResponse(_ resp: Data, expectedToken: UInt64) {
+        stateQueue.async { [weak self] in
+            guard let self, self.sessionToken == expectedToken, self.isActive, !self.ipDiscoveryDone else { return }
+            let ipSlice = resp.subdata(in: 8..<72)
+            let extIP = String(decoding: ipSlice.prefix(while: { $0 != 0 }), as: UTF8.self)
+            let extPort = (UInt16(resp[72]) << 8) | UInt16(resp[73])
+            guard !extIP.isEmpty, extPort > 0 else {
+                self.triggerFallback("ip_discovery_parse_failed")
+                return
+            }
+            self.ipDiscoveryDone = true
+            self.ipDiscoveryTimer?.cancel()
+            self.ipDiscoveryTimer = nil
+            self.publishUI(stage: "select_protocol", label: "Negociando AEAD + DAVE...", connected: false)
+            self.sendWSJSON([
+                "op": 1,
+                "d": [
+                    "protocol": "udp",
+                    "data": [
+                        "address": extIP,
+                        "port": Int(extPort),
+                        "mode": "aead_xchacha20_poly1305_rtpsize"
+                    ]
+                ]
+            ])
+        }
+    }
+
+    // MARK: - Unclipped Float32 TX (50 Hz realtime from WKWebView AudioWorklet / Bus tap)
+
+    private func sendSingleSilencePacketLocked(conn: NWConnection) {
         var outPkt = [UInt8](repeating: 0, count: 256)
         let pktLen: Int = outPkt.withUnsafeMutableBytes { outBuf in
             guard let oPtr = outBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
             return discord_rs_voice_encode_silence_packet(oPtr, outBuf.count)
         }
         if pktLen > 0 {
-            _ = outPkt.withUnsafeBytes { send(fd, $0.baseAddress, pktLen, 0) }
+            conn.send(content: Data(outPkt[0..<pktLen]), completion: .contentProcessed { _ in })
             lastTxSentAt = CFAbsoluteTimeGetCurrent()
         }
     }
 
-    private func emitSilenceTailAndStopSpeakingLocked(fd: Int32) {
+    private func emitSilenceTailAndStopSpeakingLocked(conn: NWConnection) {
         guard lastSpeakingState else { return }
         for _ in 0..<5 {
-            sendSingleSilencePacketLocked(fd: fd)
+            sendSingleSilencePacketLocked(conn: conn)
         }
         lastSpeakingState = false
         lastSpeakingSentAt = CFAbsoluteTimeGetCurrent()
@@ -596,7 +759,7 @@ final class DiscordNativeVoiceEngine: NSObject {
         bitrateBps: Int32,
         completion: ((Float) -> Void)? = nil
     ) {
-        guard isTransportReady, udpFD >= 0, let raw = Data(base64Encoded: pcmB64) else {
+        guard isTransportReady, let conn = currentUDPConn(), let raw = Data(base64Encoded: pcmB64) else {
             completion?(-80.0)
             return
         }
@@ -609,19 +772,18 @@ final class DiscordNativeVoiceEngine: NSObject {
         let audioState = readAudioState()
         if audioState.selfMute {
             txQueue.async { [weak self] in
-                guard let self, self.isTransportReady, self.udpFD >= 0 else {
+                guard let self, self.isTransportReady else {
                     completion?(-80.0)
                     return
                 }
-                self.emitSilenceTailAndStopSpeakingLocked(fd: self.udpFD)
+                self.emitSilenceTailAndStopSpeakingLocked(conn: conn)
                 completion?(-80.0)
             }
             return
         }
 
-        let fd = udpFD
         txQueue.async { [weak self] in
-            guard let self, self.isTransportReady, fd == self.udpFD else {
+            guard let self, self.isTransportReady else {
                 completion?(-80.0)
                 return
             }
@@ -665,49 +827,41 @@ final class DiscordNativeVoiceEngine: NSObject {
                         ])
                     }
                 }
-                _ = outPkt.withUnsafeBytes { send(fd, $0.baseAddress, pktLen, 0) }
+                conn.send(content: Data(outPkt[0..<pktLen]), completion: .contentProcessed { _ in })
                 self.lastTxSentAt = CFAbsoluteTimeGetCurrent()
             } else if self.lastSpeakingState {
                 self.quietFrameStreak += 1
                 if self.quietFrameStreak <= 10 {
-                    _ = outPkt.withUnsafeBytes { send(fd, $0.baseAddress, pktLen, 0) }
+                    conn.send(content: Data(outPkt[0..<pktLen]), completion: .contentProcessed { _ in })
                     self.lastTxSentAt = CFAbsoluteTimeGetCurrent()
                 } else {
-                    self.emitSilenceTailAndStopSpeakingLocked(fd: fd)
+                    self.emitSilenceTailAndStopSpeakingLocked(conn: conn)
                 }
             }
+            self.refreshTelemetryIfNeeded(force: false)
             completion?(peakDb)
         }
     }
 
-    // MARK: - UDP RX Thread + Rust Per-SSRC Summing Mixer + AVAudioEngine Output
-
-    private func startUDPReadLoop() {
-        guard udpFD >= 0, !udpReadRunning else { return }
-        udpReadRunning = true
-        let fd = udpFD
-        let thread = Thread { [weak self] in
-            guard let self else { return }
-            var pktBuf = [UInt8](repeating: 0, count: 2048)
-            while self.udpReadRunning && fd == self.udpFD {
-                let n = pktBuf.withUnsafeMutableBytes { recv(fd, $0.baseAddress, 2048, 0) }
-                if n <= 0 { continue }
-                _ = pktBuf.withUnsafeBytes { pRaw in
-                    guard let pPtr = pRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                    return discord_rs_voice_ingest_rx_packet(pPtr, n)
-                }
-            }
-        }
-        thread.qualityOfService = .userInteractive
-        thread.name = "com.lander.native.voice.rx"
-        udpReadThread = thread
-        thread.start()
-    }
+    // MARK: - CoreAudio RX Output (Rust Per-SSRC Summing Mixer + Mixable AVAudioSession Guard)
 
     private func startAudioOutput() {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isActive else { return }
             self.stopAudioOutput()
+
+            // Ensure host AVAudioSession is mixable `.playAndRecord` so AVAudioEngine NEVER
+            // interrupts WKWebView's microphone capture or fails on silent-switch iPhones!
+            let session = AVAudioSession.sharedInstance()
+            if session.category != .playAndRecord {
+                try? session.setCategory(
+                    .playAndRecord,
+                    mode: .default,
+                    options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+                )
+                try? session.setActive(true, options: [])
+            }
+
             guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false) else {
                 return
             }
@@ -742,7 +896,7 @@ final class DiscordNativeVoiceEngine: NSObject {
                 self.audioEngine = engine
                 self.sourceNode = node
             } catch {
-                // Keep TX alive even if local RX node needs retry on route change
+                self.lastFailureReason = "rx_engine:\(error.localizedDescription)"
             }
         }
     }

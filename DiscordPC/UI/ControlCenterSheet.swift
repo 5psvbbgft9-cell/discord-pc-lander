@@ -36,6 +36,7 @@ struct ControlCenterSheet: View {
     @Environment(\.openURL) private var openURL
     @ObservedObject private var otaUpdater = LanderOTAUpdater.shared
     @ObservedObject private var guardClient = LanderGuardClient.shared
+    @ObservedObject private var nativeVoice = DiscordNativeVoiceEngine.shared
     @State private var showOTAFileImporter: Bool = false
     @State private var showOTAAdvancedChannel: Bool = false
 
@@ -200,7 +201,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v12.1 Pro")
+                                Text("v12.2 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -1205,6 +1206,44 @@ struct ControlCenterSheet: View {
                         .foregroundColor(.secondary)
 
                     VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(nativeVoice.liveConnected ? discordGreen : (nativeVoice.liveLastError.isEmpty ? Color.orange : discordRed))
+                                    .frame(width: 8, height: 8)
+                                Text("Shakaz Voice v8 (>0 dBFS UDP)")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Text(nativeVoice.liveConnected ? "ACTIVO" : nativeVoice.liveStage.uppercased())
+                                    .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                                    .foregroundColor(nativeVoice.liveConnected ? discordGreen : .white.opacity(0.8))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule().fill((nativeVoice.liveConnected ? discordGreen : discordBlurple).opacity(0.22))
+                                    )
+                            }
+                            Text(nativeVoice.liveStateLabel)
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundColor(nativeVoice.liveConnected ? discordGreen : .white.opacity(0.75))
+                            if nativeVoice.liveConnected {
+                                Text(String(format: "TX Peak: %+.1f dBFS · DAVE: %@ · TX %llu / RX %llu paq", nativeVoice.liveTxPeakDb, nativeVoice.liveDaveReady ? "E2EE OK" : "Sync", nativeVoice.liveTxPackets, nativeVoice.liveRxPackets))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.72))
+                            } else if !nativeVoice.liveLastError.isEmpty {
+                                Text("Diagnóstico: \(nativeVoice.liveLastError)")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(discordRed)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(discordDarkBG.opacity(0.85))
+                        )
+
                         HStack(spacing: 8) {
                             Circle()
                                 .fill(voiceModule.isCallActive ? discordGreen : Color.secondary.opacity(0.5))
@@ -1546,7 +1585,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v12.1 Pro")
+                    Text("Discord PC by lander v12.2 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
