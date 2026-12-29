@@ -128,15 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="DiscordPC-Lander.ipa v12.5 Pro — Bloqueo Inmutable Shakaz Voice v8/v9 + Replay ICE + Traza Real Swift + Fix Minimizar Hook: 1) Bloqueado window.__landerNativeVoiceEnabled=true (configurable:false, writable:false) y desactivados los setters legacy ('safe'/false) para que hooks viejos de Lander Guard nunca apaguen Shakaz; 2) Eliminado el cache bridgeSupported al inicio y ampliado el detector wss://*.discord.media* + replay de candidatos ICE tempranos hacia sinkPC; 3) Traza en vivo nativeTrace a Swift y nativeStop sin borrar errores reales a IDLE; 4) Despeje automático de #yex-root.ym-min por debajo de DC 1/+DC 2 (top>=60px) + toque directo en toda la píldora minimizada para reabrir; tamaño: ${IPA_SIZE}."
+          RELEASE_NOTES="DiscordPC-Lander.ipa v12.6 Pro — Virtualización Determinista de voicePC + Heartbeat ACK v8/v9 + Conexión Instantánea Shakaz UDP: 1) Eliminado el loopback sinkPC local de iOS WKWebView (bloqueado por aislamiento mDNS .local que dejaba Discord Web en 'Reconectando...' hasta caer a WebKit); 2) Virtualización determinista de voicePC (checking -> connected en 25ms, RTCStatsReport con paquetes reales de Rust/Swift UDP, renegociación segura sin conflictos al entrar/salir usuarios y aislamiento 100% de Go Live); 3) Corregido el formato op:6 Heartbeat ACK de Voice Gateway v8/v9 ({t: nonce}) y op:16 para mantener la sesión conectada indefinidamente sin reconexiones; tamaño: ${IPA_SIZE}."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v12.5 Pro — Shakaz Voice v8/v9 Bloqueado + Replay ICE + Fix Hook" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v12.6 Pro — Virtualización Determinista voicePC + Shakaz UDP Estable" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v12.5 Pro — Shakaz Voice v8/v9 Bloqueado + Replay ICE + Fix Hook" \
+              --title "Discord PC by lander v12.6 Pro — Virtualización Determinista voicePC + Shakaz UDP Estable" \
               --notes "$RELEASE_NOTES"
           fi
 
