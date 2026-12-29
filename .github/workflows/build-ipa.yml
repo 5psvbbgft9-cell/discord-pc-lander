@@ -128,15 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="DiscordPC-Lander.ipa v12.3 Pro — Shakaz Automático Estilo PC (Sin Botones Manuales) + Medidor TX Real + Arreglo de Recorte en Ajustes y Perfil: 1) Módulos Shakaz Native Voice v8 activados 100% por defecto como en PC y bloqueo de window.WebSocket (configurable:false) para impedir que hooks viejos rompan el VC con ws_close_4805; 2) Slider de Volumen de Entrada de Discord ampliado hasta 8x (+18 dB sin recorte, acumulable hasta +30.1 dBFS en Rust libopus 1.5.2); 3) Eliminados botones manuales ('Probar Native UDP') y cajas naranjas viejas + Nuevo Medidor TX Real 100% honesto (SHAKAZ UDP SIN LÍMITE en verde vs LIMITADO 0 dB WEBKIT en rojo); 4) Arreglado el recorte en Configuración, Perfil y zoom raro con modo Pure-Native extendido, compensación X/Y independiente y CSS completo para modales/popouts; tamaño: ${IPA_SIZE}."
+          RELEASE_NOTES="DiscordPC-Lander.ipa v12.4 Pro — Fix Hook Minimizar/Reabrir + Medidor TX Vivo + Handshake Shakaz Voice v8/v9 Exacto: 1) Corregida la posición de #lander-real-meter (ahora siempre debajo de .ym-hdr y oculto en .ym-min para que al minimizar/cerrar nunca se tapen los botones de reabrir); 2) Corregida lectura en vivo de h.txDb / h.shakazPeakDb y n.txPeakDb + diagnóstico compacto real en el medidor; 3) Corregido op:4 WebRTC SDP al formato exacto de 7 líneas de Discord (m=audio ICE/SDP sin v=0/o=/s=/t= ni campo UDP mode), proxy WebSocket puro con Symbol.hasInstance compatible con Safari/WebKit, y soporte Voice Gateway v8/v9 con channel_id + codecs Opus PT 120 + op:3 inmediato; tamaño: ${IPA_SIZE}."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v12.3 Pro — Shakaz Automático PC + Medidor Real + Fix Ajustes/Perfil" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v12.4 Pro — Fix Hook + Medidor TX Vivo + Shakaz Voice v8/v9" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v12.3 Pro — Shakaz Automático PC + Medidor Real + Fix Ajustes/Perfil" \
+              --title "Discord PC by lander v12.4 Pro — Fix Hook + Medidor TX Vivo + Shakaz Voice v8/v9" \
               --notes "$RELEASE_NOTES"
           fi
 

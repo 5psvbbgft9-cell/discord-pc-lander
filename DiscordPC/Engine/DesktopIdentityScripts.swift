@@ -2679,8 +2679,8 @@ enum DesktopIdentityScripts {
                 var activeProxy = null;
                 var pollTimer = null;
 
-                // Formats a real WebKit Answer SDP into Discord's exact server op:4 `d.sdp` format
-                // (includes v=0/o=/s=/t= header + m=audio <port> ICE/SDP + real host port even with iOS mDNS .local!)
+                // Formats a real WebKit Answer SDP into Discord's EXACT real 7-line server op:4 `d.sdp` format
+                // (verified against live Discord SFU captures: starts directly at `m=audio <port> ICE/SDP`, NO v=0/o=/s=/t=!)
                 function formatDiscordCompactAnswerSDP(fullAnswerSdp) {
                     var s = String(fullAnswerSdp || "");
                     var ufragM = s.match(/^a=ice-ufrag:(\S+)/m);
@@ -2694,10 +2694,6 @@ enum DesktopIdentityScripts {
                     var ip = ipv4Cand ? ipv4Cand[1] : "127.0.0.1";
                     var port = ipv4Cand ? ipv4Cand[2] : (anyCand ? anyCand[2] : "50000");
                     return [
-                        "v=0",
-                        "o=- 1420070400000 0 IN IP4 " + ip,
-                        "s=-",
-                        "t=0 0",
                         "m=audio " + port + " ICE/SDP",
                         "c=IN IP4 " + ip,
                         "a=rtcp:" + port,
@@ -2705,7 +2701,7 @@ enum DesktopIdentityScripts {
                         "a=ice-pwd:" + pwd,
                         "a=fingerprint:" + fp,
                         "a=candidate:1 1 UDP 2130706431 " + ip + " " + port + " typ host"
-                    ].join("\r\n") + "\r\n";
+                    ].join("\n") + "\n";
                 }
 
                 // Real local loopback RTCPeerConnection answerer using the UNSTRIPPED RFC 4566 offer captured
@@ -2801,33 +2797,43 @@ enum DesktopIdentityScripts {
                 }
 
                 function createVoiceProxy(url, protocols) {
-                    var self = Object.create(EventTarget.prototype);
-                    self.url = String(url);
-                    self.protocol = "";
-                    self.extensions = "";
-                    self.bufferedAmount = 0;
-                    self.binaryType = "arraybuffer";
-                    self.readyState = 0; // CONNECTING
-                    self.onopen = null;
-                    self.onmessage = null;
-                    self.onerror = null;
-                    self.onclose = null;
-                    self.CONNECTING = 0; self.OPEN = 1; self.CLOSING = 2; self.CLOSED = 3;
-
-                    var listeners = { open: [], message: [], error: [], close: [] };
-                    var _add = self.addEventListener.bind(self);
-                    var _rem = self.removeEventListener.bind(self);
-                    self.addEventListener = function (t, fn, opts) {
-                        if (listeners[t] && typeof fn === "function") listeners[t].push(fn);
-                        else _add(t, fn, opts);
+                    // Pure-JS WebSocket-compatible proxy (NEVER Object.create(EventTarget.prototype), which throws
+                    // Illegal invocation in iOS WebKit and fails `instanceof WebSocket`!)
+                    var self = {
+                        __landerVoiceProxy: true,
+                        url: String(url),
+                        protocol: "",
+                        extensions: "",
+                        bufferedAmount: 0,
+                        binaryType: "arraybuffer",
+                        readyState: 0, // CONNECTING
+                        onopen: null,
+                        onmessage: null,
+                        onerror: null,
+                        onclose: null,
+                        CONNECTING: 0,
+                        OPEN: 1,
+                        CLOSING: 2,
+                        CLOSED: 3
                     };
-                    self.removeEventListener = function (t, fn, opts) {
-                        if (listeners[t]) {
-                            listeners[t] = listeners[t].filter(function (f) { return f !== fn; });
-                        } else _rem(t, fn, opts);
+
+                    var listeners = Object.create(null);
+                    self.addEventListener = function (t, fn) {
+                        if (typeof t !== "string" || typeof fn !== "function") return;
+                        if (!listeners[t]) listeners[t] = [];
+                        if (listeners[t].indexOf(fn) === -1) listeners[t].push(fn);
+                    };
+                    self.removeEventListener = function (t, fn) {
+                        if (!listeners[t]) return;
+                        listeners[t] = listeners[t].filter(function (f) { return f !== fn; });
+                    };
+                    self.dispatchEvent = function (ev) {
+                        if (!ev || !ev.type) return true;
+                        emit(ev.type, ev);
+                        return true;
                     };
                     function emit(type, ev) {
-                        try { if (typeof self["on" + type] === "function") self["on" + type](ev); } catch (_) {}
+                        try { if (typeof self["on" + type] === "function") self["on" + type].call(self, ev); } catch (_) {}
                         var arr = listeners[type] ? listeners[type].slice() : [];
                         for (var i = 0; i < arr.length; i++) {
                             try { arr[i].call(self, ev); } catch (_) {}
@@ -2853,7 +2859,13 @@ enum DesktopIdentityScripts {
                     var connectWatchdog = null;
                     var currentPollMs = 80;
                     var endpointHost = "";
-                    try { endpointHost = new URL(String(url)).host; } catch (_) {}
+                    var gatewayVersion = 8;
+                    try {
+                        var parsedUrl = new URL(String(url));
+                        endpointHost = parsedUrl.host;
+                        var vParam = parseInt(parsedUrl.searchParams.get("v") || "8", 10);
+                        if (vParam >= 8 && vParam <= 9) gatewayVersion = vParam;
+                    } catch (_) {}
 
                     function closeSinkPeer() {
                         if (window.__landerActiveLoopback && window.__landerActiveLoopback.sinkPC === sinkPeer) {
@@ -2888,14 +2900,15 @@ enum DesktopIdentityScripts {
                                     answerSDP: res.fullAnswerSdp
                                 };
                             }
+                            // Exact Discord WebRTC op:4 Session Description schema (NO UDP `mode` field!)
                             deliverJSON({
                                 op: 4,
                                 d: {
                                     audio_codec: op1AudioCodec || "opus",
-                                    media_session_id: nativeMediaSessionId || "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
-                                    mode: "aead_xchacha20_poly1305_rtpsize",
-                                    sdp: res.compactSdp,
                                     video_codec: op1VideoCodec || "H264",
+                                    media_session_id: nativeMediaSessionId || "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+                                    sdp: res.compactSdp,
+                                    keyframe_interval: 0,
                                     dave_protocol_version: 0
                                 }
                             });
@@ -2995,7 +3008,8 @@ enum DesktopIdentityScripts {
                                     channelId: chId,
                                     userId: String(msg.d.user_id || ""),
                                     sessionId: String(msg.d.session_id || ""),
-                                    token: String(msg.d.token || "")
+                                    token: String(msg.d.token || ""),
+                                    gatewayVersion: gatewayVersion
                                 }).catch(function () { fallbackAndClose("start_failed"); });
                             } catch (_) { fallbackAndClose("start_exc"); return; }
                             schedulePolling(80);
@@ -3058,7 +3072,7 @@ enum DesktopIdentityScripts {
                         if (closedByUser || self.readyState !== 0) return;
                         self.readyState = 1;
                         emit("open", new Event("open"));
-                        deliverJSON({ op: 8, d: { heartbeat_interval: 13750 } });
+                        deliverJSON({ op: 8, d: { v: gatewayVersion, heartbeat_interval: 13750 } });
                     }, 10);
 
                     return self;
@@ -3094,7 +3108,14 @@ enum DesktopIdentityScripts {
                 WrappedVoiceWebSocket.OPEN = NativeWS.OPEN;
                 WrappedVoiceWebSocket.CLOSING = NativeWS.CLOSING;
                 WrappedVoiceWebSocket.CLOSED = NativeWS.CLOSED;
-                // Lock window.WebSocket so NO legacy Lander Guard lander_hook.js can overwrite our clean-slate Voice v8 engine!
+                try {
+                    Object.defineProperty(WrappedVoiceWebSocket, Symbol.hasInstance, {
+                        value: function (inst) {
+                            return Boolean(inst && (inst.__landerVoiceProxy === true || (inst instanceof NativeWS)));
+                        }
+                    });
+                } catch (_) {}
+                // Lock window.WebSocket so NO legacy Lander Guard lander_hook.js can overwrite our clean-slate Voice v8/v9 engine!
                 Object.defineProperty(window, "WebSocket", {
                     configurable: false,
                     writable: false,
@@ -3232,14 +3253,18 @@ enum DesktopIdentityScripts {
                         registerTrackedPC(this);
                         try {
                             if (desc && typeof desc.sdp === "string") {
-                                // v12.3: If Native Voice v8 loopback is active for this voicePC and waiting on an answer,
+                                // v12.4: If Native Voice v8/v9 loopback is active for this voicePC and waiting on an answer,
                                 // substitute sinkPC's 100% exact WebKit Answer SDP directly so ICE+DTLS hits "connected" in <30ms!
                                 if (!isLocal && desc.type === "answer" && this.signalingState === "have-local-offer") {
                                     const lb = window.__landerActiveLoopback;
                                     if (lb && lb.voicePC === this && typeof lb.answerSDP === "string" && lb.answerSDP.indexOf("v=0") === 0) {
-                                        const p = origFn.call(this, { type: "answer", sdp: lb.answerSDP }, ...rest);
+                                        const selfPC = this;
+                                        const p = origFn.call(selfPC, { type: "answer", sdp: lb.answerSDP }, ...rest);
                                         if (p && typeof p.catch === "function") {
-                                            p.catch((err) => { window.__landerLastSRDError = "srd:" + String((err && err.message) || err || "err"); });
+                                            return p.catch((err) => {
+                                                window.__landerLastSRDError = "srd:" + String((err && err.message) || err || "err");
+                                                return origFn.call(selfPC, desc, ...rest);
+                                            });
                                         }
                                         return p;
                                     }
@@ -3249,13 +3274,28 @@ enum DesktopIdentityScripts {
                                     : mungeDownlinkStereoOnlySDP(desc.sdp);
                                 const effectiveSdp = patchedSdp || desc.sdp;
                                 // Capture the REAL unstripped RFC 4566 Offer SDP before Discord strips it for op:1!
-                                if (isLocal && desc.type === "offer" && effectiveSdp.indexOf("v=0") === 0 && effectiveSdp.indexOf("m=audio ") !== -1) {
+                                if (isLocal && (desc.type === "offer" || !desc.type) && effectiveSdp.indexOf("v=0") === 0 && effectiveSdp.indexOf("m=audio ") !== -1) {
                                     window.__landerLatestVoiceOffer = { pc: this, offerSDP: effectiveSdp, ts: Date.now() };
                                 }
                                 if (patchedSdp && patchedSdp !== desc.sdp) {
                                     const nextDesc = { type: desc.type, sdp: patchedSdp };
                                     return origFn.call(this, nextDesc, ...rest);
                                 }
+                            } else if (isLocal) {
+                                // Implicit setLocalDescription() without arguments (modern WebRTC): capture resolved offer SDP!
+                                const selfPC = this;
+                                const p = origFn.call(selfPC, desc, ...rest);
+                                if (p && typeof p.then === "function") {
+                                    p.then(() => {
+                                        try {
+                                            const ld = selfPC.localDescription;
+                                            if (ld && ld.type === "offer" && typeof ld.sdp === "string" && ld.sdp.indexOf("v=0") === 0 && ld.sdp.indexOf("m=audio ") !== -1) {
+                                                window.__landerLatestVoiceOffer = { pc: selfPC, offerSDP: ld.sdp, ts: Date.now() };
+                                            }
+                                        } catch (_) {}
+                                    }, () => {});
+                                }
+                                return p;
                             }
                         } catch (_) {}
                         return origFn.call(this, desc, ...rest);

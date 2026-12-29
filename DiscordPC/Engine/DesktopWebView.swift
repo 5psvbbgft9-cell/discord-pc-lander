@@ -2043,6 +2043,7 @@ struct DesktopWebView: UIViewRepresentable {
                     let uid = (body["userId"] as? String) ?? ""
                     let sess = (body["sessionId"] as? String) ?? ""
                     let tok = (body["token"] as? String) ?? ""
+                    let gwVer = (body["gatewayVersion"] as? NSNumber)?.intValue ?? 8
                     DiscordNativeVoiceEngine.shared.setRemoteGainPercent(
                         DiscordPreferences.shared.remoteVoiceBoostPercent
                     )
@@ -2052,7 +2053,8 @@ struct DesktopWebView: UIViewRepresentable {
                         channelId: cid,
                         userId: uid,
                         sessionId: sess,
-                        token: tok
+                        token: tok,
+                        gatewayVersion: gwVer
                     )
                     replyHandler(["ok": true], nil)
                 case "nativeStop":

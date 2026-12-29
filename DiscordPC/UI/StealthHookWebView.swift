@@ -268,6 +268,9 @@ struct StealthHookWebView: UIViewRepresentable {
                     if (typeof window.__landerSetHookScale === 'function') {
                         window.__landerSetHookScale(%.3f);
                     }
+                    if (typeof window.__landerMountRealMeterV123 === 'function') {
+                        window.__landerMountRealMeterV123();
+                    }
                     if (typeof window.__landerResetStealthRectCache === 'function') {
                         window.__landerResetStealthRectCache();
                     }
@@ -448,8 +451,8 @@ struct StealthHookWebView: UIViewRepresentable {
                     st.id = "lander-real-meter-css";
                     st.textContent = `
                         #lander-real-meter {
-                            margin: 6px 8px 8px 8px;
-                            padding: 9px 10px 8px 10px;
+                            margin: 5px 8px 6px 8px;
+                            padding: 8px 10px 7px 10px;
                             border-radius: 12px;
                             background: linear-gradient(180deg, rgba(16, 20, 29, 0.96), rgba(9, 12, 18, 0.96));
                             border: 1px solid rgba(255, 255, 255, 0.11);
@@ -457,15 +460,20 @@ struct StealthHookWebView: UIViewRepresentable {
                             font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
                             color: #eef2ff;
                             box-sizing: border-box;
+                            flex-shrink: 0;
                             user-select: none;
                             -webkit-user-select: none;
+                        }
+                        #yex-root.ym-min #lander-real-meter,
+                        #yex-root.ym-min #lander-over0-bar {
+                            display: none !important;
                         }
                         #lander-real-meter .lrm-top {
                             display: flex;
                             align-items: center;
                             justify-content: space-between;
                             gap: 6px;
-                            margin-bottom: 6px;
+                            margin-bottom: 5px;
                         }
                         #lander-real-meter .lrm-pill {
                             display: inline-flex;
@@ -535,7 +543,7 @@ struct StealthHookWebView: UIViewRepresentable {
                             align-items: baseline;
                             justify-content: space-between;
                             gap: 8px;
-                            margin-bottom: 6px;
+                            margin-bottom: 5px;
                             font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
                         }
                         #lander-real-meter .lrm-tx {
@@ -550,10 +558,15 @@ struct StealthHookWebView: UIViewRepresentable {
                             text-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
                         }
                         #lander-real-meter .lrm-sub {
-                            font-size: 9.5px;
+                            font-size: 9px;
                             font-weight: 700;
                             color: rgba(148, 163, 184, 0.92);
                             font-variant-numeric: tabular-nums;
+                            text-align: right;
+                            overflow: hidden;
+                            text-overflow: ellipsis;
+                            white-space: nowrap;
+                            max-width: 66%;
                         }
                         #lander-real-meter .lrm-track {
                             position: relative;
@@ -625,10 +638,13 @@ struct StealthHookWebView: UIViewRepresentable {
                     if (!root) return;
                     const oldMeter = document.getElementById("micLevelMeter");
                     if (oldMeter) oldMeter.classList.add("lander-legacy-hidden");
+                    const oldOver0 = document.getElementById("lander-over0-bar");
+                    if (oldOver0) oldOver0.classList.add("lander-legacy-hidden");
                     const nodes = root.querySelectorAll("button, div, span, p");
                     for (let i = 0; i < nodes.length; i++) {
                         const el = nodes[i];
-                        if (!el || el.id === "lander-real-meter" || el.closest("#lander-real-meter")) continue;
+                        if (!el || el.id === "lander-real-meter") continue;
+                        if (el.closest("#lander-real-meter, .ym-hdr, .ym-pill, .ym-acts, .ym-pbtns")) continue;
                         const txt = (el.textContent || "").trim();
                         if (!txt || txt.length > 260) continue;
                         const isLegacyBtn = el.tagName === "BUTTON" && (/Probar\s+Native\s+UDP/i.test(txt) || /sin\s+romper\s+VC/i.test(txt));
@@ -646,14 +662,39 @@ struct StealthHookWebView: UIViewRepresentable {
                     }
                 }
 
+                function placeMeterAfterHeader(root, box) {
+                    const hdr = root.querySelector(".ym-hdr");
+                    if (hdr && hdr.parentNode) {
+                        if (box.previousElementSibling !== hdr) {
+                            hdr.parentNode.insertBefore(box, hdr.nextSibling);
+                        }
+                        return true;
+                    }
+                    const body = root.querySelector(".ym-body, .ym-main");
+                    if (body && body.parentNode) {
+                        if (box.nextElementSibling !== body) {
+                            body.parentNode.insertBefore(box, body);
+                        }
+                        return true;
+                    }
+                    if (!box.parentNode) {
+                        root.appendChild(box);
+                    }
+                    return false;
+                }
+
                 function mountRealMeter() {
                     injectMeterCSS();
                     const root = document.getElementById("yex-root");
                     if (!root) return;
                     hideLegacyMeterAndButtons();
-                    if (document.getElementById("lander-real-meter")) return;
+                    let box = document.getElementById("lander-real-meter");
+                    if (box) {
+                        placeMeterAfterHeader(root, box);
+                        return;
+                    }
 
-                    const box = document.createElement("div");
+                    box = document.createElement("div");
                     box.id = "lander-real-meter";
                     box.innerHTML = `
                         <div class="lrm-top">
@@ -665,8 +706,8 @@ struct StealthHookWebView: UIViewRepresentable {
                             </div>
                         </div>
                         <div class="lrm-nums">
-                            <span class="lrm-tx" id="lrm-tx">-60.0 dB</span>
-                            <span class="lrm-sub" id="lrm-sub">PEAK -60.0 dB · TX 0</span>
+                            <span class="lrm-tx" id="lrm-tx">-inf dB</span>
+                            <span class="lrm-sub" id="lrm-sub">PEAK -inf dB · TX 0</span>
                         </div>
                         <div class="lrm-track">
                             <div class="lrm-fill-lo" id="lrm-lo"></div>
@@ -679,13 +720,8 @@ struct StealthHookWebView: UIViewRepresentable {
                         </div>
                     `;
 
-                    // Insert right after the top title/header bar of #yex-root so it's always crisp at top
-                    const firstChild = root.firstElementChild;
-                    if (firstChild && firstChild.nextSibling) {
-                        root.insertBefore(box, firstChild.nextSibling);
-                    } else {
-                        root.prepend(box);
-                    }
+                    // Always place BELOW .ym-hdr ("by lander" + minimize/close buttons), NEVER above .ym-pill!
+                    placeMeterAfterHeader(root, box);
 
                     const rstBtn = document.getElementById("lrm-rst");
                     if (rstBtn) {
@@ -704,6 +740,8 @@ struct StealthHookWebView: UIViewRepresentable {
                             obsTimer = setTimeout(() => {
                                 obsTimer = null;
                                 hideLegacyMeterAndButtons();
+                                const cur = document.getElementById("lander-real-meter");
+                                if (cur) placeMeterAfterHeader(root, cur);
                             }, 180);
                         });
                         obs.observe(root, { childList: true, subtree: true });
@@ -712,7 +750,15 @@ struct StealthHookWebView: UIViewRepresentable {
 
                 window.__landerMountRealMeterV123 = mountRealMeter;
 
-                window.__landerUpdateRealMeterV123 = function (nativeJson, nativeReady, nativeActive, hookMeterJson) {
+                function readFiniteNum() {
+                    for (let i = 0; i < arguments.length; i++) {
+                        const v = arguments[i];
+                        if (typeof v === "number" && isFinite(v) && v > -79.5) return v;
+                    }
+                    return -60.0;
+                }
+
+                window.__landerUpdateRealMeterV123 = function (nativeJson, nativeReady, nativeActive, hookMeterJson, nativeDiag) {
                     mountRealMeter();
                     const pill = document.getElementById("lrm-pill");
                     const stEl = document.getElementById("lrm-status");
@@ -737,11 +783,11 @@ struct StealthHookWebView: UIViewRepresentable {
 
                     // 100% HONEST REAL WIRE LEVEL:
                     // - On Shakaz UDP v8: real Float32 peak measured in Rust right before opus_encode_float -> UDP (up to +30.1 dBFS).
-                    // - On WebKit: honestly clamped at 0.0 dBFS because WebKit libwebrtc clips everything > 0.0 dB!
-                    const rawNativeDb = (typeof n.txPeakDb === "number" && isFinite(n.txPeakDb)) ? n.txPeakDb : -60.0;
-                    const rawHookDb = (typeof h.db === "number" && isFinite(h.db)) ? h.db : ((typeof h.rmsDb === "number" && isFinite(h.rmsDb)) ? h.rmsDb : -60.0);
-                    let realDb = isLiveUDP
-                        ? Math.max(-60.0, Math.min(30.1, rawNativeDb > -78.0 ? rawNativeDb : -60.0))
+                    // - On WebKit: reads Hook's live `txDb` (or `shakazPeakDb`) and clamps honestly at 0.0 dBFS because WebKit clips >0 dB!
+                    const rawNativeDb = readFiniteNum(n.txPeakDb);
+                    const rawHookDb = readFiniteNum(h.txDb, h.shakazPeakDb, h.db, h.rmsDb);
+                    const realDb = isLiveUDP
+                        ? Math.max(-60.0, Math.min(30.1, rawNativeDb))
                         : Math.max(-60.0, Math.min(0.0, rawHookDb));
 
                     const now = Date.now();
@@ -761,14 +807,21 @@ struct StealthHookWebView: UIViewRepresentable {
                         daveEl.textContent = daveReady ? "DAVE OK" : "DAVE";
                     }
 
+                    const fmtDb = (v) => (v <= -59.5) ? "-inf dB" : ((v > 0.05 ? "+" : "") + v.toFixed(1) + " dB");
+                    const fmtPk = (v) => (v <= -59.5) ? "-inf" : ((v > 0.05 ? "+" : "") + v.toFixed(1));
+
                     const overZero = isLiveUDP && realDb > 0.2;
                     txEl.className = "lrm-tx" + (overZero ? " over" : "");
-                    txEl.textContent = (realDb <= -59.5) ? "-inf dB" : ((realDb >= 0 ? "+" : "") + realDb.toFixed(1) + " dB");
+                    txEl.textContent = fmtDb(realDb);
                     if (subEl) {
-                        const pkStr = (peakHoldDb <= -59.5) ? "-inf" : ((peakHoldDb >= 0 ? "+" : "") + peakHoldDb.toFixed(1));
-                        subEl.textContent = isLiveUDP
-                            ? ("PEAK " + pkStr + " dB · TX " + txPkts + " / RX " + rxPkts)
-                            : ("PEAK " + pkStr + " dB · TECHO 0.0 dB");
+                        const diagStr = String(nativeDiag || h.nativeFallback || n.lastError || "").trim();
+                        if (isLiveUDP) {
+                            subEl.textContent = "PEAK " + fmtPk(peakHoldDb) + " dB · TX " + txPkts + " / RX " + rxPkts;
+                        } else if (diagStr) {
+                            subEl.textContent = "PK " + fmtPk(peakHoldDb) + " · " + diagStr.slice(0, 28);
+                        } else {
+                            subEl.textContent = "PEAK " + fmtPk(peakHoldDb) + " dB · TECHO 0.0 dB";
+                        }
                     }
 
                     // Scale: -60..0 dB = 0%..66.67%; 0..+30 dB = 66.67%..100% (ONLY lit if isLiveUDP!)
@@ -786,6 +839,7 @@ struct StealthHookWebView: UIViewRepresentable {
 
                 setTimeout(mountRealMeter, 120);
                 setTimeout(mountRealMeter, 500);
+                setTimeout(mountRealMeter, 1200);
             })();
             """#
         }
@@ -888,23 +942,28 @@ struct StealthHookWebView: UIViewRepresentable {
                     let nativeStats = DiscordNativeVoiceEngine.shared.statsJSON()
                     let nativeReady = DiscordNativeVoiceEngine.shared.isTransportReady
                     let nativeActive = DiscordNativeVoiceEngine.shared.isActive
-                    self.controller.evaluateHookJS("window.__landerHookBridge && window.__landerHookBridge.getMeter ? window.__landerHookBridge.getMeter() : null") { [weak self] raw in
+                    let nativeErr = DiscordNativeVoiceEngine.shared.liveLastError
+                    let nativeStage = DiscordNativeVoiceEngine.shared.liveStage
+                    let nativeDiag = !nativeErr.isEmpty ? nativeErr : (nativeActive && !nativeReady ? nativeStage : "")
+                    let probeExpr = "(()=>{var s=(window.__landerHookBridge&&window.__landerHookBridge.getMeter)?window.__landerHookBridge.getMeter():null;var fb=(window.__landerNativeVoiceStats&&window.__landerNativeVoiceStats.fallbackReason)||'';if(!s)return JSON.stringify({nativeFallback:fb});if(!fb)return s;try{var o=JSON.parse(s);o.nativeFallback=fb;return JSON.stringify(o);}catch(_){return s;}})()"
+                    self.controller.evaluateHookJS(probeExpr) { [weak self] raw in
                         guard let self else { return }
                         self.isMeterInFlight = false
                         guard self.isVisibleState,
                               let currentHookWV = self.hookWebView,
                               !currentHookWV.isHidden else { return }
                         let jsonStr = (raw as? String) ?? "{}"
-                        let realKey = "\(nativeReady)|\(nativeActive)|\(nativeStats)|\(jsonStr)"
+                        let realKey = "\(nativeReady)|\(nativeActive)|\(nativeDiag)|\(nativeStats)|\(jsonStr)"
                         if realKey != lastRealKey {
                             lastRealKey = realKey
                             currentHookWV.callAsyncJavaScript(
-                                "if(window.__landerUpdateRealMeterV123)window.__landerUpdateRealMeterV123(nJson,nReady,nAct,hJson);",
+                                "if(window.__landerUpdateRealMeterV123)window.__landerUpdateRealMeterV123(nJson,nReady,nAct,hJson,nDiag);",
                                 arguments: [
                                     "nJson": nativeStats,
                                     "nReady": nativeReady,
                                     "nAct": nativeActive,
-                                    "hJson": jsonStr
+                                    "hJson": jsonStr,
+                                    "nDiag": nativeDiag
                                 ],
                                 in: nil,
                                 in: .page,

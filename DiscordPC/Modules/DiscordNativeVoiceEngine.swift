@@ -217,7 +217,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         channelId: String,
         userId: String,
         sessionId: String,
-        token: String
+        token: String,
+        gatewayVersion: Int = 8
     ) {
         let cleanEndpoint = endpoint
             .replacingOccurrences(of: "wss://", with: "")
@@ -234,6 +235,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             emitEvent(["type": "fallback", "reason": "invalid_credentials"])
             return
         }
+        let gwVer = max(8, min(9, gatewayVersion))
 
         stateQueue.async { [weak self] in
             guard let self else { return }
@@ -263,7 +265,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             }
             self.setFlags(active: true, ready: false, udp: nil, updateUDP: true)
 
-            guard let url = URL(string: "wss://\(cleanEndpoint)/?v=8") else {
+            guard let url = URL(string: "wss://\(cleanEndpoint)/?v=\(gwVer)") else {
                 self.triggerFallback("bad_ws_url")
                 return
             }
@@ -287,7 +289,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             self.wsTask = task
             task.resume()
 
-            self.publishUI(stage: "ws_connect", label: "Conectando Voice v8...", connected: false)
+            self.publishUI(stage: "ws_connect", label: "Conectando Voice v\(gwVer)...", connected: false)
             self.emitEvent(["type": "status", "state": "connecting", "endpoint": cleanEndpoint])
             self.receiveNextWSMessage(expectedToken: myToken)
         }
@@ -421,19 +423,30 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
 
         switch op {
         case 8: // Hello
-            publishUI(stage: "ws_hello", label: "Identificando en Voice v8...", connected: false)
+            publishUI(stage: "ws_hello", label: "Identificando en Voice...", connected: false)
             let intervalMs = max(5000.0, (d["heartbeat_interval"] as? NSNumber)?.doubleValue ?? 13750.0)
-            startHeartbeat(intervalSec: intervalMs / 1000.0, expectedToken: expectedToken)
+            startHeartbeat(intervalSec: min(intervalMs / 1000.0, 15.0), expectedToken: expectedToken)
+            var identifyData: [String: Any] = [
+                "server_id": serverId,
+                "user_id": userId,
+                "session_id": sessionId,
+                "token": token,
+                "video": false,
+                "max_dave_protocol_version": 1
+            ]
+            if !channelId.isEmpty {
+                identifyData["channel_id"] = channelId
+            }
             sendWSJSON([
                 "op": 0,
-                "d": [
-                    "server_id": serverId,
-                    "user_id": userId,
-                    "session_id": sessionId,
-                    "token": token,
-                    "max_dave_protocol_version": 1
-                ]
+                "d": identifyData
             ])
+
+        case 3: // Server-requested immediate Heartbeat
+            let nonce = Int(Date().timeIntervalSince1970 * 1000)
+            var hb: [String: Any] = ["t": nonce]
+            if seqAck >= 0 { hb["seq_ack"] = seqAck }
+            sendWSJSON(["op": 3, "d": hb])
 
         case 2: // Ready
             guard let ssrcVal = (d["ssrc"] as? NSNumber)?.uint32Value,
@@ -712,6 +725,16 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                         "address": extIP,
                         "port": Int(extPort),
                         "mode": "aead_xchacha20_poly1305_rtpsize"
+                    ],
+                    "codecs": [
+                        [
+                            "name": "opus",
+                            "type": "audio",
+                            "priority": 1000,
+                            "payload_type": 120,
+                            "encode": true,
+                            "decode": true
+                        ]
                     ]
                 ]
             ])
