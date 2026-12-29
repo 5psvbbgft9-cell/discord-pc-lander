@@ -2719,7 +2719,7 @@ enum DesktopIdentityScripts {
                 var hProbe = getHandler();
                 if (hProbe) {
                     try {
-                        hProbe.postMessage({ op: "nativeStats" }).then(function (r) {
+                        hProbe.postMessage({ op: "stats" }).then(function (r) {
                             bridgeSupported = Boolean(r && r.ok && typeof r.nativeStats === "string");
                         }).catch(function () { bridgeSupported = false; });
                     } catch (_) {}

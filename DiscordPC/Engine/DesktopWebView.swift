@@ -2020,7 +2020,7 @@ struct DesktopWebView: UIViewRepresentable {
                 case "init":
                     let ok = DiscordRustBridge.shared.initShakazOpus(bitrateBps: br)
                     replyHandler(["ok": ok, "bitrate": Int(br)], nil)
-                case "stats":
+                case "stats", "nativeStats":
                     let js = DiscordRustBridge.shared.shakazOpusStatsJSON()
                     let njs = DiscordNativeVoiceEngine.shared.statsJSON()
                     replyHandler([
