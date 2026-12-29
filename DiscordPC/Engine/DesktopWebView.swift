@@ -30,6 +30,7 @@ final class DesktopWebController: ObservableObject {
     @Published var popupWebView: WKWebView? = nil
     @Published var isScreenSharing: Bool = false
     @Published var isScreenCaptured: Bool = UIScreen.main.isCaptured
+    private(set) var isDualDCBackground: Bool = false
 
     var isStreamStealthActive: Bool {
         DiscordPreferences.shared.streamProofMode && (
@@ -359,6 +360,7 @@ final class DesktopWebController: ObservableObject {
     /// Dual-DC: keeps DC #1 mic, DSP and WebRTC 100% alive while user views DC #2,
     /// pausing only non-essential visual/radar polling to save CPU/RAM on iPhone.
     func setDualDCBackgroundMode(_ isBackground: Bool) {
+        isDualDCBackground = isBackground
         let flag = isBackground ? "true" : "false"
         let js = """
         try {
@@ -380,6 +382,7 @@ final class DesktopWebController: ObservableObject {
     /// Dual-DC: mutes/unmutes ONLY DC #1's local remote <audio> playback so the user can listen
     /// cleanly through DC #2 (Clean Multi) with zero double-voice echo while DC #1 mic & hook stay live.
     func setDualDCRemoteMuted(_ muted: Bool) {
+        DiscordNativeVoiceEngine.shared.setDualDCRemoteMuted(muted)
         let flag = muted ? "true" : "false"
         let js = """
         try {
@@ -2078,6 +2081,20 @@ struct DesktopWebView: UIViewRepresentable {
                         selfDeaf: sDeaf,
                         remoteGain: rGain
                     )
+                    replyHandler(["ok": true], nil)
+                case "nativeUserAudio":
+                    if let bulkJson = body["json"] as? String, !bulkJson.isEmpty {
+                        DiscordNativeVoiceEngine.shared.setUsersAudioJSON(bulkJson)
+                    } else if let uidStr = body["userId"] as? String, let uid = UInt64(uidStr) {
+                        let muted = (body["muted"] as? NSNumber)?.boolValue ?? false
+                        let vol = (body["volume"] as? NSNumber)?.floatValue ?? 1.0
+                        DiscordNativeVoiceEngine.shared.setUserAudio(userId: uid, muted: muted, volume: vol)
+                    } else if let uidNum = body["userId"] as? NSNumber {
+                        let uid = uidNum.uint64Value
+                        let muted = (body["muted"] as? NSNumber)?.boolValue ?? false
+                        let vol = (body["volume"] as? NSNumber)?.floatValue ?? 1.0
+                        DiscordNativeVoiceEngine.shared.setUserAudio(userId: uid, muted: muted, volume: vol)
+                    }
                     replyHandler(["ok": true], nil)
                 case "nativePoll":
                     replyHandler([

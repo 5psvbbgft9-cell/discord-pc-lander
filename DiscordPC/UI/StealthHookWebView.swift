@@ -963,11 +963,12 @@ struct StealthHookWebView: UIViewRepresentable {
                 var lastPayload = ""
                 var lastRealKey = ""
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    try? await Task.sleep(nanoseconds: 200_000_000)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
                     if !self.isVisibleState
                         || hookWV.isHidden
                         || !DiscordPreferences.shared.hookVisible
+                        || self.controller.isDualDCBackground
                         || self.controller.isScreenSharing
                         || UIApplication.shared.applicationState != .active
                         || CFAbsoluteTimeGetCurrent() < self.memoryWarningPauseUntil

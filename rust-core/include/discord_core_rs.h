@@ -107,6 +107,12 @@ void discord_rs_voice_clients_connect_json(const char *user_ids_json);
 /// Removes a disconnected user ID from the DAVE MLS roster.
 void discord_rs_voice_client_disconnect(uint64_t user_id);
 
+/// Sets per-user local mute and volume multiplier (0.0 .. 2.0) in the Rust RX summing mixer.
+void discord_rs_voice_set_user_audio(uint64_t user_id, bool muted, float volume);
+
+/// Bulk-syncs per-user local mute/volume entries from JSON array `[{"userId":"...","muted":bool,"volume":float}]`.
+void discord_rs_voice_set_users_audio_json(const char *users_json);
+
 /// Handles DAVE opcode 24 (prepare_epoch). Returns JSON action array (caller frees).
 char *discord_rs_voice_dave_prepare_epoch(uint64_t epoch, uint16_t protocol_version);
 

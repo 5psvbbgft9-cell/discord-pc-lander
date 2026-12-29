@@ -284,6 +284,18 @@ pub extern "C" fn discord_rs_voice_client_disconnect(user_id: u64) {
 }
 
 #[no_mangle]
+pub extern "C" fn discord_rs_voice_set_user_audio(user_id: u64, muted: bool, volume: f32) {
+    voice_v8::set_user_audio(user_id, muted, volume);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_voice_set_users_audio_json(users_json: *const c_char) {
+    if let Some(s) = from_c_str(users_json) {
+        voice_v8::set_users_audio_json(s);
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn discord_rs_voice_dave_prepare_epoch(
     epoch: u64,
     protocol_version: u16,

@@ -79,6 +79,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private var _isActive: Bool = false
     private var _selfMute: Bool = false
     private var _selfDeaf: Bool = false
+    private var _dualDCRemoteMuted: Bool = false
     private var _remoteGain: Float = 1.0
     private var _activeUDPConn: NWConnection? = nil
     private var _latestTxPeakDb: Float = -80.0
@@ -125,7 +126,25 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private func readAudioState() -> (selfMute: Bool, selfDeaf: Bool, remoteGain: Float) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (_selfMute, _selfDeaf, _remoteGain)
+        return (_selfMute, _selfDeaf || _dualDCRemoteMuted, _remoteGain)
+    }
+
+    func setDualDCRemoteMuted(_ muted: Bool) {
+        stateLock.lock()
+        _dualDCRemoteMuted = muted
+        stateLock.unlock()
+    }
+
+    func setUserAudio(userId: UInt64, muted: Bool, volume: Float) {
+        guard userId != 0 else { return }
+        discord_rs_voice_set_user_audio(userId, muted, volume)
+    }
+
+    func setUsersAudioJSON(_ json: String) {
+        guard !json.isEmpty else { return }
+        json.withCString { cStr in
+            discord_rs_voice_set_users_audio_json(cStr)
+        }
     }
 
     var latestTxPeakDb: Float {

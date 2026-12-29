@@ -165,6 +165,8 @@ struct VoiceV8State {
     rx_queues: HashMap<u32, SsrcRxQueue>,
     ssrc_to_user: HashMap<u32, u64>,
     connected_users: HashSet<u64>,
+    muted_users: HashSet<u64>,
+    user_volumes: HashMap<u64, f32>,
     tx_seq: u16,
     tx_ts: u32,
     tx_nonce: u32,
@@ -198,6 +200,8 @@ impl Default for VoiceV8State {
             rx_queues: HashMap::new(),
             ssrc_to_user: HashMap::new(),
             connected_users: HashSet::new(),
+            muted_users: HashSet::new(),
+            user_volumes: HashMap::new(),
             tx_seq: 0,
             tx_ts: 0,
             tx_nonce: 1,
@@ -248,6 +252,8 @@ pub fn reset_session(user_id: u64, channel_id: u64, ssrc: u32, dave_proto_ver: u
     } else {
         HashMap::new()
     };
+    let prev_muted = st.muted_users.clone();
+    let prev_vols = st.user_volumes.clone();
     *st = VoiceV8State::default();
     st.active = user_id != 0 && channel_id != 0 && ssrc != 0;
     st.user_id = user_id;
@@ -256,6 +262,8 @@ pub fn reset_session(user_id: u64, channel_id: u64, ssrc: u32, dave_proto_ver: u
     st.dave_proto = dave_proto_ver;
     st.connected_users = prev_users;
     st.ssrc_to_user = prev_ssrc_map;
+    st.muted_users = prev_muted;
+    st.user_volumes = prev_vols;
     if user_id != 0 {
         st.connected_users.insert(user_id);
     }
@@ -317,7 +325,61 @@ pub fn configure_session(
 
 pub fn stop_session() {
     let mut st = state_lock();
+    let prev_muted = st.muted_users.clone();
+    let prev_vols = st.user_volumes.clone();
     *st = VoiceV8State::default();
+    st.muted_users = prev_muted;
+    st.user_volumes = prev_vols;
+}
+
+pub fn set_user_audio(user_id: u64, muted: bool, volume: f32) {
+    if user_id == 0 {
+        return;
+    }
+    let mut st = state_lock();
+    if muted {
+        st.muted_users.insert(user_id);
+    } else {
+        st.muted_users.remove(&user_id);
+    }
+    if volume.is_finite() {
+        let clamped = volume.clamp(0.0, 2.0);
+        st.user_volumes.insert(user_id, clamped);
+    }
+}
+
+pub fn set_users_audio_json(users_json: &str) {
+    let Ok(val) = serde_json::from_str::<Value>(users_json) else {
+        return;
+    };
+    let Some(arr) = val.as_array() else {
+        return;
+    };
+    let mut st = state_lock();
+    for item in arr {
+        let uid = item
+            .get("userId")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .unwrap_or(0);
+        if uid == 0 {
+            continue;
+        }
+        if let Some(m) = item.get("muted").and_then(|v| v.as_bool()) {
+            if m {
+                st.muted_users.insert(uid);
+            } else {
+                st.muted_users.remove(&uid);
+            }
+        }
+        if let Some(vol) = item.get("volume").and_then(|v| v.as_f64()) {
+            if vol.is_finite() {
+                st.user_volumes.insert(uid, (vol as f32).clamp(0.0, 2.0));
+            }
+        }
+    }
 }
 
 pub fn set_secret_key(key: &[u8]) -> bool {
@@ -995,6 +1057,9 @@ pub fn ingest_rx_udp_packet(packet: &[u8]) -> usize {
     let Some((ssrc, total_floats)) = decode_rx_locked(&mut st, packet, &mut frame) else {
         return 0;
     };
+    if ssrc == st.ssrc {
+        return 0;
+    }
     frame.truncate(total_floats);
     let q = st.rx_queues.entry(ssrc).or_default();
     if q.frames.len() >= MAX_RX_JITTER_FRAMES {
@@ -1030,7 +1095,7 @@ fn soft_clamp_headphone(x: f32) -> f32 {
 }
 
 /// Simultaneously mixes all active remote SSRCs into non-interleaved stereo `out_l`/`out_r`
-/// buffers for CoreAudio `AVAudioSourceNode`. Safe for 2..30+ simultaneous loud speakers.
+/// buffers for CoreAudio `AVAudioSourceNode`, honoring per-user local mute and 0%-200% volume.
 pub fn mix_rx_output(out_l: &mut [f32], out_r: &mut [f32], gain: f32, deafened: bool) -> usize {
     let frames = out_l.len().min(out_r.len());
     for i in 0..frames {
@@ -1051,8 +1116,17 @@ pub fn mix_rx_output(out_l: &mut [f32], out_r: &mut [f32], gain: f32, deafened: 
         return frames;
     }
 
+    let VoiceV8State {
+        ref mut rx_queues,
+        ref ssrc_to_user,
+        ref muted_users,
+        ref user_volumes,
+        ssrc: self_ssrc,
+        ..
+    } = *st;
+
     let mut any_mixed = false;
-    for q in st.rx_queues.values_mut() {
+    for (&ssrc, q) in rx_queues.iter_mut() {
         if !q.primed {
             if q.frames.len() >= RX_PREBUFFER_FRAMES {
                 q.primed = true;
@@ -1060,6 +1134,18 @@ pub fn mix_rx_output(out_l: &mut [f32], out_r: &mut [f32], gain: f32, deafened: 
                 continue;
             }
         }
+        let uid = ssrc_to_user.get(&ssrc).copied().unwrap_or(0);
+        let speaker_gain = if eff_gain <= 0.0 || ssrc == self_ssrc || (uid != 0 && muted_users.contains(&uid)) {
+            0.0
+        } else {
+            let u_vol = if uid != 0 {
+                user_volumes.get(&uid).copied().unwrap_or(1.0)
+            } else {
+                1.0
+            };
+            (eff_gain * u_vol.clamp(0.0, 2.0)).clamp(0.0, 6.0)
+        };
+
         let mut written = 0usize;
         while written < frames {
             let Some(front) = q.frames.front() else {
@@ -1075,11 +1161,11 @@ pub fn mix_rx_output(out_l: &mut [f32], out_r: &mut [f32], gain: f32, deafened: 
             }
             let avail = front_frames - q.cursor;
             let take = avail.min(frames - written);
-            if eff_gain > 0.0 {
+            if speaker_gain > 0.0 {
                 for k in 0..take {
                     let base = (q.cursor + k) * CHANNELS;
-                    out_l[written + k] += front[base];
-                    out_r[written + k] += front[base + 1];
+                    out_l[written + k] += front[base] * speaker_gain;
+                    out_r[written + k] += front[base + 1] * speaker_gain;
                 }
                 any_mixed = true;
             }
@@ -1094,8 +1180,8 @@ pub fn mix_rx_output(out_l: &mut [f32], out_r: &mut [f32], gain: f32, deafened: 
 
     if any_mixed {
         for i in 0..frames {
-            out_l[i] = soft_clamp_headphone(out_l[i] * eff_gain);
-            out_r[i] = soft_clamp_headphone(out_r[i] * eff_gain);
+            out_l[i] = soft_clamp_headphone(out_l[i]);
+            out_r[i] = soft_clamp_headphone(out_r[i]);
         }
     }
     frames

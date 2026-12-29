@@ -263,6 +263,9 @@ struct CleanMultiWebView: UIViewRepresentable {
                 forMainFrameOnly: true
             )
         )
+        for otaScript in LanderOTAUpdater.shared.otaPatchUserScripts() {
+            userContent.addUserScript(otaScript)
+        }
         if let dc2OTA = DiscordUpdaterModule.shared.cleanMultiOTAScript() {
             userContent.addUserScript(dc2OTA)
         }
@@ -716,7 +719,17 @@ struct CleanMultiWebView: UIViewRepresentable {
                         st.id = "lander-clean-multi-perf";
                         (document.head || document.documentElement).appendChild(st);
                     }
-                    st.textContent = "html,body{overscroll-behavior:none;-webkit-touch-callout:none;}html.lander-dc2-bg #app-mount{visibility:hidden!important;pointer-events:none!important;}";
+                    st.textContent = [
+                        "html,body{overscroll-behavior:none;-webkit-touch-callout:none;touch-action:manipulation;}",
+                        "[class*='backdrop_'],[class*='blur_'],[class*='glass_'],[class*='popout_'],[class*='menu_']{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;-webkit-filter:none!important;filter:none!important;}",
+                        "[class*='scroller_']{-webkit-overflow-scrolling:touch!important;overscroll-behavior:contain!important;contain:layout style!important;}",
+                        "[id^='chat-messages-']{contain:layout style!important;content-visibility:auto!important;contain-intrinsic-size:auto 72px!important;}",
+                        "[class*='membersWrap_'],[class*='tile_'],[class*='participant_'],[class*='member_'],[class*='voiceUser_']{contain:layout style!important;}",
+                        "[class*='messageListItem_'],[class*='channel_'],[class*='listItem_'],[class*='member_'],[class*='voiceUser_'],[class*='interactive_'],[class*='containerDefault_']{transition:none!important;}",
+                        "[class*='avatarDecoration_'],[class*='profileEffects_'],[class*='profileEffect_'],[class*='nameplate_'],[class*='effect_']{display:none!important;animation:none!important;}",
+                        "img{decoding:async;}",
+                        "html.lander-dc2-bg #app-mount{visibility:hidden!important;pointer-events:none!important;}"
+                    ].join("");
                 } catch (_) {}
             }
             injectCleanPerfCSS();
