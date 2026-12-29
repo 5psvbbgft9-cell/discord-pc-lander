@@ -1584,8 +1584,8 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         // (mirrors shakaz/discord_voice.node Patch #1 limiter bypass + Patch #5/#6 float32 boost)
         let baseGain: Float = 2.05
         let presenceBoost: Float = 0.26
-        let limiterKnee: Float = 0.72
-        let limiterHeadroom: Float = 0.275 // Smooth high-headroom ceiling at 0.995
+        let limiterKnee: Float = 0.90
+        let limiterHeadroom: Float = 0.095 // Transparent high-headroom ceiling at 0.995 (less premature BT compression)
 
         var emitted: [EncodedChunk] = []
         let target = targetChunkSamples

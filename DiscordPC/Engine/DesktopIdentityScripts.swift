@@ -2282,7 +2282,7 @@ enum DesktopIdentityScripts {
                 const lines = sdp.split(sep);
                 const opusPayloads = [];
                 for (let i = 0; i < lines.length; i++) {
-                    const m = lines[i].match(/^a=rtpmap:(\d+)\s+opus\/48000(?:\/2)?(?:\s|$)/i);
+                    const m = lines[i].match(/^a=rtpmap:(\d+)\s+opus\/48000(?:\/[12])?(?:\s|$)/i);
                     if (m && opusPayloads.indexOf(m[1]) === -1) {
                         opusPayloads.push(m[1]);
                     }
@@ -2334,6 +2334,25 @@ enum DesktopIdentityScripts {
                     }
                 }
 
+                // Strip audio-section b=AS:/b=TIAS: uplink caps so WebRTC never throttles Opus below 510 kbps
+                if (VOICE_X10_CONFIG.enabled) {
+                    const outLines = [];
+                    let inAudio = false;
+                    for (let i = 0; i < lines.length; i++) {
+                        const ln = lines[i];
+                        if (ln.startsWith("m=")) {
+                            inAudio = ln.startsWith("m=audio ");
+                            outLines.push(ln);
+                            continue;
+                        }
+                        if (inAudio && /^b=(?:AS|TIAS):/i.test(ln)) {
+                            continue;
+                        }
+                        outLines.push(ln);
+                    }
+                    return outLines.join(sep);
+                }
+
                 return lines.join(sep);
             }
 
@@ -2375,39 +2394,461 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             };
 
-            // v10.35 PRO DAVE-SAFE SHAKAZ LIBOPUS BRIDGE (100% TX/RX RESTORED):
-            // NEVER wrap window.Worker in a blob: URL or hijack RTCRtpSender/Receiver.prototype.transform —
-            // Discord libdave WASM E2EE requires unmodified Workers & transforms to decrypt RX and encrypt TX!
-            // Native ARM64 Rust libopus (opus_encode_float + opus_decode_float) runs cleanly alongside WebRTC
-            // for 100% honest >0 dBFS metering & calibrated Autoescucha loopback, while Shakaz 510k Stereo SDP
-            // + raw unclipped Hook DSP deliver maximum loudness & crystal-clear TX/RX with ZERO silence bugs.
-            (function installShakazOpusInjector() {
-                if (window.__landerShakazOpusInjector) return;
+            // v11.12.13 PRO SHAKAZ PRE-DAVE ATOMIC-TAGGED FLOAT32 (>0 dBFS) OPUS TX INJECTOR:
+            // Atomic __landerTxTag (zero dirQ FIFO race), clean options shielding, classic relative fetch
+            // base-URL resolution, single-dispatch module earlyMsgs replay, TX-only confirm (RX & video
+            // 100% untouched), stale-packet drop (>140ms), fail-open passthrough & localStorage kill-switch.
+            (function installShakazOpusInjectorV2() {
+                if (window.__landerShakazV2Installed || window.__landerHookUIMode === "stealth-ui") return;
+                window.__landerShakazV2Installed = true;
+
+                const LS_KEY = "lander_shakaz_tx_inject_v2";
+                let injectEnabled = true;
+                try {
+                    const saved = window.localStorage && window.localStorage.getItem(LS_KEY);
+                    if (saved === "0" || saved === "false") injectEnabled = false;
+                } catch (_) {}
+
                 let isActive = false;
                 let framesPushed = 0;
+                let packetsReplaced = 0;
+                let packetsPassed = 0;
+                let daveWorkersWrapped = 0;
+                let attachedSenders = 0;
+                let confirmedTxPorts = 0;
+                let lastErr = "";
+                let lastLen = 0;
+                let lastToc = -1;
+                let fallbackDisabled = false;
+                let directWorker = null;
+                let directPort = null;
+
+                const allPorts = new Set();
+                const txPorts = new Set(); // Only ports that actually received an outbound audio rtctransform!
+                const transformMeta = new WeakMap();
+                const workerPortMap = new WeakMap();
+
+                function broadcastControl(msg) {
+                    allPorts.forEach((p) => {
+                        try { p.postMessage(msg); } catch (_) {}
+                    });
+                }
+
+                function sendPacketToTxPorts(u8, ts) {
+                    // Send ONLY to confirmed audio-TX DAVE worker ports (never spam unrelated workers!).
+                    // If no txPort has confirmed yet (rare early boot), hold nothing — wait for rtctransform confirm.
+                    const target = txPorts.size > 0 ? txPorts : null;
+                    if (!target) return;
+                    const list = Array.from(target);
+                    for (let i = 0; i < list.length; i++) {
+                        try {
+                            const copy = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+                            list[i].postMessage({ type: "pkt", buf: copy, ts: ts }, [copy]);
+                        } catch (_) {}
+                    }
+                }
+
+                function registerPort(port, worker) {
+                    allPorts.add(port);
+                    if (worker) workerPortMap.set(worker, port);
+                    port.onmessage = function (ev) {
+                        const d = ev && ev.data;
+                        if (!d) return;
+                        if (d.type === "txReady") {
+                            if (!txPorts.has(port)) {
+                                txPorts.add(port);
+                                confirmedTxPorts = txPorts.size;
+                            }
+                            try {
+                                port.postMessage({ type: "cfg", enabled: injectEnabled, active: isActive });
+                            } catch (_) {}
+                            return;
+                        }
+                        if (typeof d.replaced === "number") {
+                            packetsReplaced = Math.max(packetsReplaced, d.replaced);
+                        }
+                        if (typeof d.passed === "number") {
+                            packetsPassed = Math.max(packetsPassed, d.passed);
+                        }
+                        if (typeof d.len === "number") lastLen = d.len;
+                        if (typeof d.toc === "number") lastToc = d.toc;
+                        if (d.type === "err" || d.type === "workerErr") {
+                            lastErr = String(d.err || "err");
+                            if (d.type === "err") fallbackDisabled = true;
+                        }
+                    };
+                    try {
+                        port.postMessage({ type: "cfg", enabled: injectEnabled, active: isActive });
+                    } catch (_) {}
+                }
+
+                function buildWorkerShimCode(absUrl, isMod) {
+                    const safeAbsUrl = JSON.stringify(absUrl || "");
+                    const canResolveRel = /^https?:\/\//i.test(absUrl || "");
+                    return [
+                        "(function(){",
+                        "  var q=[], active=false, enabled=true, rep=0, passed=0, sp=null, disabled=false;",
+                        "  var MAX_PKT_AGE_MS=140;",
+                        "  var tappedReadables=new WeakMap();",
+                        "  var cleanOptsMap=new WeakMap();",
+                        "  var protoReadablePatched=false, protoOptionsPatched=false;",
+                        "  var origReadableGet=null, origOptionsGet=null;",
+                        "  function getOrigReadable(tr){",
+                        "    if(origReadableGet) return origReadableGet.call(tr);",
+                        "    try{",
+                        "      var d=typeof RTCRtpScriptTransformer!=='undefined'&&RTCRtpScriptTransformer.prototype&&Object.getOwnPropertyDescriptor(RTCRtpScriptTransformer.prototype,'readable');",
+                        "      if(d&&typeof d.get==='function'){ origReadableGet=d.get; return d.get.call(tr); }",
+                        "    }catch(_){}",
+                        "    return tr.readable;",
+                        "  }",
+                        "  function patchProto(){",
+                        "    if(typeof RTCRtpScriptTransformer==='undefined'||!RTCRtpScriptTransformer.prototype) return false;",
+                        "    if(!protoReadablePatched){",
+                        "      try{",
+                        "        var dr=Object.getOwnPropertyDescriptor(RTCRtpScriptTransformer.prototype,'readable');",
+                        "        if(dr&&typeof dr.get==='function'&&dr.configurable){",
+                        "          origReadableGet=dr.get;",
+                        "          Object.defineProperty(RTCRtpScriptTransformer.prototype,'readable',{",
+                        "            configurable:true, enumerable:dr.enumerable!==false,",
+                        "            get:function(){",
+                        "              if(tappedReadables.has(this)) return tappedReadables.get(this);",
+                        "              return origReadableGet.call(this);",
+                        "            }",
+                        "          });",
+                        "          protoReadablePatched=true;",
+                        "        }",
+                        "      }catch(_){}",
+                        "    }",
+                        "    if(!protoOptionsPatched){",
+                        "      try{",
+                        "        var do_=Object.getOwnPropertyDescriptor(RTCRtpScriptTransformer.prototype,'options');",
+                        "        if(do_&&typeof do_.get==='function'&&do_.configurable){",
+                        "          origOptionsGet=do_.get;",
+                        "          Object.defineProperty(RTCRtpScriptTransformer.prototype,'options',{",
+                        "            configurable:true, enumerable:do_.enumerable!==false,",
+                        "            get:function(){",
+                        "              if(cleanOptsMap.has(this)) return cleanOptsMap.get(this);",
+                        "              return origOptionsGet.call(this);",
+                        "            }",
+                        "          });",
+                        "          protoOptionsPatched=true;",
+                        "        }",
+                        "      }catch(_){}",
+                        "    }",
+                        "    return protoReadablePatched;",
+                        "  }",
+                        "  function getRawOptions(tr){",
+                        "    if(origOptionsGet){ try{ return origOptionsGet.call(tr); }catch(_){} }",
+                        "    try{",
+                        "      var d=typeof RTCRtpScriptTransformer!=='undefined'&&RTCRtpScriptTransformer.prototype&&Object.getOwnPropertyDescriptor(RTCRtpScriptTransformer.prototype,'options');",
+                        "      if(d&&typeof d.get==='function'){ origOptionsGet=d.get; return d.get.call(tr); }",
+                        "    }catch(_){}",
+                        "    return tr.options;",
+                        "  }",
+                        "  var __landerReportErr=function(kind,e){ if(sp){ try{ sp.postMessage({ type:kind||'err', err:String(e&&e.message||e||'err') }); }catch(_){} } };",
+                        "  function wirePort(p){",
+                        "    sp=p;",
+                        "    p.onmessage=function(e){",
+                        "      var d=e&&e.data; if(!d) return;",
+                        "      if(d.type==='cfg'){",
+                        "        if(d.enabled!==undefined) enabled=!!d.enabled;",
+                        "        if(d.active!==undefined) active=!!d.active;",
+                        "        if(!enabled||!active) q.length=0;",
+                        "        return;",
+                        "      }",
+                        "      if(d.type==='active'){ active=!!d.active; if(!active) q.length=0; return; }",
+                        "      if(d.type==='pkt'&&d.buf){",
+                        "        if(!enabled||!active||disabled) return;",
+                        "        if(d.buf.byteLength<3||d.buf.byteLength>4000) return;",
+                        "        while(q.length>=3) q.shift();",
+                        "        q.push({ buf:d.buf, ts:(typeof d.ts==='number'?d.ts:Date.now()) });",
+                        "      }",
+                        "    };",
+                        "  }",
+                        "  var origAdd=self.addEventListener.bind(self);",
+                        "  var origRemove=typeof self.removeEventListener==='function'?self.removeEventListener.bind(self):function(){};",
+                        "  var earlyMsgs=[], modReady=" + (isMod ? "false" : "true") + ";",
+                        "  function onCtrlMsg(e){",
+                        "    if(e&&e.data&&e.data.__landerShakazInitPort&&e.ports&&e.ports[0]){",
+                        "      if(typeof e.stopImmediatePropagation==='function') e.stopImmediatePropagation();",
+                        "      wirePort(e.ports[0]);",
+                        "      if(modReady){ try{ origRemove('message', onCtrlMsg, true); }catch(_){} }",
+                        "      return;",
+                        "    }",
+                        "    if(!modReady){",
+                        "      if(typeof e.stopImmediatePropagation==='function') e.stopImmediatePropagation();",
+                        "      earlyMsgs.push({ data:e.data, origin:e.origin||'', lastEventId:e.lastEventId||'', ports:e.ports?Array.from(e.ports):[] });",
+                        "    }",
+                        "  }",
+                        "  origAdd('message', onCtrlMsg, true);",
+                        canResolveRel ? [
+                            "  var _baseUrl=" + safeAbsUrl + ";",
+                            "  if(typeof self.fetch==='function'){",
+                            "    var _origFetch=self.fetch.bind(self);",
+                            "    self.fetch=function(input, init){",
+                            "      try{",
+                            "        if(typeof input==='string'&&!/^(?:https?:|blob:|data:|ws:|wss:)/i.test(input)){",
+                            "          input=new URL(input, _baseUrl).href;",
+                            "        }",
+                            "      }catch(_){}",
+                            "      return _origFetch(input, init);",
+                            "    };",
+                            "  }"
+                        ].join("\n") : "",
+                        "  function isAudioFrame(frame){",
+                        "    if(!frame) return false;",
+                        "    if(typeof RTCEncodedAudioFrame==='function'){",
+                        "      try{ return frame instanceof RTCEncodedAudioFrame; }catch(_){}",
+                        "    }",
+                        "    return typeof frame.type==='undefined';",
+                        "  }",
+                        "  function isFallbackAudioEncrypt(opts){",
+                        "    try{",
+                        "      var s=JSON.stringify(opts||'').toLowerCase();",
+                        "      if(!s||s==='\"\"'||s==='null') return false;",
+                        "      if(/decrypt|decode|receive|inbound|receiver|userid|user_id|video/.test(s)) return false;",
+                        "      if(/encrypt|encode|sender|outbound/.test(s)) return true;",
+                        "    }catch(_){}",
+                        "    return false;",
+                        "  }",
+                        "  function tapEventIfAudioTx(ev){",
+                        "    try{",
+                        "      var tr=ev&&ev.transformer; if(!tr) return;",
+                        "      var rawOpts=getRawOptions(tr);",
+                        "      var tag=(rawOpts&&typeof rawOpts==='object'&&typeof rawOpts.__landerTxTag==='string')?rawOpts.__landerTxTag:'';",
+                        "      if(tag){",
+                        "        var clean={};",
+                        "        var ks=Object.keys(rawOpts);",
+                        "        for(var i=0;i<ks.length;i++){",
+                        "          if(ks[i]!=='__landerTxTag') clean[ks[i]]=rawOpts[ks[i]];",
+                        "        }",
+                        "        patchProto();",
+                        "        cleanOptsMap.set(tr, clean);",
+                        "        rawOpts=clean;",
+                        "      }",
+                        "      if(tag==='skip') return;",
+                        "      var shouldTap=(tag==='audio-tx')||(tag==='sender-unknown')||(!tag&&isFallbackAudioEncrypt(rawOpts));",
+                        "      if(!shouldTap) return;",
+                        "      if(tappedReadables.has(tr)) return;",
+                        "      var okProto=patchProto();",
+                        "      if(!okProto) return;",
+                        "      var rawReadable=getOrigReadable(tr);",
+                        "      if(!rawReadable||typeof rawReadable.pipeThrough!=='function') return;",
+                        "      if(sp){ try{ sp.postMessage({ type:'txReady' }); }catch(_){} }",
+                        "      var outReadable=rawReadable.pipeThrough(new TransformStream({",
+                        "        transform:function(frame, ctrl){",
+                        "          var didReplace=false;",
+                        "          if(!disabled&&enabled&&active&&q.length>0&&isAudioFrame(frame)){",
+                        "            var now=Date.now();",
+                        "            while(q.length>0&&(now-q[0].ts)>MAX_PKT_AGE_MS){ q.shift(); }",
+                        "            if(q.length>0){",
+                        "              while(q.length>2) q.shift();",
+                        "              var item=q.shift();",
+                        "              var buf=item&&item.buf;",
+                        "              if(buf&&buf.byteLength>=3&&buf.byteLength<=4000){",
+                        "                try{",
+                        "                  var toc=new Uint8Array(buf)[0];",
+                        "                  frame.data=buf;",
+                        "                  if(frame.data&&frame.data.byteLength===buf.byteLength){",
+                        "                    rep++; didReplace=true;",
+                        "                    if((rep<=3||(rep%10)===0)&&sp){",
+                        "                      try{ sp.postMessage({ replaced:rep, passed:passed, len:buf.byteLength, toc:toc }); }catch(_){}",
+                        "                    }",
+                        "                  }else{",
+                        "                    disabled=true;",
+                        "                    if(sp){ try{ sp.postMessage({ type:'err', err:'frame_data_len_mismatch' }); }catch(_){} }",
+                        "                  }",
+                        "                }catch(eSet){",
+                        "                  disabled=true;",
+                        "                  if(sp){ try{ sp.postMessage({ type:'err', err:String(eSet&&eSet.message||eSet||'set_data_err') }); }catch(_){} }",
+                        "                }",
+                        "              }",
+                        "            }",
+                        "          }",
+                        "          if(!didReplace) passed++;",
+                        "          ctrl.enqueue(frame);",
+                        "        }",
+                        "      }));",
+                        "      tappedReadables.set(tr, outReadable);",
+                        "    }catch(eTap){",
+                        "      if(sp){ try{ sp.postMessage({ type:'err', err:String(eTap&&eTap.message||eTap||'tap_err') }); }catch(_){} }",
+                        "    }",
+                        "  }",
+                        "  self.addEventListener=function(type, fn, opts){",
+                        "    if(type==='rtctransform'&&typeof fn==='function'){",
+                        "      return origAdd(type, function(ev){ tapEventIfAudioTx(ev); return fn.call(this, ev); }, opts);",
+                        "    }",
+                        "    return origAdd(type, fn, opts);",
+                        "  };",
+                        "  var userOnRtc=null;",
+                        "  try{",
+                        "    Object.defineProperty(self, 'onrtctransform', {",
+                        "      configurable:true, enumerable:true,",
+                        "      get:function(){ return userOnRtc; },",
+                        "      set:function(fn){",
+                        "        userOnRtc=fn;",
+                        "        if(typeof fn==='function'){",
+                        "          origAdd('rtctransform', function(ev){ tapEventIfAudioTx(ev); return fn.call(self, ev); });",
+                        "        }",
+                        "      }",
+                        "    });",
+                        "  }catch(_){}",
+                        "  self.__landerFlushEarlyMsgs=function(){",
+                        "    modReady=true;",
+                        "    try{ if(sp) origRemove('message', onCtrlMsg, true); }catch(_){}",
+                        "    var qm=earlyMsgs; earlyMsgs=[];",
+                        "    for(var i=0;i<qm.length;i++){",
+                        "      var m=qm[i];",
+                        "      try{",
+                        "        if(typeof MessageEvent==='function'&&typeof self.dispatchEvent==='function'){",
+                        "          self.dispatchEvent(new MessageEvent('message', { data:m.data, origin:m.origin, lastEventId:m.lastEventId, ports:m.ports }));",
+                        "        }else if(typeof self.onmessage==='function'){",
+                        "          self.onmessage(m);",
+                        "        }",
+                        "      }catch(_){}",
+                        "    }",
+                        "  };",
+                        isMod
+                            ? ("  import(" + safeAbsUrl + ").then(function(){ if(self.__landerFlushEarlyMsgs) self.__landerFlushEarlyMsgs(); }).catch(function(e){ __landerReportErr('workerErr', e); if(self.__landerFlushEarlyMsgs) self.__landerFlushEarlyMsgs(); });")
+                            : ("  try{ importScripts(" + safeAbsUrl + "); }catch(e){ __landerReportErr('workerErr', e); throw e; }"),
+                        "})();"
+                    ].join("\n");
+                }
+
+                const OrigRTCRtpScriptTransform = typeof window.RTCRtpScriptTransform === "function" ? window.RTCRtpScriptTransform : null;
+                const OrigWorker = typeof window.Worker === "function" ? window.Worker : null;
+
+                if (OrigRTCRtpScriptTransform && !window.__landerOrigRTCRtpScriptTransform) {
+                    window.__landerOrigRTCRtpScriptTransform = OrigRTCRtpScriptTransform;
+                    window.RTCRtpScriptTransform = function WrappedShakazTransform(worker, options, transfer) {
+                        const inst = (transfer !== undefined)
+                            ? new OrigRTCRtpScriptTransform(worker, options, transfer)
+                            : new OrigRTCRtpScriptTransform(worker, options);
+                        try {
+                            transformMeta.set(inst, {
+                                worker: worker,
+                                options: options,
+                                hasTransfer: transfer !== undefined
+                            });
+                        } catch (_) {}
+                        return inst;
+                    };
+                    window.RTCRtpScriptTransform.prototype = OrigRTCRtpScriptTransform.prototype;
+                }
+
+                const ActiveOrigTransform = window.__landerOrigRTCRtpScriptTransform || OrigRTCRtpScriptTransform;
+
+                function isPlainObjectOrEmpty(v) {
+                    if (v === undefined || v === null) return true;
+                    if (typeof v !== "object" || Array.isArray(v)) return false;
+                    if (Object.prototype.toString.call(v) !== "[object Object]") return false;
+                    const p = Object.getPrototypeOf(v);
+                    return p === Object.prototype || p === null || Object.getPrototypeOf(p) === null;
+                }
+
+                if (ActiveOrigTransform && typeof RTCRtpSender !== "undefined" && RTCRtpSender.prototype && !RTCRtpSender.prototype.__landerShakazV2Hooked) {
+                    try {
+                        const sDesc = Object.getOwnPropertyDescriptor(RTCRtpSender.prototype, "transform");
+                        if (sDesc && typeof sDesc.set === "function" && sDesc.configurable) {
+                            RTCRtpSender.prototype.__landerShakazV2Hooked = true;
+                            Object.defineProperty(RTCRtpSender.prototype, "transform", {
+                                configurable: true,
+                                enumerable: sDesc.enumerable !== false,
+                                get: sDesc.get,
+                                set: function (val) {
+                                    try {
+                                        const meta = val ? transformMeta.get(val) : null;
+                                        if (meta && meta.worker && workerPortMap.has(meta.worker)) {
+                                            const kind = (this && this.track && this.track.kind) || "";
+                                            if (kind !== "video" && !meta.hasTransfer && isPlainObjectOrEmpty(meta.options)) {
+                                                const tag = (kind === "audio") ? "audio-tx" : "sender-unknown";
+                                                const taggedOpts = Object.assign({}, meta.options || {}, { __landerTxTag: tag });
+                                                const tagged = new ActiveOrigTransform(meta.worker, taggedOpts);
+                                                this.__landerShakazAttached = true;
+                                                attachedSenders++;
+                                                return sDesc.set.call(this, tagged);
+                                            }
+                                        }
+                                    } catch (_) {}
+                                    return sDesc.set.call(this, val);
+                                }
+                            });
+                        }
+                    } catch (_) {}
+                }
+
+                if (OrigWorker && !window.__landerOrigWorker) {
+                    window.__landerOrigWorker = OrigWorker;
+                    window.Worker = function WrappedShakazWorker(scriptURL, options) {
+                        try {
+                            const rawUrl = String(scriptURL || "");
+                            const skipByName = Boolean(options && options.name === "lander-shakaz-opus-direct");
+                            const skipByScheme = !rawUrl || /^data:/i.test(rawUrl);
+                            const skipByHint = /spell|lottie|canvas|twemoji|emoji|gif|webp|syntax|highlight|markdown|prism|sentry|analytics/i.test(rawUrl)
+                                && !/dave|encrypt|rtc|voice|media|e2ee/i.test(rawUrl);
+                            if (ActiveOrigTransform && !skipByName && !skipByScheme && !skipByHint) {
+                                const absUrl = new URL(rawUrl, (typeof location !== "undefined" && location.href) ? location.href : "https://discord.com/").href;
+                                const isMod = Boolean(options && options.type === "module");
+                                const shimCode = buildWorkerShimCode(absUrl, isMod);
+                                const bUrl = URL.createObjectURL(new Blob([shimCode], { type: "application/javascript" }));
+                                const w = new OrigWorker(bUrl, options);
+                                const ch = new MessageChannel();
+                                w.postMessage({ __landerShakazInitPort: true }, [ch.port2]);
+                                w.__landerShakazPort = ch.port1;
+                                registerPort(ch.port1, w);
+                                daveWorkersWrapped++;
+                                return w;
+                            }
+                        } catch (_) {}
+                        return new OrigWorker(scriptURL, options);
+                    };
+                    window.Worker.prototype = OrigWorker.prototype;
+                }
 
                 window.__landerAttachDirectShakazNow = function (_pc) {};
                 window.__landerAttachShakazToPC = function (_pc) {};
                 window.__landerSetShakazOpusActive = function (on) {
-                    isActive = Boolean(on);
+                    const next = Boolean(on);
+                    if (next === isActive) return;
+                    isActive = next;
+                    broadcastControl({ type: "active", active: isActive });
+                };
+                window.__landerSetShakazInjectorEnabled = function (on) {
+                    injectEnabled = Boolean(on);
+                    fallbackDisabled = false;
+                    try {
+                        if (window.localStorage) window.localStorage.setItem(LS_KEY, injectEnabled ? "1" : "0");
+                    } catch (_) {}
+                    broadcastControl({ type: "cfg", enabled: injectEnabled, active: isActive });
+                    return injectEnabled;
                 };
                 window.__landerPushShakazOpusPacket = function (u8) {
-                    if (!isActive || !u8 || !u8.byteLength) return;
+                    if (!injectEnabled || !isActive || fallbackDisabled || !u8 || !u8.byteLength) return;
+                    if (u8.byteLength < 3 || u8.byteLength > 4000) return;
                     framesPushed++;
+                    sendPacketToTxPorts(u8, Date.now());
                 };
                 window.__landerGetShakazOpusState = function () {
                     return {
-                        supported: typeof RTCRtpScriptTransform === "function",
+                        supported: Boolean(ActiveOrigTransform),
+                        enabled: injectEnabled,
                         active: isActive,
-                        ports: 0,
-                        daveWorkersWrapped: 0,
-                        attachedSenders: 0,
+                        ports: allPorts.size,
+                        txPorts: confirmedTxPorts,
+                        daveWorkersWrapped: daveWorkersWrapped,
+                        attachedSenders: attachedSenders,
                         framesPushed: framesPushed,
-                        packetsReplaced: 0,
-                        daveSafePassthrough: true
+                        packetsReplaced: packetsReplaced,
+                        packetsPassed: packetsPassed,
+                        lastLen: lastLen,
+                        lastToc: lastToc,
+                        lastErr: lastErr,
+                        fallbackDisabled: fallbackDisabled,
+                        daveSafePassthrough: !injectEnabled || fallbackDisabled
                     };
                 };
                 window.__landerShakazOpusInjector = true;
+                window.__landerBuildShakazWorkerShim = buildWorkerShimCode;
             })();
 
             function registerTrackedPC(pc) {
