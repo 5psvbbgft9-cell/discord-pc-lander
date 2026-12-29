@@ -128,15 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="DiscordPC-Lander.ipa v12.2 Pro — Shakaz Native Voice v8 desde Cero (NWConnection UDP + Loopback Offer/Answer Real + >0 dBFS): 1) Reescrito desde cero con Apple Network.framework NWConnection UDP (IPv4 + IPv6 + NAT64 4G/5G celular + 5 reintentos IP Discovery); 2) Solucionado error de SDP/Reconectando capturando el Offer RFC 4566 real en setLocalDescription, enviando formato compacto Discord en op:4 e inyectando la Answer nativa exacta de sinkPC en setRemoteDescription (<30ms 'Voz conectada' verde); 3) libopus 1.5.2 Float32 510k CBR sin recorte hasta +30.1 dBFS + DAVE MLS E2EE + mezclador RX por SSRC + sesion .playAndRecord mixable; 4) Telemetria y diagnostico en vivo en Centro de Control y Hook; tamaño: ${IPA_SIZE}."
+          RELEASE_NOTES="DiscordPC-Lander.ipa v12.3 Pro — Shakaz Automático Estilo PC (Sin Botones Manuales) + Medidor TX Real + Arreglo de Recorte en Ajustes y Perfil: 1) Módulos Shakaz Native Voice v8 activados 100% por defecto como en PC y bloqueo de window.WebSocket (configurable:false) para impedir que hooks viejos rompan el VC con ws_close_4805; 2) Slider de Volumen de Entrada de Discord ampliado hasta 8x (+18 dB sin recorte, acumulable hasta +30.1 dBFS en Rust libopus 1.5.2); 3) Eliminados botones manuales ('Probar Native UDP') y cajas naranjas viejas + Nuevo Medidor TX Real 100% honesto (SHAKAZ UDP SIN LÍMITE en verde vs LIMITADO 0 dB WEBKIT en rojo); 4) Arreglado el recorte en Configuración, Perfil y zoom raro con modo Pure-Native extendido, compensación X/Y independiente y CSS completo para modales/popouts; tamaño: ${IPA_SIZE}."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v12.2 Pro — Shakaz Native Voice v8 (>0 dBFS + NWConnection UDP + DAVE E2EE)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v12.3 Pro — Shakaz Automático PC + Medidor Real + Fix Ajustes/Perfil" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v12.2 Pro — Shakaz Native Voice v8 (>0 dBFS + NWConnection UDP + DAVE E2EE)" \
+              --title "Discord PC by lander v12.3 Pro — Shakaz Automático PC + Medidor Real + Fix Ajustes/Perfil" \
               --notes "$RELEASE_NOTES"
           fi
 

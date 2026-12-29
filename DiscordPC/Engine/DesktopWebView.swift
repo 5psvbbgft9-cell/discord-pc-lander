@@ -1021,39 +1021,42 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let screenShortPt = min(Double(viewWidth), Double(viewHeight))
         let screenAreaPt2 = screenLongPt * screenShortPt
 
-        // v11.2 RAM-AWARE VIRTUAL AREA + CONSTANT GPU SURFACE (FLUID 60-120 FPS & ZERO JETSAM):
-        // Prevents 14.5M pt² 5K DOM/avatar explosion on 4-6 GB iPhones while keeping 1080p/2K/3K/4K crisp
-        // and holding physical WKWebView bounds constant so switching resolutions NEVER spikes VRAM!
+        // v12.3 RAM-AWARE PURE-NATIVE + HYBRID GPU SURFACE:
+        // 1) Normal PC desktop zooms (~1280-1520px wide) now fit 100% PURE NATIVE (cssScale = 1.0,
+        //    ZERO html transform:scale) so Discord Settings, Profile Popouts, 100vw/100vh, and
+        //    Floating-UI render with native WebKit precision and ZERO cropping or weird zoom!
+        // 2) Extreme 1080p/2K/3K/4K zooms stay in Hybrid Mode on a constant lean physical surface
+        //    (maxPhysWidth/Height/Area) so switching resolutions NEVER spikes VRAM or triggers Jetsam.
         if ramGB <= 4.5 {
             maxVirtualWidth = 2560.0
             maxVirtualHeight = 2000.0
             maxVirtualArea = 3_400_000.0 * memFactor
-            pureMaxWidth = max(920.0, screenLongPt)
-            pureMaxHeight = max(540.0, screenShortPt)
-            pureMaxArea = max(385_000.0, screenAreaPt2 + 2000.0) * memFactor
-            maxPhysWidth = max(920.0, screenLongPt)
-            maxPhysHeight = max(540.0, screenShortPt)
-            maxPhysArea = max(385_000.0, screenAreaPt2 + 2000.0) * memFactor
+            pureMaxWidth = max(1360.0, screenLongPt)
+            pureMaxHeight = max(760.0, screenShortPt)
+            pureMaxArea = max(920_000.0, screenAreaPt2 + 2000.0) * memFactor
+            maxPhysWidth = max(960.0, screenLongPt)
+            maxPhysHeight = max(560.0, screenShortPt)
+            maxPhysArea = max(420_000.0, screenAreaPt2 + 2000.0) * memFactor
         } else if ramGB <= 6.5 {
             maxVirtualWidth = 3440.0
             maxVirtualHeight = 2200.0
             maxVirtualArea = 5_400_000.0 * memFactor
-            pureMaxWidth = 940.0
-            pureMaxHeight = 580.0
-            pureMaxArea = 380_000.0 * memFactor
-            maxPhysWidth = 940.0
-            maxPhysHeight = 580.0
-            maxPhysArea = 380_000.0 * memFactor
+            pureMaxWidth = 1520.0
+            pureMaxHeight = 860.0
+            pureMaxArea = 1_150_000.0 * memFactor
+            maxPhysWidth = 1020.0
+            maxPhysHeight = 600.0
+            maxPhysArea = 480_000.0 * memFactor
         } else {
             maxVirtualWidth = 4096.0
             maxVirtualHeight = 2560.0
             maxVirtualArea = 8_500_000.0 * memFactor
-            pureMaxWidth = 1000.0
-            pureMaxHeight = 620.0
-            pureMaxArea = 440_000.0 * memFactor
-            maxPhysWidth = 1000.0
-            maxPhysHeight = 620.0
-            maxPhysArea = 440_000.0 * memFactor
+            pureMaxWidth = 1680.0
+            pureMaxHeight = 960.0
+            pureMaxArea = 1_400_000.0 * memFactor
+            maxPhysWidth = 1120.0
+            maxPhysHeight = 660.0
+            maxPhysArea = 580_000.0 * memFactor
         }
 
         var virtualW = max(Double(viewWidth) / targetWZoom, minDimPt)
@@ -1081,10 +1084,12 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             }
         }
 
+        let effectivePureMaxW = isLandscape ? pureMaxWidth : pureMaxHeight
+        let effectivePureMaxH = isLandscape ? pureMaxHeight : pureMaxWidth
         let effectiveMaxPhysW = isLandscape ? maxPhysWidth : maxPhysHeight
         let effectiveMaxPhysH = isLandscape ? maxPhysHeight : maxPhysWidth
-        let fitsPureNative = (virtualW <= effectiveMaxPhysW)
-            && (virtualH <= effectiveMaxPhysH)
+        let fitsPureNative = (virtualW <= effectivePureMaxW)
+            && (virtualH <= effectivePureMaxH)
             && ((virtualW * virtualH) <= pureMaxArea)
 
         let bw: Double

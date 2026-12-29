@@ -868,7 +868,9 @@ enum DesktopIdentityScripts {
             function scalarToProgressiveGain(v) {
                 if (!Number.isFinite(v) || v <= 0.004) return 0.0;
                 if (v <= 1.0) return Math.pow(v, 1.5);
-                return Math.min(2.0, v);
+                // PC Shakaz behavior: >100% on Discord's own Input Volume slider smoothly pushes unclipped Float32 overdrive (up to 8x / +18 dB)
+                const over = Math.min(1.0, v - 1.0);
+                return 1.0 + over * 7.0;
             }
 
             window.__landerSetDiscordInputVol = function (scalarVol) {
@@ -2473,10 +2475,10 @@ enum DesktopIdentityScripts {
             (function installNativeVoiceBypass() {
                 if (window.__landerNativeVoiceInstalled) return;
                 window.__landerNativeVoiceInstalled = true;
+                // v12.3: ALWAYS ON BY DEFAULT like PC discord_voice.node (never disabled by stale legacy toggles!)
                 var STORAGE_KEY = "lander_native_voice_v1";
-                var saved = null;
-                try { saved = localStorage.getItem(STORAGE_KEY); } catch (_) {}
-                window.__landerNativeVoiceEnabled = (saved === null) ? true : (saved === "1");
+                try { localStorage.setItem(STORAGE_KEY, "1"); } catch (_) {}
+                window.__landerNativeVoiceEnabled = true;
                 window.__landerNativeVoiceFallback = false;
                 window.__landerNativeVoiceFallbackAt = 0;
                 window.__landerVoiceChannelId = window.__landerVoiceChannelId || "";
@@ -2485,6 +2487,7 @@ enum DesktopIdentityScripts {
                 window.__landerVoiceSelfDeaf = false;
                 window.__landerLatestVoiceOffer = null;
                 window.__landerActiveLoopback = null;
+                window.__landerLastSRDError = "";
                 window.__landerNativeVoiceStats = {
                     ready: false, active: false, txPackets: 0, rxPackets: 0,
                     daveReady: false, daveProto: 0, daveEpoch: 0,
@@ -2676,20 +2679,25 @@ enum DesktopIdentityScripts {
                 var activeProxy = null;
                 var pollTimer = null;
 
-                // Formats a real WebKit Answer SDP into Discord's exact compact server op:4 `d.sdp` format
-                // so Discord Web's SDP parser NEVER throws on `op:4`!
+                // Formats a real WebKit Answer SDP into Discord's exact server op:4 `d.sdp` format
+                // (includes v=0/o=/s=/t= header + m=audio <port> ICE/SDP + real host port even with iOS mDNS .local!)
                 function formatDiscordCompactAnswerSDP(fullAnswerSdp) {
                     var s = String(fullAnswerSdp || "");
                     var ufragM = s.match(/^a=ice-ufrag:(\S+)/m);
                     var pwdM = s.match(/^a=ice-pwd:(\S+)/m);
                     var fpM = s.match(/^a=fingerprint:([^\r\n]+)/m);
-                    var candM = s.match(/^a=candidate:\S+\s+1\s+udp\s+\d+\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s+typ\s+host/im);
+                    var ipv4Cand = s.match(/^a=candidate:\S+\s+1\s+udp\s+\d+\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s+typ\s+host/im);
+                    var anyCand = s.match(/^a=candidate:\S+\s+1\s+udp\s+\d+\s+(\S+)\s+(\d+)\s+typ\s+host/im);
                     var ufrag = ufragM ? ufragM[1] : "lander00";
                     var pwd = pwdM ? pwdM[1] : "landernativebypass000000";
                     var fp = fpM ? fpM[1].trim() : "sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00";
-                    var ip = candM ? candM[1] : "127.0.0.1";
-                    var port = candM ? candM[2] : "50000";
+                    var ip = ipv4Cand ? ipv4Cand[1] : "127.0.0.1";
+                    var port = ipv4Cand ? ipv4Cand[2] : (anyCand ? anyCand[2] : "50000");
                     return [
+                        "v=0",
+                        "o=- 1420070400000 0 IN IP4 " + ip,
+                        "s=-",
+                        "t=0 0",
                         "m=audio " + port + " ICE/SDP",
                         "c=IN IP4 " + ip,
                         "a=rtcp:" + port,
@@ -2753,7 +2761,7 @@ enum DesktopIdentityScripts {
                                         clearTimeout(waitTimer);
                                         resolve((sinkPC.localDescription && sinkPC.localDescription.sdp) || "");
                                     };
-                                    var waitTimer = setTimeout(finish, 420);
+                                    var waitTimer = setTimeout(finish, 450);
                                     sinkPC.addEventListener("icegatheringstatechange", function () {
                                         if (sinkPC.iceGatheringState === "complete") finish();
                                     });
@@ -2770,11 +2778,13 @@ enum DesktopIdentityScripts {
                                     sinkPC: sinkPC
                                 };
                             })
-                            .catch(function () {
+                            .catch(function (err) {
+                                window.__landerLastSRDError = "sink:" + String((err && err.message) || err || "err");
                                 try { sinkPC.close(); } catch (_) {}
                                 return { compactSdp: formatDiscordCompactAnswerSDP(""), fullAnswerSdp: "", voicePC: voicePC, sinkPC: null };
                             });
-                    } catch (_) {
+                    } catch (err2) {
+                        window.__landerLastSRDError = "sink_exc:" + String((err2 && err2.message) || err2 || "err");
                         return Promise.resolve({ compactSdp: formatDiscordCompactAnswerSDP(""), fullAnswerSdp: "", voicePC: voicePC, sinkPC: null });
                     }
                 }
@@ -2833,6 +2843,8 @@ enum DesktopIdentityScripts {
 
                     var lastOp1Data = "";
                     var deliveredOp1Data = "";
+                    var op1AudioCodec = "opus";
+                    var op1VideoCodec = "H264";
                     var nativeConnected = false;
                     var nativeMediaSessionId = "";
                     var sinkPeer = null;
@@ -2879,11 +2891,11 @@ enum DesktopIdentityScripts {
                             deliverJSON({
                                 op: 4,
                                 d: {
-                                    audio_codec: "opus",
-                                    media_session_id: nativeMediaSessionId || "lander_native_v12",
+                                    audio_codec: op1AudioCodec || "opus",
+                                    media_session_id: nativeMediaSessionId || "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
                                     mode: "aead_xchacha20_poly1305_rtpsize",
                                     sdp: res.compactSdp,
-                                    video_codec: "H264",
+                                    video_codec: op1VideoCodec || "H264",
                                     dave_protocol_version: 0
                                 }
                             });
@@ -2993,6 +3005,14 @@ enum DesktopIdentityScripts {
                                 }
                             }, 10500);
                         } else if (msg.op === 1 && msg.d) {
+                            if (Array.isArray(msg.d.codecs)) {
+                                for (var ci = 0; ci < msg.d.codecs.length; ci++) {
+                                    var c = msg.d.codecs[ci];
+                                    if (!c || !c.name) continue;
+                                    if (c.type === "audio") op1AudioCodec = String(c.name);
+                                    else if (c.type === "video" && op1VideoCodec === "H264") op1VideoCodec = String(c.name);
+                                }
+                            }
                             var sdpStr = (typeof msg.d.sdp === "string" && msg.d.sdp)
                                 ? msg.d.sdp
                                 : (typeof msg.d.data === "string" ? msg.d.data : "op1_ready");
@@ -3011,14 +3031,21 @@ enum DesktopIdentityScripts {
                         clearTimers();
                         closeSinkPeer();
                         stopFallbackNativeTxTap();
+                        var cNum = Number(code || 1000);
+                        // If Discord Web closed with an internal client error code (4800..4899), allow clean WebKit fallback
+                        if (cNum >= 4800 && cNum <= 4899) {
+                            window.__landerNativeVoiceFallback = true;
+                            window.__landerNativeVoiceFallbackAt = Date.now();
+                        }
+                        var errInfo = (cNum >= 4000) ? ("ws_close_" + cNum + (window.__landerLastSRDError ? ("_" + window.__landerLastSRDError) : "")) : "";
                         window.__landerNativeVoiceStats = Object.assign({}, window.__landerNativeVoiceStats, {
-                            ready: false, active: false
+                            ready: false, active: false, fallbackReason: errInfo
                         });
                         var h = getHandler();
                         if (h) { try { h.postMessage({ op: "nativeStop" }).catch(function () {}); } catch (_) {} }
                         self.readyState = 3;
                         if (activeProxy === self) activeProxy = null;
-                        emit("close", new CloseEvent("close", { code: code || 1000, reason: reason || "", wasClean: true }));
+                        emit("close", new CloseEvent("close", { code: cNum, reason: reason || "", wasClean: cNum === 1000 }));
                     };
 
                     if (activeProxy && activeProxy.readyState < 3) {
@@ -3051,8 +3078,8 @@ enum DesktopIdentityScripts {
                 function WrappedVoiceWebSocket(url, protocols) {
                     var u = String(url || "");
                     var isVoiceMedia = /^wss:\/\/[^/]*\.discord\.media\b/i.test(u) && /[?&]v=\d+/i.test(u);
-                    // Auto-clear transient fallback after 18s so a single network hiccup never permanently locks out Native Voice
-                    if (window.__landerNativeVoiceFallback && window.__landerNativeVoiceFallbackAt > 0 && (Date.now() - window.__landerNativeVoiceFallbackAt) > 18000) {
+                    // Auto-clear transient fallback after 15s so a single hiccup never locks out Native Voice
+                    if (window.__landerNativeVoiceFallback && window.__landerNativeVoiceFallbackAt > 0 && (Date.now() - window.__landerNativeVoiceFallbackAt) > 15000) {
                         window.__landerNativeVoiceFallback = false;
                         window.__landerNativeVoiceFallbackAt = 0;
                     }
@@ -3067,9 +3094,10 @@ enum DesktopIdentityScripts {
                 WrappedVoiceWebSocket.OPEN = NativeWS.OPEN;
                 WrappedVoiceWebSocket.CLOSING = NativeWS.CLOSING;
                 WrappedVoiceWebSocket.CLOSED = NativeWS.CLOSED;
+                // Lock window.WebSocket so NO legacy Lander Guard lander_hook.js can overwrite our clean-slate Voice v8 engine!
                 Object.defineProperty(window, "WebSocket", {
-                    configurable: true,
-                    writable: true,
+                    configurable: false,
+                    writable: false,
                     value: WrappedVoiceWebSocket
                 });
             })();
@@ -3204,12 +3232,16 @@ enum DesktopIdentityScripts {
                         registerTrackedPC(this);
                         try {
                             if (desc && typeof desc.sdp === "string") {
-                                // v12.2: If Native Voice v8 loopback is active for this voicePC, substitute
-                                // sinkPC's 100% exact WebKit Answer SDP directly so ICE+DTLS hits "connected" in <30ms!
-                                if (!isLocal && desc.type === "answer") {
+                                // v12.3: If Native Voice v8 loopback is active for this voicePC and waiting on an answer,
+                                // substitute sinkPC's 100% exact WebKit Answer SDP directly so ICE+DTLS hits "connected" in <30ms!
+                                if (!isLocal && desc.type === "answer" && this.signalingState === "have-local-offer") {
                                     const lb = window.__landerActiveLoopback;
                                     if (lb && lb.voicePC === this && typeof lb.answerSDP === "string" && lb.answerSDP.indexOf("v=0") === 0) {
-                                        return origFn.call(this, { type: "answer", sdp: lb.answerSDP }, ...rest);
+                                        const p = origFn.call(this, { type: "answer", sdp: lb.answerSDP }, ...rest);
+                                        if (p && typeof p.catch === "function") {
+                                            p.catch((err) => { window.__landerLastSRDError = "srd:" + String((err && err.message) || err || "err"); });
+                                        }
+                                        return p;
                                     }
                                 }
                                 const patchedSdp = isLocal
@@ -5106,19 +5138,25 @@ enum DesktopIdentityScripts {
                     }
                     return;
                 }
-                // v10.24 POPOUT VIEWPORT CLAMP: after tapping profile/menu trigger, ensure popout stays fully on-screen!
+                // v12.3 SAFE POPOUT VIEWPORT CLAMP:
+                // ONLY clamp anchored floating popouts/menus (NEVER full-viewport Settings / Profile [role='dialog'] layers,
+                // which use inset:0 + flex centering — touching top/bottom on those cropped Settings & Profile modals!).
                 setTimeout(() => {
                     try {
                         const vh = (window.__landerVirtualHeight > 180) ? window.__landerVirtualHeight : (window.innerHeight || 600);
                         const vw = (window.__landerVirtualWidth > 180) ? window.__landerVirtualWidth : (window.innerWidth || 1000);
                         const layers = document.querySelectorAll("#app-mount [class*='layerContainer_'] > [class*='layer_']");
                         for (const ly of layers) {
-                            const pop = ly.querySelector("[class*='accountProfilePopoutWrapper_'], [class*='userProfileOuter_'], [class*='userPopoutOuter_'], [role='menu'], [role='dialog']");
+                            // Never mutate modal/dialog/settings/backdrop layers!
+                            if (ly.querySelector("[role='dialog'], [class*='standardSidebarView_'], [class*='modal_'], [class*='modalRoot_'], [class*='userProfileModalOuter_'], [class*='backdrop_']")) {
+                                continue;
+                            }
+                            const pop = ly.querySelector("[class*='accountProfilePopoutWrapper_'], [class*='userPopoutOuter_'], [role='menu']");
                             if (!pop) continue;
                             const r = ly.getBoundingClientRect();
-                            if (!r || r.height < 40) continue;
+                            if (!r || r.height < 40 || r.width >= vw * 0.72) continue;
                             if (r.height > vh - 16) {
-                                pop.style.maxHeight = Math.max(200, Math.floor(vh - 16)) + "px";
+                                pop.style.maxHeight = Math.max(220, Math.floor(vh - 16)) + "px";
                                 pop.style.overflowY = "auto";
                                 pop.style.webkitOverflowScrolling = "touch";
                                 ly.style.top = "8px";
@@ -5141,7 +5179,7 @@ enum DesktopIdentityScripts {
                             }
                         }
                     } catch (_) {}
-                }, 80);
+                }, 120);
                 if (target.closest("[class*='buttonContainer_'], [class*='buttons_'], [role='menu'], [role='dialog']")) {
                     return;
                 }
@@ -5302,6 +5340,8 @@ enum DesktopIdentityScripts {
                 if (!window.__landerVirtualViewportPatched) {
                     window.__landerVirtualViewportPatched = true;
                     window.__landerCssScale = window.__landerCssScale || 1.0;
+                    window.__landerCssScaleX = window.__landerCssScaleX || window.__landerCssScale;
+                    window.__landerCssScaleY = window.__landerCssScaleY || window.__landerCssScale;
                     const origInnerW = Object.getOwnPropertyDescriptor(window, "innerWidth");
                     const origInnerH = Object.getOwnPropertyDescriptor(window, "innerHeight");
                     const origOuterW = Object.getOwnPropertyDescriptor(window, "outerWidth");
@@ -5354,7 +5394,7 @@ enum DesktopIdentityScripts {
                         }
                     } catch (_) {}
 
-                    // v10.22 ZERO-CLOSURE ScaledRect (shared prototype -> eliminates per-call closure GC during scroll!)
+                    // v12.3 ZERO-CLOSURE ScaledRect with independent X/Y unscaling (pixel-exact even with non-uniform zoom!)
                     function ScaledRect(x, y, w, h) {
                         this.x = x;
                         this.y = y;
@@ -5368,18 +5408,28 @@ enum DesktopIdentityScripts {
                     ScaledRect.prototype.toJSON = function () {
                         return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, left: this.left, right: this.right, bottom: this.bottom };
                     };
-                    const scaleRect = (r, s) => {
-                        const inv = 1.0 / s;
-                        return new ScaledRect((r.left || 0) * inv, (r.top || 0) * inv, (r.width || 0) * inv, (r.height || 0) * inv);
+                    const getSX = () => {
+                        const sx = window.__landerCssScaleX;
+                        return (typeof sx === "number" && sx > 0.05 && sx < 0.999) ? sx : ((typeof window.__landerCssScale === "number" && window.__landerCssScale > 0.05 && window.__landerCssScale < 0.999) ? window.__landerCssScale : 1.0);
+                    };
+                    const getSY = () => {
+                        const sy = window.__landerCssScaleY;
+                        return (typeof sy === "number" && sy > 0.05 && sy < 0.999) ? sy : ((typeof window.__landerCssScale === "number" && window.__landerCssScale > 0.05 && window.__landerCssScale < 0.999) ? window.__landerCssScale : 1.0);
+                    };
+                    const scaleRect = (r, sx, sy) => {
+                        const invX = 1.0 / sx;
+                        const invY = 1.0 / sy;
+                        return new ScaledRect((r.left || 0) * invX, (r.top || 0) * invY, (r.width || 0) * invX, (r.height || 0) * invY);
                     };
                     try {
                         const origElBCR = Element.prototype.getBoundingClientRect;
                         if (typeof origElBCR === "function") {
                             Element.prototype.getBoundingClientRect = function () {
                                 const r = origElBCR.call(this);
-                                const s = window.__landerCssScale;
-                                if (s < 0.999 && s > 0.05 && r) {
-                                    return scaleRect(r, s);
+                                const sx = getSX();
+                                const sy = getSY();
+                                if ((sx < 0.999 || sy < 0.999) && r) {
+                                    return scaleRect(r, sx, sy);
                                 }
                                 return r;
                             };
@@ -5388,9 +5438,10 @@ enum DesktopIdentityScripts {
                             const origRangeBCR = Range.prototype.getBoundingClientRect;
                             Range.prototype.getBoundingClientRect = function () {
                                 const r = origRangeBCR.call(this);
-                                const s = window.__landerCssScale;
-                                if (s < 0.999 && s > 0.05 && r) {
-                                    return scaleRect(r, s);
+                                const sx = getSX();
+                                const sy = getSY();
+                                if ((sx < 0.999 || sy < 0.999) && r) {
+                                    return scaleRect(r, sx, sy);
                                 }
                                 return r;
                             };
@@ -5403,9 +5454,10 @@ enum DesktopIdentityScripts {
                             const origElFromPt = Document.prototype.elementFromPoint;
                             if (typeof origElFromPt === "function") {
                                 Document.prototype.elementFromPoint = function (x, y) {
-                                    const s = window.__landerCssScale;
-                                    if (typeof s === "number" && s > 0.05 && s < 0.999 && typeof x === "number" && typeof y === "number") {
-                                        return origElFromPt.call(this, x * s, y * s);
+                                    const sx = getSX();
+                                    const sy = getSY();
+                                    if ((sx < 0.999 || sy < 0.999) && typeof x === "number" && typeof y === "number") {
+                                        return origElFromPt.call(this, x * sx, y * sy);
                                     }
                                     return origElFromPt.call(this, x, y);
                                 };
@@ -5413,9 +5465,10 @@ enum DesktopIdentityScripts {
                             const origElsFromPt = Document.prototype.elementsFromPoint;
                             if (typeof origElsFromPt === "function") {
                                 Document.prototype.elementsFromPoint = function (x, y) {
-                                    const s = window.__landerCssScale;
-                                    if (typeof s === "number" && s > 0.05 && s < 0.999 && typeof x === "number" && typeof y === "number") {
-                                        return origElsFromPt.call(this, x * s, y * s);
+                                    const sx = getSX();
+                                    const sy = getSY();
+                                    if ((sx < 0.999 || sy < 0.999) && typeof x === "number" && typeof y === "number") {
+                                        return origElsFromPt.call(this, x * sx, y * sy);
                                     }
                                     return origElsFromPt.call(this, x, y);
                                 };
@@ -5451,7 +5504,7 @@ enum DesktopIdentityScripts {
 
                     // Inverse scale MouseEvent/PointerEvent & Touch clientX/clientY/pageX/pageY so sliders & context menus track finger 1:1
                     try {
-                        const wrapCoordProp = (proto, prop) => {
+                        const wrapCoordProp = (proto, prop, isY) => {
                             if (!proto) return;
                             const desc = Object.getOwnPropertyDescriptor(proto, prop);
                             if (!desc || !desc.get || desc.configurable === false) return;
@@ -5459,23 +5512,23 @@ enum DesktopIdentityScripts {
                                 configurable: true,
                                 get() {
                                     const v = desc.get.call(this);
-                                    const s = window.__landerCssScale;
-                                    if (typeof s === "number" && s > 0.05 && s < 0.999 && typeof v === "number") {
+                                    const s = isY ? getSY() : getSX();
+                                    if (s < 0.999 && typeof v === "number") {
                                         return v / s;
                                     }
                                     return v;
                                 }
                             });
                         };
-                        wrapCoordProp(MouseEvent.prototype, "clientX");
-                        wrapCoordProp(MouseEvent.prototype, "clientY");
-                        wrapCoordProp(MouseEvent.prototype, "pageX");
-                        wrapCoordProp(MouseEvent.prototype, "pageY");
+                        wrapCoordProp(MouseEvent.prototype, "clientX", false);
+                        wrapCoordProp(MouseEvent.prototype, "clientY", true);
+                        wrapCoordProp(MouseEvent.prototype, "pageX", false);
+                        wrapCoordProp(MouseEvent.prototype, "pageY", true);
                         if (typeof Touch !== "undefined" && Touch.prototype) {
-                            wrapCoordProp(Touch.prototype, "clientX");
-                            wrapCoordProp(Touch.prototype, "clientY");
-                            wrapCoordProp(Touch.prototype, "pageX");
-                            wrapCoordProp(Touch.prototype, "pageY");
+                            wrapCoordProp(Touch.prototype, "clientX", false);
+                            wrapCoordProp(Touch.prototype, "clientY", true);
+                            wrapCoordProp(Touch.prototype, "pageX", false);
+                            wrapCoordProp(Touch.prototype, "pageY", true);
                         }
                     } catch (_) {}
 
@@ -6201,9 +6254,13 @@ enum DesktopIdentityScripts {
             const prevVW = Number(window.__landerVirtualWidth || 0);
             const prevVH = Number(window.__landerVirtualHeight || 0);
             const prevScale = Number(window.__landerCssScale || 1.0);
+            const prevScaleX = Number(window.__landerCssScaleX || prevScale);
+            const prevScaleY = Number(window.__landerCssScaleY || prevScale);
             window.__landerAllowScroll = \(allowScrollJS);
             const useHybrid = \(useHybridJS);
             const nextScale = useHybrid ? \(scaleStr) : 1.0;
+            const nextScaleX = useHybrid ? \(scaleXStr) : 1.0;
+            const nextScaleY = useHybrid ? \(scaleYStr) : 1.0;
             const nextVW = useHybrid ? \(vwStr) : 0;
             const nextVH = useHybrid ? \(vhStr) : 0;
             // Free transient decoder/blob memory before expanding virtual layout
@@ -6211,6 +6268,8 @@ enum DesktopIdentityScripts {
                 try { window.__landerTrimWebMemory(); } catch (_) {}
             }
             window.__landerCssScale = nextScale;
+            window.__landerCssScaleX = nextScaleX;
+            window.__landerCssScaleY = nextScaleY;
             window.__landerVirtualWidth = nextVW;
             window.__landerVirtualHeight = nextVH;
             const root = document.documentElement;
@@ -6221,11 +6280,10 @@ enum DesktopIdentityScripts {
             if (existingStyle) {
                 existingStyle.remove();
             }
-            // v10.18 ZERO-QUADRANT-BUG + ZERO-CRASH EDGE-TO-EDGE HYBRID TRANSFORM:
+            // v12.3 ZERO-CROPPING SETTINGS & PROFILE + EDGE-TO-EDGE HYBRID TRANSFORM:
             // 1) Keep #lander-zoom-sheet at the VERY END of <head> so it ALWAYS wins over installDesktopCSS & Discord CSS.
-            // 2) Override Discord's 100vw/100vh/100dvh root shells (#app-mount > div, appAsidePanelWrapper_, notAppAsidePanel_,
-            //    notAppAsidePanel_ > app_, layers_, layers_ > layer_, errorPage_, standardSidebarView_) to 100% of virtualW × virtualH
-            //    so Discord NEVER shrinks into a 55% top-left quadrant!
+            // 2) Override Discord's 100vw/100vh/100dvh root shells, backdrops, and centered modal layers to virtualW × virtualH
+            //    so Settings (classic standardSidebarView_ AND 2026 modal Settings) and Profile Modals/Popouts NEVER crop!
             // 3) Notify WebKit-safe matchMedia listeners on resolution change.
             const headOrRoot = document.head || root;
             let sheet = document.getElementById("lander-zoom-sheet");
@@ -6281,7 +6339,8 @@ enum DesktopIdentityScripts {
                     "#app-mount [class*='errorPage_'],",
                     "#app-mount [class*='splashBackground_'],",
                     "#app-mount [class*='standardSidebarView_'],",
-                    "#app-mount > [class*='layerContainer_'] {",
+                    "#app-mount [class*='layerContainer_'],",
+                    "#app-mount [class*='backdrop_'] {",
                     "  width: 100% !important;",
                     "  height: 100% !important;",
                     "  min-width: 100% !important;",
@@ -6289,19 +6348,40 @@ enum DesktopIdentityScripts {
                     "  max-width: none !important;",
                     "  max-height: none !important;",
                     "}",
-                    "/* v10.24 Profile Popout & User Settings Zoom/Scroll Fix (never clip on landscape iPhone!) */",
+                    "/* v12.3 Full-viewport Modal/Settings wrappers inside layerContainer_ (overrides physical 100vw/100vh) */",
+                    "#app-mount [class*='layerContainer_'] > [class*='layer_']:has([role='dialog']),",
+                    "#app-mount [class*='layerContainer_'] > [class*='layer_']:has([class*='modal_']),",
+                    "#app-mount [class*='layerContainer_'] > [class*='layer_']:has([class*='modalRoot_']),",
+                    "#app-mount [class*='layerContainer_'] > [class*='layer_']:has([class*='userProfileModalOuter_']),",
+                    "#app-mount [class*='layerContainer_'] > [class*='layer_']:has([class*='standardSidebarView_']) {",
+                    "  top: 0 !important;",
+                    "  left: 0 !important;",
+                    "  right: 0 !important;",
+                    "  bottom: 0 !important;",
+                    "  width: var(--lander-vw, 100%) !important;",
+                    "  height: var(--lander-vh, 100%) !important;",
+                    "  max-width: var(--lander-vw, 100%) !important;",
+                    "  max-height: var(--lander-vh, 100%) !important;",
+                    "}",
+                    "/* v12.3 Settings & Profile Modal sizing (uses virtual viewport, never physical 85vh/90vw!) */",
+                    "#app-mount [class*='layerContainer_'] [role='dialog'],",
+                    "#app-mount [class*='layerContainer_'] [class*='modalRoot_'],",
+                    "#app-mount [class*='userProfileModalOuter_'] {",
+                    "  max-width: calc(var(--lander-vw, 100%) - 24px) !important;",
+                    "  max-height: calc(var(--lander-vh, 100%) - 24px) !important;",
+                    "}",
+                    "/* v12.3 Floating Profile Popout & Menu scroll protection */",
                     "#app-mount [class*='accountProfilePopoutWrapper_'],",
-                    "#app-mount [class*='userProfileOuter_'],",
                     "#app-mount [class*='userPopoutOuter_'],",
-                    "#app-mount [class*='layerContainer_'] [role='menu'],",
-                    "#app-mount [class*='layerContainer_'] [role='dialog'] {",
-                    "  max-height: calc(var(--lander-vh, 100vh) - 16px) !important;",
+                    "#app-mount [class*='layerContainer_'] [role='menu'] {",
+                    "  max-width: calc(var(--lander-vw, 100%) - 16px) !important;",
+                    "  max-height: calc(var(--lander-vh, 100%) - 16px) !important;",
                     "  overflow-y: auto !important;",
                     "  -webkit-overflow-scrolling: touch !important;",
                     "}",
                     "#app-mount [class*='standardSidebarView_'] [class*='sidebarRegionScroller_'],",
                     "#app-mount [class*='standardSidebarView_'] [class*='contentRegionScroller_'] {",
-                    "  max-height: var(--lander-vh, 100vh) !important;",
+                    "  max-height: var(--lander-vh, 100%) !important;",
                     "  overflow-y: auto !important;",
                     "  -webkit-overflow-scrolling: touch !important;",
                     "}",
@@ -6343,6 +6423,26 @@ enum DesktopIdentityScripts {
                     "  transform: none !important;",
                     "  zoom: normal !important;",
                     "  overflow: \(scrollMode) !important;",
+                    "}",
+                    "/* v12.3 Pure-Native Settings & Profile Popout fit/scroll safety on compact landscape iPhones */",
+                    "#app-mount [class*='accountProfilePopoutWrapper_'],",
+                    "#app-mount [class*='userPopoutOuter_'],",
+                    "#app-mount [class*='layerContainer_'] [role='menu'] {",
+                    "  max-height: calc(100vh - 16px) !important;",
+                    "  overflow-y: auto !important;",
+                    "  -webkit-overflow-scrolling: touch !important;",
+                    "}",
+                    "#app-mount [class*='layerContainer_'] [role='dialog'],",
+                    "#app-mount [class*='layerContainer_'] [class*='modalRoot_'],",
+                    "#app-mount [class*='userProfileModalOuter_'] {",
+                    "  max-width: calc(100vw - 16px) !important;",
+                    "  max-height: calc(100vh - 16px) !important;",
+                    "}",
+                    "#app-mount [class*='standardSidebarView_'] [class*='sidebarRegionScroller_'],",
+                    "#app-mount [class*='standardSidebarView_'] [class*='contentRegionScroller_'] {",
+                    "  max-height: 100vh !important;",
+                    "  overflow-y: auto !important;",
+                    "  -webkit-overflow-scrolling: touch !important;",
                     "}"
                 ].join("\\n");
             }
@@ -6397,7 +6497,7 @@ enum DesktopIdentityScripts {
             if (!\(allowScrollJS)) {
                 try { window.scrollTo(0, 0); } catch (_) {}
             }
-            const dimsChanged = Math.abs(prevVW - nextVW) > 1 || Math.abs(prevVH - nextVH) > 1 || Math.abs(prevScale - nextScale) > 0.002;
+            const dimsChanged = Math.abs(prevVW - nextVW) > 1 || Math.abs(prevVH - nextVH) > 1 || Math.abs(prevScale - nextScale) > 0.002 || Math.abs(prevScaleX - nextScaleX) > 0.002 || Math.abs(prevScaleY - nextScaleY) > 0.002;
             if (dimsChanged && typeof window.__landerNotifyMatchMediaChange === "function") {
                 try { window.__landerNotifyMatchMediaChange(); } catch (_) {}
             }

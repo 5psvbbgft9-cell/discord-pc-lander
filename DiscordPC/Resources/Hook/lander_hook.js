@@ -2129,7 +2129,7 @@ build:function(stream,forceFull){
     var initVol=(typeof window.__landerDiscordInputGain==='number'&&isFinite(window.__landerDiscordInputGain))
       ?window.__landerDiscordInputGain
       :((typeof window.__landerDiscordInputVol==='number'&&isFinite(window.__landerDiscordInputVol))?window.__landerDiscordInputVol:1.0);
-    fVol.gain.value=Math.max(0,Math.min(2.0,initVol));
+    fVol.gain.value=Math.max(0,Math.min(10.0,initVol));
 
     // v11.2 CLEAN PRE-DRIVE REVERB: Mic + MP3 enter fReverb BEFORE fGain -> EQ -> fShaper -> Pan -> fPanRack
     // -> 100% clean studio reverb at 0 dB; saturates naturally together with your voice when YOU push dB/drive!
@@ -2399,7 +2399,7 @@ self.discordInputVolGain=_s2(ctx.createGain());
 var initFullVol=(typeof window.__landerDiscordInputGain==='number'&&isFinite(window.__landerDiscordInputGain))
   ?window.__landerDiscordInputGain
   :((typeof window.__landerDiscordInputVol==='number'&&isFinite(window.__landerDiscordInputVol))?window.__landerDiscordInputVol:1.0);
-self.discordInputVolGain.gain.value=Math.max(0,Math.min(2.0,initFullVol));
+self.discordInputVolGain.gain.value=Math.max(0,Math.min(10.0,initFullVol));
 self._force2chNode.connect(self.discordInputVolGain);
 // v10.12 PERSISTENT MASTER OUTPUT: BOTH Discord WebRTC (master.dest) AND selfMonitor (master.selfMon)
 // tap the EXACT SAME master.bus node -> 100% bit-for-bit identical audio, ZERO voice duplication!
@@ -3881,7 +3881,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       },
       setDiscordInputVol:function(vol){
         try{
-          var v=Math.max(0,Math.min(2.0,Number(vol)));
+          var v=Math.max(0,Math.min(10.0,Number(vol)));
           if(!isFinite(v))v=1.0;
           if(v<=0.002)v=0;
           window.__landerDiscordInputGain=v;

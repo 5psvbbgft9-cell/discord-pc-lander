@@ -407,9 +407,13 @@ struct StealthHookWebView: UIViewRepresentable {
                         setTimeout(window.__landerReportStealthRects, 140);
                         setTimeout(window.__landerReportStealthRects, 420);
                     }
+                    if (typeof window.__landerMountRealMeterV123 === 'function') {
+                        window.__landerMountRealMeterV123();
+                    }
                 } catch (_) {}
             })();
             """, visFlag, currentHookScale, currentHookScale)
+            webView.evaluateJavaScript(Self.realMeterInstallerJS(), completionHandler: nil)
             webView.evaluateJavaScript(ensureVisibleJS, completionHandler: nil)
 
             syncEngineParamsIntoStealth()
@@ -427,6 +431,363 @@ struct StealthHookWebView: UIViewRepresentable {
                 rectBox.globalRects = []
                 stopMeterSync()
             }
+        }
+
+        private static func realMeterInstallerJS() -> String {
+            return #"""
+            (() => {
+                "use strict";
+                if (window.__landerMountRealMeterV123) return;
+
+                let peakHoldDb = -60.0;
+                let peakHoldAt = 0;
+
+                function injectMeterCSS() {
+                    if (document.getElementById("lander-real-meter-css")) return;
+                    const st = document.createElement("style");
+                    st.id = "lander-real-meter-css";
+                    st.textContent = `
+                        #lander-real-meter {
+                            margin: 6px 8px 8px 8px;
+                            padding: 9px 10px 8px 10px;
+                            border-radius: 12px;
+                            background: linear-gradient(180deg, rgba(16, 20, 29, 0.96), rgba(9, 12, 18, 0.96));
+                            border: 1px solid rgba(255, 255, 255, 0.11);
+                            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+                            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+                            color: #eef2ff;
+                            box-sizing: border-box;
+                            user-select: none;
+                            -webkit-user-select: none;
+                        }
+                        #lander-real-meter .lrm-top {
+                            display: flex;
+                            align-items: center;
+                            justify-content: space-between;
+                            gap: 6px;
+                            margin-bottom: 6px;
+                        }
+                        #lander-real-meter .lrm-pill {
+                            display: inline-flex;
+                            align-items: center;
+                            gap: 6px;
+                            padding: 3px 8px;
+                            border-radius: 999px;
+                            font-size: 9.5px;
+                            font-weight: 800;
+                            letter-spacing: 0.45px;
+                            text-transform: uppercase;
+                            background: rgba(239, 68, 68, 0.16);
+                            border: 1px solid rgba(239, 68, 68, 0.48);
+                            color: #fca5a5;
+                            white-space: nowrap;
+                        }
+                        #lander-real-meter .lrm-pill.live {
+                            background: rgba(34, 197, 94, 0.18);
+                            border-color: rgba(34, 197, 94, 0.58);
+                            color: #86efac;
+                        }
+                        #lander-real-meter .lrm-pill.wait {
+                            background: rgba(245, 158, 11, 0.18);
+                            border-color: rgba(245, 158, 11, 0.55);
+                            color: #fde68a;
+                        }
+                        #lander-real-meter .lrm-dot {
+                            width: 6px;
+                            height: 6px;
+                            border-radius: 50%;
+                            background: currentColor;
+                            box-shadow: 0 0 8px currentColor;
+                        }
+                        #lander-real-meter .lrm-chips {
+                            display: flex;
+                            align-items: center;
+                            gap: 4px;
+                        }
+                        #lander-real-meter .lrm-chip {
+                            padding: 2px 6px;
+                            border-radius: 6px;
+                            font-size: 8.5px;
+                            font-weight: 800;
+                            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                            background: rgba(255, 255, 255, 0.06);
+                            border: 1px solid rgba(255, 255, 255, 0.10);
+                            color: rgba(226, 232, 240, 0.72);
+                        }
+                        #lander-real-meter .lrm-chip.ok {
+                            background: rgba(56, 189, 248, 0.16);
+                            border-color: rgba(56, 189, 248, 0.45);
+                            color: #7dd3fc;
+                        }
+                        #lander-real-meter .lrm-rst {
+                            cursor: pointer;
+                            padding: 2px 6px;
+                            border-radius: 6px;
+                            font-size: 8.5px;
+                            font-weight: 800;
+                            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                            background: rgba(255, 255, 255, 0.08);
+                            border: 1px solid rgba(255, 255, 255, 0.14);
+                            color: #e2e8f0;
+                        }
+                        #lander-real-meter .lrm-nums {
+                            display: flex;
+                            align-items: baseline;
+                            justify-content: space-between;
+                            gap: 8px;
+                            margin-bottom: 6px;
+                            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                        }
+                        #lander-real-meter .lrm-tx {
+                            font-size: 16px;
+                            font-weight: 900;
+                            letter-spacing: -0.3px;
+                            color: #f8fafc;
+                            font-variant-numeric: tabular-nums;
+                        }
+                        #lander-real-meter .lrm-tx.over {
+                            color: #38bdf8;
+                            text-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
+                        }
+                        #lander-real-meter .lrm-sub {
+                            font-size: 9.5px;
+                            font-weight: 700;
+                            color: rgba(148, 163, 184, 0.92);
+                            font-variant-numeric: tabular-nums;
+                        }
+                        #lander-real-meter .lrm-track {
+                            position: relative;
+                            height: 11px;
+                            border-radius: 999px;
+                            background: rgba(255, 255, 255, 0.07);
+                            border: 1px solid rgba(255, 255, 255, 0.09);
+                            overflow: hidden;
+                        }
+                        #lander-real-meter .lrm-fill-lo {
+                            position: absolute;
+                            top: 0; left: 0; bottom: 0;
+                            width: 0%;
+                            background: linear-gradient(90deg, #16a34a 0%, #22c55e 72%, #eab308 100%);
+                            transition: width 70ms linear;
+                        }
+                        #lander-real-meter .lrm-fill-hi {
+                            position: absolute;
+                            top: 0; left: 66.67%; bottom: 0;
+                            width: 0%;
+                            background: linear-gradient(90deg, #f59e0b 0%, #38bdf8 55%, #c084fc 100%);
+                            box-shadow: 0 0 12px rgba(56, 189, 248, 0.55);
+                            transition: width 70ms linear;
+                        }
+                        #lander-real-meter .lrm-zero {
+                            position: absolute;
+                            top: 0; bottom: 0;
+                            left: 66.67%;
+                            width: 2px;
+                            background: #ffffff;
+                            box-shadow: 0 0 6px rgba(255, 255, 255, 0.9);
+                            z-index: 3;
+                        }
+                        #lander-real-meter .lrm-pk {
+                            position: absolute;
+                            top: 0; bottom: 0;
+                            left: 0%;
+                            width: 2px;
+                            background: #38bdf8;
+                            z-index: 4;
+                            opacity: 0;
+                            transition: left 80ms linear;
+                        }
+                        #lander-real-meter .lrm-scale {
+                            display: flex;
+                            justify-content: space-between;
+                            margin-top: 4px;
+                            font-size: 8.5px;
+                            font-weight: 700;
+                            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                            color: rgba(148, 163, 184, 0.78);
+                        }
+                        #lander-real-meter .lrm-scale .z {
+                            color: #ffffff;
+                            font-weight: 900;
+                        }
+                        #lander-real-meter .lrm-scale .ov {
+                            color: #38bdf8;
+                        }
+                        .lander-legacy-hidden {
+                            display: none !important;
+                        }
+                    `;
+                    (document.head || document.documentElement).appendChild(st);
+                }
+
+                function hideLegacyMeterAndButtons() {
+                    const root = document.getElementById("yex-root");
+                    if (!root) return;
+                    const oldMeter = document.getElementById("micLevelMeter");
+                    if (oldMeter) oldMeter.classList.add("lander-legacy-hidden");
+                    const nodes = root.querySelectorAll("button, div, span, p");
+                    for (let i = 0; i < nodes.length; i++) {
+                        const el = nodes[i];
+                        if (!el || el.id === "lander-real-meter" || el.closest("#lander-real-meter")) continue;
+                        const txt = (el.textContent || "").trim();
+                        if (!txt || txt.length > 260) continue;
+                        const isLegacyBtn = el.tagName === "BUTTON" && (/Probar\s+Native\s+UDP/i.test(txt) || /sin\s+romper\s+VC/i.test(txt));
+                        const isLegacyWarn = (
+                            (/L[IÍ]MITE\s+WEBKIT/i.test(txt) || /Side-tap:/i.test(txt) || /Fallback:\s*ws_close/i.test(txt) || /DAVE-SAFE/i.test(txt)) &&
+                            el.children.length <= 4
+                        );
+                        const isLegacyScale = (
+                            txt.indexOf("-60") !== -1 && txt.indexOf("0 dB") !== -1 && (txt.indexOf("+12") !== -1 || txt.indexOf("OPUS +") !== -1) &&
+                            el.children.length <= 16
+                        );
+                        if (isLegacyBtn || isLegacyWarn || isLegacyScale) {
+                            el.classList.add("lander-legacy-hidden");
+                        }
+                    }
+                }
+
+                function mountRealMeter() {
+                    injectMeterCSS();
+                    const root = document.getElementById("yex-root");
+                    if (!root) return;
+                    hideLegacyMeterAndButtons();
+                    if (document.getElementById("lander-real-meter")) return;
+
+                    const box = document.createElement("div");
+                    box.id = "lander-real-meter";
+                    box.innerHTML = `
+                        <div class="lrm-top">
+                            <span class="lrm-pill" id="lrm-pill"><span class="lrm-dot"></span><span id="lrm-status">LIMITADO 0 dB</span></span>
+                            <div class="lrm-chips">
+                                <span class="lrm-chip ok">510k</span>
+                                <span class="lrm-chip" id="lrm-dave">DAVE</span>
+                                <button type="button" class="lrm-rst" id="lrm-rst">RST</button>
+                            </div>
+                        </div>
+                        <div class="lrm-nums">
+                            <span class="lrm-tx" id="lrm-tx">-60.0 dB</span>
+                            <span class="lrm-sub" id="lrm-sub">PEAK -60.0 dB · TX 0</span>
+                        </div>
+                        <div class="lrm-track">
+                            <div class="lrm-fill-lo" id="lrm-lo"></div>
+                            <div class="lrm-fill-hi" id="lrm-hi"></div>
+                            <div class="lrm-zero"></div>
+                            <div class="lrm-pk" id="lrm-pk"></div>
+                        </div>
+                        <div class="lrm-scale">
+                            <span>-60</span><span>-24</span><span>-6</span><span class="z">0 dB</span><span class="ov">+12</span><span class="ov">+24</span><span class="ov">+30</span>
+                        </div>
+                    `;
+
+                    // Insert right after the top title/header bar of #yex-root so it's always crisp at top
+                    const firstChild = root.firstElementChild;
+                    if (firstChild && firstChild.nextSibling) {
+                        root.insertBefore(box, firstChild.nextSibling);
+                    } else {
+                        root.prepend(box);
+                    }
+
+                    const rstBtn = document.getElementById("lrm-rst");
+                    if (rstBtn) {
+                        rstBtn.addEventListener("click", (e) => {
+                            e.stopPropagation();
+                            peakHoldDb = -60.0;
+                            peakHoldAt = 0;
+                        });
+                    }
+
+                    if (!root.__landerLegacyObs) {
+                        root.__landerLegacyObs = true;
+                        let obsTimer = null;
+                        const obs = new MutationObserver(() => {
+                            if (obsTimer) return;
+                            obsTimer = setTimeout(() => {
+                                obsTimer = null;
+                                hideLegacyMeterAndButtons();
+                            }, 180);
+                        });
+                        obs.observe(root, { childList: true, subtree: true });
+                    }
+                }
+
+                window.__landerMountRealMeterV123 = mountRealMeter;
+
+                window.__landerUpdateRealMeterV123 = function (nativeJson, nativeReady, nativeActive, hookMeterJson) {
+                    mountRealMeter();
+                    const pill = document.getElementById("lrm-pill");
+                    const stEl = document.getElementById("lrm-status");
+                    const daveEl = document.getElementById("lrm-dave");
+                    const txEl = document.getElementById("lrm-tx");
+                    const subEl = document.getElementById("lrm-sub");
+                    const loEl = document.getElementById("lrm-lo");
+                    const hiEl = document.getElementById("lrm-hi");
+                    const pkEl = document.getElementById("lrm-pk");
+                    if (!pill || !txEl || !loEl || !hiEl) return;
+
+                    let n = {};
+                    try { n = JSON.parse(nativeJson || "{}"); } catch (_) {}
+                    let h = {};
+                    try { h = JSON.parse(hookMeterJson || "{}"); } catch (_) {}
+
+                    const isLiveUDP = Boolean(nativeReady);
+                    const isConnecting = !isLiveUDP && Boolean(nativeActive);
+                    const daveReady = Boolean(n.daveReady);
+                    const txPkts = Number(n.txPackets || 0);
+                    const rxPkts = Number(n.rxPackets || 0);
+
+                    // 100% HONEST REAL WIRE LEVEL:
+                    // - On Shakaz UDP v8: real Float32 peak measured in Rust right before opus_encode_float -> UDP (up to +30.1 dBFS).
+                    // - On WebKit: honestly clamped at 0.0 dBFS because WebKit libwebrtc clips everything > 0.0 dB!
+                    const rawNativeDb = (typeof n.txPeakDb === "number" && isFinite(n.txPeakDb)) ? n.txPeakDb : -60.0;
+                    const rawHookDb = (typeof h.db === "number" && isFinite(h.db)) ? h.db : ((typeof h.rmsDb === "number" && isFinite(h.rmsDb)) ? h.rmsDb : -60.0);
+                    let realDb = isLiveUDP
+                        ? Math.max(-60.0, Math.min(30.1, rawNativeDb > -78.0 ? rawNativeDb : -60.0))
+                        : Math.max(-60.0, Math.min(0.0, rawHookDb));
+
+                    const now = Date.now();
+                    if (realDb >= peakHoldDb || (now - peakHoldAt) > 1600) {
+                        peakHoldDb = realDb;
+                        peakHoldAt = now;
+                    }
+
+                    pill.className = "lrm-pill" + (isLiveUDP ? " live" : (isConnecting ? " wait" : ""));
+                    if (stEl) {
+                        stEl.textContent = isLiveUDP
+                            ? "SHAKAZ UDP · SIN LÍMITE"
+                            : (isConnecting ? "CONECTANDO SHAKAZ..." : "LIMITADO 0 dB · WEBKIT");
+                    }
+                    if (daveEl) {
+                        daveEl.className = "lrm-chip" + (daveReady ? " ok" : "");
+                        daveEl.textContent = daveReady ? "DAVE OK" : "DAVE";
+                    }
+
+                    const overZero = isLiveUDP && realDb > 0.2;
+                    txEl.className = "lrm-tx" + (overZero ? " over" : "");
+                    txEl.textContent = (realDb <= -59.5) ? "-inf dB" : ((realDb >= 0 ? "+" : "") + realDb.toFixed(1) + " dB");
+                    if (subEl) {
+                        const pkStr = (peakHoldDb <= -59.5) ? "-inf" : ((peakHoldDb >= 0 ? "+" : "") + peakHoldDb.toFixed(1));
+                        subEl.textContent = isLiveUDP
+                            ? ("PEAK " + pkStr + " dB · TX " + txPkts + " / RX " + rxPkts)
+                            : ("PEAK " + pkStr + " dB · TECHO 0.0 dB");
+                    }
+
+                    // Scale: -60..0 dB = 0%..66.67%; 0..+30 dB = 66.67%..100% (ONLY lit if isLiveUDP!)
+                    const loPct = Math.max(0, Math.min(66.67, ((Math.min(0, realDb) + 60.0) / 60.0) * 66.67));
+                    const hiPct = (isLiveUDP && realDb > 0) ? Math.max(0, Math.min(33.33, (realDb / 30.0) * 33.33)) : 0;
+                    loEl.style.width = loPct.toFixed(1) + "%";
+                    hiEl.style.width = hiPct.toFixed(1) + "%";
+
+                    if (pkEl) {
+                        const pkPos = Math.max(0, Math.min(99.2, ((peakHoldDb + 60.0) / 90.0) * 100.0));
+                        pkEl.style.left = pkPos.toFixed(1) + "%";
+                        pkEl.style.opacity = (peakHoldDb > -58.0) ? "0.95" : "0";
+                    }
+                };
+
+                setTimeout(mountRealMeter, 120);
+                setTimeout(mountRealMeter, 500);
+            })();
+            """#
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -510,8 +871,9 @@ struct StealthHookWebView: UIViewRepresentable {
             guard isVisibleState else { return }
             meterTask = Task { @MainActor [weak self] in
                 var lastPayload = ""
+                var lastRealKey = ""
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 380_000_000)
+                    try? await Task.sleep(nanoseconds: 140_000_000)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
                     if !self.isVisibleState
                         || hookWV.isHidden
@@ -523,23 +885,42 @@ struct StealthHookWebView: UIViewRepresentable {
                         continue
                     }
                     self.isMeterInFlight = true
+                    let nativeStats = DiscordNativeVoiceEngine.shared.statsJSON()
+                    let nativeReady = DiscordNativeVoiceEngine.shared.isTransportReady
+                    let nativeActive = DiscordNativeVoiceEngine.shared.isActive
                     self.controller.evaluateHookJS("window.__landerHookBridge && window.__landerHookBridge.getMeter ? window.__landerHookBridge.getMeter() : null") { [weak self] raw in
                         guard let self else { return }
                         self.isMeterInFlight = false
                         guard self.isVisibleState,
                               let currentHookWV = self.hookWebView,
-                              !currentHookWV.isHidden,
-                              let jsonStr = raw as? String,
-                              !jsonStr.isEmpty,
-                              jsonStr != lastPayload else { return }
-                        lastPayload = jsonStr
-                        currentHookWV.callAsyncJavaScript(
-                            "if(window.__landerUpdateStealthMeter)window.__landerUpdateStealthMeter(rawJson);",
-                            arguments: ["rawJson": jsonStr],
-                            in: nil,
-                            in: .page,
-                            completionHandler: nil
-                        )
+                              !currentHookWV.isHidden else { return }
+                        let jsonStr = (raw as? String) ?? "{}"
+                        let realKey = "\(nativeReady)|\(nativeActive)|\(nativeStats)|\(jsonStr)"
+                        if realKey != lastRealKey {
+                            lastRealKey = realKey
+                            currentHookWV.callAsyncJavaScript(
+                                "if(window.__landerUpdateRealMeterV123)window.__landerUpdateRealMeterV123(nJson,nReady,nAct,hJson);",
+                                arguments: [
+                                    "nJson": nativeStats,
+                                    "nReady": nativeReady,
+                                    "nAct": nativeActive,
+                                    "hJson": jsonStr
+                                ],
+                                in: nil,
+                                in: .page,
+                                completionHandler: nil
+                            )
+                        }
+                        if !jsonStr.isEmpty && jsonStr != "{}" && jsonStr != lastPayload {
+                            lastPayload = jsonStr
+                            currentHookWV.callAsyncJavaScript(
+                                "if(window.__landerUpdateStealthMeter)window.__landerUpdateStealthMeter(rawJson);",
+                                arguments: ["rawJson": jsonStr],
+                                in: nil,
+                                in: .page,
+                                completionHandler: nil
+                            )
+                        }
                     }
                 }
             }
