@@ -128,15 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="DiscordPC-Lander.ipa v12.7 Pro — Fix Crítico DAVE v1 en op:4 (Cero Error 4804) + Conexión Shakaz UDP Instantánea: 1) Corregido dave_protocol_version en op:4 enviando la versión real negociada por Swift/SFU (v1 en VCs/DMs, nunca 0) que provocaba que Discord Web cerrara al instante con código 4804 ('Refused DAVE protocol downgrade') y cayera en bucle de reconexión a WebKit; 2) Secuencia WebRTC exacta en voicePC virtualizado (ICE_CHECKING -> DTLS_CONNECTING -> CONNECTED en 25ms, disparando setConnected una sola vez); 3) Clamping seguro ?v=10 -> v=9 y trazas limpias sin enmascarar errores reales con fallback_cooldown; tamaño: ${IPA_SIZE}."
+          RELEASE_NOTES="DiscordPC-Lander.ipa v12.8 Pro — Reloj RTP 20ms Cero Cortes + Blindaje Total Mute Mic + Aro Verde DC #1 a +30 dB: 1) Nuevo reloj DispatchSourceTimer exacto de 20.00ms con buffer FIFO anti-jitter en DiscordNativeVoiceEngine + batching 40ms sin bloqueo IPC en lander_hook.js y DesktopWebView.swift para eliminar cortes en MP3 y voz; 2) Corregida la fuga de micrófono de fondo con 'Mute Mic' y 'Mutear mi voz al sonar' (reacquireRawMic ya no salta fMicMuteGain/micOnlyMute, mute instantáneo 0.0 en Fast-Bus sin rebuild Full-DSP y sniffer blindado contra fbRecDest/mic crudo); 3) Nuevo destVadGuard (-1.1 dBFS solo hacia el VAD local de Discord Web, manteniendo Shakaz UDP 100% sin recorte hasta +30.1 dBFS) para que el aro verde de voz en DC #1 prenda siempre con voz y MP3; tamaño: ${IPA_SIZE}."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v12.7 Pro — Fix Crítico DAVE v1 (Cero 4804) + Shakaz UDP Directo" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v12.8 Pro — RTP 20ms Fluido + Fix Mute Mic + Aro Verde DC #1" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v12.7 Pro — Fix Crítico DAVE v1 (Cero 4804) + Shakaz UDP Directo" \
+              --title "Discord PC by lander v12.8 Pro — RTP 20ms Fluido + Fix Mute Mic + Aro Verde DC #1" \
               --notes "$RELEASE_NOTES"
           fi
 

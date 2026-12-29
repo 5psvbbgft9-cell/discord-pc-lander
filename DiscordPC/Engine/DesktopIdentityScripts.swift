@@ -2583,8 +2583,10 @@ enum DesktopIdentityScripts {
                     var origConnect = AudioNode.prototype.connect;
                     AudioNode.prototype.connect = function (dest) {
                         try {
-                            if (dest && typeof MediaStreamAudioDestinationNode !== "undefined" && dest instanceof MediaStreamAudioDestinationNode && dest.context && this !== dest) {
-                                if (!window.__landerMasterTxBus || window.__landerMasterTxBus.ctx !== dest.context || window.__landerMasterTxBus.dest === dest) {
+                            if (dest && !dest.__landerIgnoreTxSniff && typeof MediaStreamAudioDestinationNode !== "undefined" && dest instanceof MediaStreamAudioDestinationNode && dest.context && this !== dest) {
+                                var curBus = window.__landerMasterTxBus;
+                                var hookOwnsLive = Boolean(curBus && curBus.hookOwned === true && curBus.ctx && curBus.ctx.state !== "closed");
+                                if (!hookOwnsLive && (!curBus || curBus.ctx !== dest.context || curBus.dest === dest)) {
                                     window.__landerMasterTxBus = { ctx: dest.context, bus: this, dest: dest };
                                 }
                             }

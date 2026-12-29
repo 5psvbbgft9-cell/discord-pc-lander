@@ -57,7 +57,15 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private var currentStage: String = "idle"
     private var lastFailureReason: String = ""
 
-    // TX speaking & silence tail state (txQueue only)
+    // TX speaking, 20ms RTP pacer & silence tail state (txQueue only)
+    private struct TxQueuedFrame {
+        let pcm: Data // exactly 1920 Float32s (7680 bytes = 20 ms stereo @ 48 kHz)
+        let gain: Float
+        let bitrateBps: Int32
+    }
+    private var txFrameQueue: [TxQueuedFrame] = []
+    private var txPrimed: Bool = false
+    private var txPacerTimer: DispatchSourceTimer?
     private var lastSpeakingState: Bool = false
     private var lastSpeakingSentAt: CFAbsoluteTime = 0
     private var lastTxSentAt: CFAbsoluteTime = 0
@@ -71,6 +79,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private var _selfDeaf: Bool = false
     private var _remoteGain: Float = 1.0
     private var _activeUDPConn: NWConnection? = nil
+    private var _latestTxPeakDb: Float = -80.0
 
     // CoreAudio RX playback pulling directly from Rust per-SSRC summing mixer
     private var audioEngine: AVAudioEngine?
@@ -115,6 +124,18 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         stateLock.lock()
         defer { stateLock.unlock() }
         return (_selfMute, _selfDeaf, _remoteGain)
+    }
+
+    var latestTxPeakDb: Float {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _latestTxPeakDb
+    }
+
+    private func setLatestTxPeakDb(_ db: Float) {
+        stateLock.lock()
+        _latestTxPeakDb = db
+        stateLock.unlock()
     }
 
     func setAudioState(selfMute: Bool? = nil, selfDeaf: Bool? = nil, remoteGain: Float? = nil) {
@@ -356,6 +377,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             udpConn = nil
         }
 
+        stopTxPacer()
         stopAudioOutput()
         discord_rs_voice_stop()
 
@@ -514,6 +536,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             }
             readySent = true
             setFlags(active: true, ready: true, udp: udpConn, updateUDP: true)
+            startTxPacer()
             startAudioOutput()
 
             // Immediately punch NAT pinhole with 1 silence packet so SFU opens our SSRC path right away
@@ -799,94 +822,163 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         }
     }
 
+    private func startTxPacer() {
+        txQueue.async { [weak self] in
+            guard let self else { return }
+            self.txPacerTimer?.cancel()
+            self.txFrameQueue.removeAll(keepingCapacity: true)
+            self.txPrimed = false
+            self.setLatestTxPeakDb(-80.0)
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: self.txQueue)
+            timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(1))
+            timer.setEventHandler { [weak self] in
+                self?.drainOnePacedTxFrameLocked()
+            }
+            timer.resume()
+            self.txPacerTimer = timer
+        }
+    }
+
+    private func stopTxPacer() {
+        txQueue.async { [weak self] in
+            guard let self else { return }
+            self.txPacerTimer?.cancel()
+            self.txPacerTimer = nil
+            self.txFrameQueue.removeAll(keepingCapacity: false)
+            self.txPrimed = false
+            self.setLatestTxPeakDb(-80.0)
+        }
+    }
+
+    private func drainOnePacedTxFrameLocked() {
+        guard isTransportReady, let conn = currentUDPConn() else {
+            txFrameQueue.removeAll(keepingCapacity: true)
+            txPrimed = false
+            return
+        }
+        let audioState = readAudioState()
+        if audioState.selfMute {
+            txFrameQueue.removeAll(keepingCapacity: true)
+            txPrimed = false
+            setLatestTxPeakDb(-80.0)
+            emitSilenceTailAndStopSpeakingLocked(conn: conn)
+            return
+        }
+        if !txPrimed {
+            // 40 ms (2-frame) jitter cushion absorbs WKWebView IPC bursts before starting playback
+            if txFrameQueue.count < 2 {
+                return
+            }
+            txPrimed = true
+        }
+        guard !txFrameQueue.isEmpty else {
+            txPrimed = false
+            return
+        }
+        let item = txFrameQueue.removeFirst()
+
+        var outPkt = [UInt8](repeating: 0, count: 1600)
+        var peakDb: Float = -80.0
+        let floatCount = item.pcm.count / MemoryLayout<Float>.size
+        let pktLen: Int = item.pcm.withUnsafeBytes { rawBuf in
+            guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return 0 }
+            return outPkt.withUnsafeMutableBytes { outBuf in
+                guard let oPtr = outBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return discord_rs_voice_encode_tx_packet(
+                    fPtr,
+                    floatCount,
+                    item.gain,
+                    item.bitrateBps,
+                    oPtr,
+                    outBuf.count,
+                    &peakDb
+                )
+            }
+        }
+        setLatestTxPeakDb(peakDb)
+        guard pktLen > 0 else { return }
+
+        // Smooth -62 dB gate + 500 ms (25-frame) hang prevents chopping quiet intros/pauses in MP3s!
+        let isActiveSpeech = peakDb > -62.0
+        if isActiveSpeech {
+            quietFrameStreak = 0
+            if !lastSpeakingState {
+                lastSpeakingState = true
+                lastSpeakingSentAt = CFAbsoluteTimeGetCurrent()
+                let curSSRC = Int(self.ssrc)
+                stateQueue.async { [weak self] in
+                    self?.sendWSJSON([
+                        "op": 5,
+                        "d": [
+                            "speaking": 1,
+                            "delay": 0,
+                            "ssrc": curSSRC
+                        ]
+                    ])
+                }
+            }
+            conn.send(content: Data(outPkt[0..<pktLen]), completion: .contentProcessed { _ in })
+            lastTxSentAt = CFAbsoluteTimeGetCurrent()
+        } else if lastSpeakingState {
+            quietFrameStreak += 1
+            if quietFrameStreak <= 25 {
+                conn.send(content: Data(outPkt[0..<pktLen]), completion: .contentProcessed { _ in })
+                lastTxSentAt = CFAbsoluteTimeGetCurrent()
+            } else {
+                emitSilenceTailAndStopSpeakingLocked(conn: conn)
+            }
+        }
+        refreshTelemetryIfNeeded(force: false)
+    }
+
     func sendTxPCMBase64(
         _ pcmB64: String,
         txGain: Float,
         bitrateBps: Int32,
         completion: ((Float) -> Void)? = nil
     ) {
-        guard isTransportReady, let conn = currentUDPConn(), let raw = Data(base64Encoded: pcmB64) else {
+        guard isTransportReady, let raw = Data(base64Encoded: pcmB64) else {
             completion?(-80.0)
             return
         }
-        let floatCount = raw.count / MemoryLayout<Float>.size
-        guard floatCount >= 1920 else {
+        let frameBytes = 1920 * MemoryLayout<Float>.size // 7680 bytes = 20 ms stereo @ 48 kHz
+        let frameCount = raw.count / frameBytes
+        guard frameCount >= 1 else {
             completion?(-80.0)
             return
         }
 
-        let audioState = readAudioState()
-        if audioState.selfMute {
-            txQueue.async { [weak self] in
-                guard let self, self.isTransportReady else {
-                    completion?(-80.0)
-                    return
-                }
-                self.emitSilenceTailAndStopSpeakingLocked(conn: conn)
-                completion?(-80.0)
-            }
-            return
+        // Split 1..N batched 20ms frames into the paced FIFO queue (zero IPC blocking!)
+        var slices: [TxQueuedFrame] = []
+        slices.reserveCapacity(min(frameCount, 6))
+        let maxSlices = min(frameCount, 6)
+        for i in 0..<maxSlices {
+            let start = i * frameBytes
+            let end = start + frameBytes
+            slices.append(TxQueuedFrame(pcm: raw.subdata(in: start..<end), gain: txGain, bitrateBps: bitrateBps))
         }
 
         txQueue.async { [weak self] in
-            guard let self, self.isTransportReady else {
-                completion?(-80.0)
-                return
-            }
-            var outPkt = [UInt8](repeating: 0, count: 1600)
-            var peakDb: Float = -80.0
-            let pktLen: Int = raw.withUnsafeBytes { rawBuf in
-                guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return 0 }
-                return outPkt.withUnsafeMutableBytes { outBuf in
-                    guard let oPtr = outBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                    return discord_rs_voice_encode_tx_packet(
-                        fPtr,
-                        floatCount,
-                        txGain,
-                        bitrateBps,
-                        oPtr,
-                        outBuf.count,
-                        &peakDb
-                    )
-                }
-            }
-            guard pktLen > 0 else {
-                completion?(peakDb)
-                return
-            }
-
-            let isActiveSpeech = peakDb > -56.0
-            if isActiveSpeech {
-                self.quietFrameStreak = 0
-                if !self.lastSpeakingState {
-                    self.lastSpeakingState = true
-                    self.lastSpeakingSentAt = CFAbsoluteTimeGetCurrent()
-                    let curSSRC = Int(self.ssrc)
-                    self.stateQueue.async { [weak self] in
-                        self?.sendWSJSON([
-                            "op": 5,
-                            "d": [
-                                "speaking": 1,
-                                "delay": 0,
-                                "ssrc": curSSRC
-                            ]
-                        ])
-                    }
-                }
-                conn.send(content: Data(outPkt[0..<pktLen]), completion: .contentProcessed { _ in })
-                self.lastTxSentAt = CFAbsoluteTimeGetCurrent()
-            } else if self.lastSpeakingState {
-                self.quietFrameStreak += 1
-                if self.quietFrameStreak <= 10 {
-                    conn.send(content: Data(outPkt[0..<pktLen]), completion: .contentProcessed { _ in })
-                    self.lastTxSentAt = CFAbsoluteTimeGetCurrent()
-                } else {
+            guard let self, self.isTransportReady else { return }
+            let audioState = self.readAudioState()
+            if audioState.selfMute {
+                self.txFrameQueue.removeAll(keepingCapacity: true)
+                self.txPrimed = false
+                if let conn = self.currentUDPConn() {
                     self.emitSilenceTailAndStopSpeakingLocked(conn: conn)
                 }
+                return
             }
-            self.refreshTelemetryIfNeeded(force: false)
-            completion?(peakDb)
+            self.txFrameQueue.append(contentsOf: slices)
+            // Keep max latency <= 160 ms (8 frames): trim oldest frames smoothly only on extreme burst
+            if self.txFrameQueue.count > 10 {
+                let dropN = self.txFrameQueue.count - 6
+                self.txFrameQueue.removeFirst(dropN)
+            }
         }
+
+        // Reply immediately with latest Rust-measured peak so JS never stalls or drops frames on IPC!
+        completion?(latestTxPeakDb)
     }
 
     // MARK: - CoreAudio RX Output (Rust Per-SSRC Summing Mixer + Mixable AVAudioSession Guard)

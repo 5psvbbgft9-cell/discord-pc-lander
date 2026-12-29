@@ -2096,20 +2096,18 @@ struct DesktopWebView: UIViewRepresentable {
                     let wantLoopback = (body["loopback"] as? NSNumber)?.boolValue ?? false
                     let nativeReady = DiscordNativeVoiceEngine.shared.isTransportReady
                     if nativeReady && !wantLoopback {
-                        // Fast 50 Hz unclipped Float32 UDP path — ZERO duplicate Opus encode!
+                        // Fast non-blocking batched Float32 UDP enqueue -> 20.00ms Swift RTP pacer!
                         DiscordNativeVoiceEngine.shared.sendTxPCMBase64(
                             pcmB64,
                             txGain: gain,
                             bitrateBps: br
                         ) { peakDb in
-                            DispatchQueue.main.async {
-                                replyHandler([
-                                    "ok": true,
-                                    "nativeTx": true,
-                                    "peakDb": Double(peakDb),
-                                    "decPeakDb": Double(peakDb)
-                                ], nil)
-                            }
+                            replyHandler([
+                                "ok": true,
+                                "nativeTx": true,
+                                "peakDb": Double(peakDb),
+                                "decPeakDb": Double(peakDb)
+                            ], nil)
                         }
                         return
                     }
