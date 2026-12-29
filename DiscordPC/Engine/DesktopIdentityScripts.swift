@@ -2442,6 +2442,308 @@ enum DesktopIdentityScripts {
                 };
                 window.__landerShakazOpusInjector = true;
             })();
+            // v12.0 NATIVE DISCORD VOICE v8 BYPASS (UDP + AEAD + davey DAVE MLS E2EE + libopus 1.5.2 Float32 unclipped)
+            // Intercepts ONLY wss://*.discord.media voice signaling (NEVER wraps window.Worker or RTCRtpSender.transform!).
+            // Auto-falls back to DAVE-safe WebKit immediately if native bridge is absent, UDP is blocked, or handshake fails.
+            (function installNativeVoiceBypass() {
+                if (window.__landerNativeVoiceInstalled) return;
+                window.__landerNativeVoiceInstalled = true;
+                var STORAGE_KEY = "lander_native_voice_v1";
+                var saved = null;
+                try { saved = localStorage.getItem(STORAGE_KEY); } catch (_) {}
+                window.__landerNativeVoiceEnabled = (saved === null) ? true : (saved === "1");
+                window.__landerNativeVoiceFallback = false;
+                window.__landerNativeVoiceStats = { ready: false, active: false, txPackets: 0, rxPackets: 0, daveReady: false, daveProto: 0, daveEpoch: 0, fallbackReason: "" };
+
+                var getHandler = function () {
+                    try {
+                        return (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.landerOpusTx) || null;
+                    } catch (_) { return null; }
+                };
+
+                window.__landerSetNativeVoiceEnabled = function (on) {
+                    var v = Boolean(on);
+                    window.__landerNativeVoiceEnabled = v;
+                    window.__landerNativeVoiceFallback = false;
+                    try { localStorage.setItem(STORAGE_KEY, v ? "1" : "0"); } catch (_) {}
+                    if (!v) {
+                        var h = getHandler();
+                        if (h) { try { h.postMessage({ op: "nativeStop" }).catch(function () {}); } catch (_) {} }
+                    }
+                    return v;
+                };
+
+                var NativeWS = window.WebSocket;
+                if (typeof NativeWS !== "function") return;
+
+                var activeProxy = null;
+                var pollTimer = null;
+
+                // Build a minimal valid local sink SDP answer so WebView stays green "Voz conectada"
+                // while sending ZERO competing RTP/UDP packets to Discord.
+                function buildSinkAnswerSDP(offerSdp) {
+                    var sep = (offerSdp && offerSdp.indexOf("\r\n") !== -1) ? "\r\n" : "\n";
+                    var lines = String(offerSdp || "").split(sep);
+                    var mid = "0", pt = "120", ufrag = "lander00", pwd = "landernativebypass000000";
+                    for (var i = 0; i < lines.length; i++) {
+                        var l = lines[i];
+                        var mm = l.match(/^a=mid:(\S+)/);
+                        if (mm) mid = mm[1];
+                        var rm = l.match(/^a=rtpmap:(\d+)\s+opus\/48000/i);
+                        if (rm) pt = rm[1];
+                    }
+                    var out = [
+                        "v=0",
+                        "o=- 1 2 IN IP4 127.0.0.1",
+                        "s=-",
+                        "t=0 0",
+                        "a=group:BUNDLE " + mid,
+                        "m=audio 9 UDP/TLS/RTP/SAVPF " + pt,
+                        "c=IN IP4 127.0.0.1",
+                        "a=rtcp:9 IN IP4 127.0.0.1",
+                        "a=ice-ufrag:" + ufrag,
+                        "a=ice-pwd:" + pwd,
+                        "a=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00",
+                        "a=setup:active",
+                        "a=mid:" + mid,
+                        "a=inactive",
+                        "a=rtcp-mux",
+                        "a=rtpmap:" + pt + " opus/48000/2",
+                        "a=fmtp:" + pt + " minptime=10;useinbandfec=1;stereo=1"
+                    ];
+                    return out.join("\r\n") + "\r\n";
+                }
+
+                function createVoiceProxy(url, protocols) {
+                    var self = Object.create(EventTarget.prototype);
+                    self.url = String(url);
+                    self.protocol = "";
+                    self.extensions = "";
+                    self.bufferedAmount = 0;
+                    self.binaryType = "arraybuffer";
+                    self.readyState = 0; // CONNECTING
+                    self.onopen = null;
+                    self.onmessage = null;
+                    self.onerror = null;
+                    self.onclose = null;
+                    self.CONNECTING = 0; self.OPEN = 1; self.CLOSING = 2; self.CLOSED = 3;
+
+                    var listeners = { open: [], message: [], error: [], close: [] };
+                    var _add = self.addEventListener.bind(self);
+                    var _rem = self.removeEventListener.bind(self);
+                    self.addEventListener = function (t, fn, opts) {
+                        if (listeners[t] && typeof fn === "function") listeners[t].push(fn);
+                        else _add(t, fn, opts);
+                    };
+                    self.removeEventListener = function (t, fn, opts) {
+                        if (listeners[t]) {
+                            listeners[t] = listeners[t].filter(function (f) { return f !== fn; });
+                        } else _rem(t, fn, opts);
+                    };
+                    function emit(type, ev) {
+                        try { if (typeof self["on" + type] === "function") self["on" + type](ev); } catch (_) {}
+                        var arr = listeners[type] ? listeners[type].slice() : [];
+                        for (var i = 0; i < arr.length; i++) {
+                            try { arr[i].call(self, ev); } catch (_) {}
+                        }
+                    }
+                    function deliverJSON(obj) {
+                        if (self.readyState !== 1) return;
+                        try {
+                            var raw = (typeof obj === "string") ? obj : JSON.stringify(obj);
+                            emit("message", new MessageEvent("message", { data: raw }));
+                        } catch (_) {}
+                    }
+
+                    var lastOfferSDP = "";
+                    var identified = false;
+                    var closedByUser = false;
+                    var connectWatchdog = null;
+                    var endpointHost = "";
+                    try { endpointHost = new URL(String(url)).host; } catch (_) {}
+
+                    function clearTimers() {
+                        if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
+                        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+                    }
+
+                    function fallbackAndClose(reason) {
+                        clearTimers();
+                        window.__landerNativeVoiceFallback = true;
+                        window.__landerNativeVoiceStats = Object.assign({}, window.__landerNativeVoiceStats, {
+                            ready: false, active: false, fallbackReason: String(reason || "fallback")
+                        });
+                        var h = getHandler();
+                        if (h) { try { h.postMessage({ op: "nativeStop" }).catch(function () {}); } catch (_) {} }
+                        if (self.readyState < 3) {
+                            self.readyState = 3;
+                            emit("close", new CloseEvent("close", { code: 4000, reason: String(reason || "native_fallback"), wasClean: false }));
+                        }
+                        if (activeProxy === self) activeProxy = null;
+                    }
+
+                    function startPolling() {
+                        if (pollTimer) clearInterval(pollTimer);
+                        pollTimer = setInterval(function () {
+                            if (self.readyState !== 1 || activeProxy !== self) {
+                                clearTimers();
+                                return;
+                            }
+                            var h = getHandler();
+                            if (!h) { fallbackAndClose("no_handler"); return; }
+                            try {
+                                h.postMessage({ op: "nativePoll" }).then(function (res) {
+                                    if (!res || !res.ok || self.readyState !== 1) return;
+                                    var parsed = {};
+                                    try { parsed = JSON.parse(res.stats || "{}"); } catch (_) {}
+                                    window.__landerNativeVoiceStats = Object.assign(parsed, {
+                                        ready: Boolean(res.ready),
+                                        active: Boolean(res.active),
+                                        fallbackReason: ""
+                                    });
+                                    var evts = Array.isArray(res.events) ? res.events : [];
+                                    for (var i = 0; i < evts.length; i++) {
+                                        var ev = evts[i];
+                                        if (!ev) continue;
+                                        if (ev.type === "fallback") {
+                                            fallbackAndClose(ev.reason || "native_err");
+                                            return;
+                                        }
+                                        if (ev.type === "status" && ev.state === "connected") {
+                                            if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
+                                            if (lastOfferSDP) {
+                                                deliverJSON({
+                                                    op: 4,
+                                                    d: {
+                                                        mode: "aead_xchacha20_poly1305_rtpsize",
+                                                        sdp: buildSinkAnswerSDP(lastOfferSDP)
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        if (ev.type === "ws_relay" && typeof ev.raw === "string") {
+                                            try {
+                                                var parsedMsg = JSON.parse(ev.raw);
+                                                if (parsedMsg.op === 2) {
+                                                    // Keep WebView's UI happy with Ready state
+                                                    deliverJSON(ev.raw);
+                                                } else if (parsedMsg.op === 5 || parsedMsg.op === 6 || parsedMsg.op === 11 || parsedMsg.op === 13) {
+                                                    deliverJSON(ev.raw);
+                                                }
+                                            } catch (_) {}
+                                        }
+                                    }
+                                }).catch(function () {});
+                            } catch (_) {}
+                        }, 220);
+                    }
+
+                    self.send = function (data) {
+                        if (self.readyState !== 1) return;
+                        if (typeof data !== "string") return;
+                        var msg = null;
+                        try { msg = JSON.parse(data); } catch (_) { return; }
+                        if (!msg || typeof msg.op !== "number") return;
+                        if (msg.op === 0 && msg.d && !identified) {
+                            identified = true;
+                            var h = getHandler();
+                            if (!h) { fallbackAndClose("no_bridge"); return; }
+                            var chId = String(window.__yexVoiceChannelId || msg.d.server_id || "");
+                            try {
+                                h.postMessage({
+                                    op: "nativeStart",
+                                    endpoint: endpointHost,
+                                    serverId: String(msg.d.server_id || ""),
+                                    channelId: chId,
+                                    userId: String(msg.d.user_id || ""),
+                                    sessionId: String(msg.d.session_id || ""),
+                                    token: String(msg.d.token || "")
+                                }).catch(function () { fallbackAndClose("start_failed"); });
+                            } catch (_) { fallbackAndClose("start_exc"); return; }
+                            startPolling();
+                            connectWatchdog = setTimeout(function () {
+                                if (!window.__landerNativeVoiceStats.ready) {
+                                    fallbackAndClose("connect_timeout");
+                                }
+                            }, 7500);
+                        } else if (msg.op === 1 && msg.d) {
+                            lastOfferSDP = String(msg.d.data || "");
+                            if (window.__landerNativeVoiceStats.ready) {
+                                deliverJSON({
+                                    op: 4,
+                                    d: {
+                                        mode: "aead_xchacha20_poly1305_rtpsize",
+                                        sdp: buildSinkAnswerSDP(lastOfferSDP)
+                                    }
+                                });
+                            }
+                        } else if (msg.op === 3) {
+                            // Local Heartbeat Ack so Discord UI keeps green Voice Connected state
+                            deliverJSON({ op: 6, d: (msg.d && msg.d.t) || Date.now() });
+                        }
+                    };
+
+                    self.close = function (code, reason) {
+                        if (self.readyState >= 2) return;
+                        closedByUser = true;
+                        self.readyState = 2;
+                        clearTimers();
+                        window.__landerNativeVoiceStats = Object.assign({}, window.__landerNativeVoiceStats, {
+                            ready: false, active: false
+                        });
+                        var h = getHandler();
+                        if (h) { try { h.postMessage({ op: "nativeStop" }).catch(function () {}); } catch (_) {} }
+                        self.readyState = 3;
+                        if (activeProxy === self) activeProxy = null;
+                        emit("close", new CloseEvent("close", { code: code || 1000, reason: reason || "", wasClean: true }));
+                    };
+
+                    if (activeProxy && activeProxy.readyState < 3) {
+                        try { activeProxy.close(1000, "replaced"); } catch (_) {}
+                    }
+                    activeProxy = self;
+                    window.__yexVoiceWS = self;
+
+                    setTimeout(function () {
+                        if (closedByUser || self.readyState !== 0) return;
+                        self.readyState = 1;
+                        emit("open", new Event("open"));
+                        deliverJSON({ op: 8, d: { heartbeat_interval: 13750 } });
+                    }, 10);
+
+                    return self;
+                }
+
+                // Probe whether the running IPA actually has nativeStart/nativePoll support.
+                var bridgeSupported = false;
+                var hProbe = getHandler();
+                if (hProbe) {
+                    try {
+                        hProbe.postMessage({ op: "nativeStats" }).then(function (r) {
+                            bridgeSupported = Boolean(r && r.ok && typeof r.nativeStats === "string");
+                        }).catch(function () { bridgeSupported = false; });
+                    } catch (_) {}
+                }
+
+                function WrappedVoiceWebSocket(url, protocols) {
+                    var u = String(url || "");
+                    var isVoiceMedia = /^wss:\/\/[^/]*\.discord\.media\b/i.test(u) && /[?&]v=\d+/i.test(u);
+                    if (isVoiceMedia && bridgeSupported && window.__landerNativeVoiceEnabled === true && window.__landerNativeVoiceFallback !== true) {
+                        return createVoiceProxy(url, protocols);
+                    }
+                    return protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
+                }
+                WrappedVoiceWebSocket.prototype = NativeWS.prototype;
+                WrappedVoiceWebSocket.CONNECTING = NativeWS.CONNECTING;
+                WrappedVoiceWebSocket.OPEN = NativeWS.OPEN;
+                WrappedVoiceWebSocket.CLOSING = NativeWS.CLOSING;
+                WrappedVoiceWebSocket.CLOSED = NativeWS.CLOSED;
+                Object.defineProperty(window, "WebSocket", {
+                    configurable: true,
+                    writable: true,
+                    value: WrappedVoiceWebSocket
+                });
+            })();
 
             function registerTrackedPC(pc) {
                 if (!pc || pc.__landerSelfLoopback || pc.__landerTrackedPC) return;

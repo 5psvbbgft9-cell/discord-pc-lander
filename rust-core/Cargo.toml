@@ -1,8 +1,8 @@
 [package]
 name = "discord_core_rs"
-version = "9.0.0"
+version = "10.0.0"
 edition = "2021"
-description = "Native ARM64 Rust engine for Discord PC by lander v9.0 (Equibop iOS Port: arRPC Server, Zoom 1-500%, Krisp DSP, Gateway Zlib/JSON, SuperProperties, Equicord Integrity & Local Cache)"
+description = "Native ARM64 Rust engine for Discord PC by lander (Equibop iOS Port + Native Voice v8 Bypass: libopus 1.5.2 Float32 unclipped TX/RX, aead_xchacha20_poly1305_rtpsize, davey DAVE MLS E2EE)"
 
 [lib]
 name = "discord_core_rs"
@@ -10,6 +10,8 @@ crate-type = ["staticlib"]
 
 [dependencies]
 base64 = "0.22"
+chacha20poly1305 = "0.10"
+davey = "0.2.1"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

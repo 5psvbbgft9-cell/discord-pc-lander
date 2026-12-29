@@ -3,6 +3,7 @@ mod cache;
 mod dsp;
 mod gateway;
 mod opus_tx;
+mod voice_v8;
 mod zoom;
 
 use serde::Serialize;
@@ -236,6 +237,141 @@ pub unsafe extern "C" fn discord_rs_opus_encode_verify_json(
 #[no_mangle]
 pub extern "C" fn discord_rs_opus_stats_json() -> *mut c_char {
     into_c_string(opus_tx::stats_json())
+}
+
+
+#[no_mangle]
+pub extern "C" fn discord_rs_voice_reset(
+    user_id: u64,
+    channel_id: u64,
+    ssrc: u32,
+    dave_proto_ver: u16,
+) -> bool {
+    voice_v8::reset_session(user_id, channel_id, ssrc, dave_proto_ver)
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_voice_stop() {
+    voice_v8::stop_session();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_voice_set_secret_key(
+    key_ptr: *const u8,
+    key_len: usize,
+) -> bool {
+    if key_ptr.is_null() || key_len != 32 {
+        return false;
+    }
+    voice_v8::set_secret_key(slice::from_raw_parts(key_ptr, key_len))
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_voice_set_ssrc_user(ssrc: u32, user_id: u64) {
+    voice_v8::set_ssrc_user(ssrc, user_id);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_voice_clients_connect_json(user_ids_json: *const c_char) {
+    if let Some(s) = from_c_str(user_ids_json) {
+        voice_v8::clients_connect_json(s);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_voice_client_disconnect(user_id: u64) {
+    voice_v8::client_disconnect(user_id);
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_voice_dave_prepare_epoch(
+    epoch: u64,
+    protocol_version: u16,
+) -> *mut c_char {
+    into_c_string(voice_v8::dave_prepare_epoch(epoch, protocol_version))
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_voice_dave_prepare_transition(
+    transition_id: u16,
+    protocol_version: u16,
+) -> *mut c_char {
+    into_c_string(voice_v8::dave_prepare_transition(transition_id, protocol_version))
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_voice_dave_execute_transition(transition_id: u16) -> bool {
+    voice_v8::dave_execute_transition(transition_id)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_voice_dave_handle_binary(
+    data_ptr: *const u8,
+    data_len: usize,
+) -> *mut c_char {
+    if data_ptr.is_null() || data_len == 0 {
+        return into_c_string("[]".to_string());
+    }
+    voice_v8::dave_handle_binary(slice::from_raw_parts(data_ptr, data_len))
+        .pipe_into_c_string()
+}
+
+trait PipeCString {
+    fn pipe_into_c_string(self) -> *mut c_char;
+}
+impl PipeCString for String {
+    fn pipe_into_c_string(self) -> *mut c_char {
+        into_c_string(self)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_voice_encode_tx_packet(
+    pcm_f32_ptr: *const f32,
+    pcm_f32_len: usize,
+    tx_gain: f32,
+    bitrate_bps: i32,
+    out_pkt_ptr: *mut u8,
+    out_pkt_cap: usize,
+    out_peak_db: *mut f32,
+) -> usize {
+    if pcm_f32_ptr.is_null() || out_pkt_ptr.is_null() || pcm_f32_len < voice_v8::INTERLEAVED_LEN {
+        return 0;
+    }
+    let pcm = slice::from_raw_parts(pcm_f32_ptr, pcm_f32_len);
+    match voice_v8::encode_tx_udp_packet(pcm, tx_gain, bitrate_bps) {
+        Some((pkt, peak_db)) => {
+            if pkt.len() > out_pkt_cap {
+                return 0;
+            }
+            std::ptr::copy_nonoverlapping(pkt.as_ptr(), out_pkt_ptr, pkt.len());
+            if !out_peak_db.is_null() {
+                *out_peak_db = peak_db;
+            }
+            pkt.len()
+        }
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_voice_decode_rx_packet(
+    pkt_ptr: *const u8,
+    pkt_len: usize,
+    out_pcm_ptr: *mut f32,
+    out_pcm_cap: usize,
+) -> usize {
+    if pkt_ptr.is_null() || out_pcm_ptr.is_null() || pkt_len == 0 || out_pcm_cap < voice_v8::INTERLEAVED_LEN {
+        return 0;
+    }
+    let pkt = slice::from_raw_parts(pkt_ptr, pkt_len);
+    let out = slice::from_raw_parts_mut(out_pcm_ptr, out_pcm_cap);
+    voice_v8::decode_rx_udp_packet(pkt, out)
+}
+
+#[no_mangle]
+pub extern "C" fn discord_rs_voice_stats_json() -> *mut c_char {
+    into_c_string(voice_v8::stats_json())
 }
 
 #[cfg(test)]

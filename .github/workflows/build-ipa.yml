@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-discord-ipa:
-    name: Compilar DiscordPC-Lander.ipa (v11.3.1 Pro Dual-DC Simultáneo + OTA Dual)
+    name: Compilar DiscordPC-Lander.ipa (v12.0 Native Voice v8 UDP + DAVE MLS E2EE + Float32)
     runs-on: macos-26-intel
 
     steps:
@@ -128,15 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="Descarga directa de DiscordPC-Lander.ipa (v11.3.1 Pro Dual-DC Zero-Lag + Audio Multi Fix — 1) Fix audio en DC 2 Multi: eliminado secuestro de navigator.audioSession.type=playback que cortaba el microfono de DC 1, UA Safari 18.4 nativo con tracking de <audio> remotos desacoplados y auto-recuperacion en 180ms; 2) Fix lag severo en ambos Discords: eliminados selector universal *, content-visibility thrashing y escaneos querySelectorAll, y colapso GPU transform 5% sin reflow al volver a DC 1; 3) Mute remoto DC 1 conectado directamente a los streams WebRTC reales; tamaño: ${IPA_SIZE})."
+          RELEASE_NOTES="DiscordPC-Lander.ipa v12.0 Native Voice v8 Bypass — 1) Motor nativo Rust+Swift UDP/RTP/AEAD (aead_xchacha20_poly1305_rtpsize) + libopus 1.5.2 Float32 sin recorte (hasta +30.1 dBFS, fuera del limite 0.0 dBFS de WKWebView); 2) DAVE MLS E2EE nativo en Rust (davey 0.2.1, opcodes 21-31); 3) Fallback automatico a DAVE-safe WebKit si UDP falla; tamaño: ${IPA_SIZE}."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v11.3.1 Pro (Dual-DC Simultáneo · DC 1 Optimizado + DC 2 Multi Limpio Sin Cortes)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v12.0 Native Voice v8 Bypass (UDP + DAVE E2EE + Float32 >0 dBFS)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v11.3.1 Pro (Dual-DC Simultáneo · DC 1 Optimizado + DC 2 Multi Limpio Sin Cortes)" \
+              --title "Discord PC by lander v12.0 Native Voice v8 Bypass (UDP + DAVE E2EE + Float32 >0 dBFS)" \
               --notes "$RELEASE_NOTES"
           fi
 

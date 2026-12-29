@@ -88,6 +88,58 @@ char *discord_rs_opus_encode_verify_json(
 /// Returns native Shakaz libopus TX telemetry JSON (caller frees via discord_rs_free_string).
 char *discord_rs_opus_stats_json(void);
 
+
+/// Resets the native Voice Gateway v8 + DAVE MLS E2EE bypass engine.
+bool discord_rs_voice_reset(uint64_t user_id, uint64_t channel_id, uint32_t ssrc, uint16_t dave_proto_ver);
+
+/// Stops and resets the native Voice v8 bypass engine.
+void discord_rs_voice_stop(void);
+
+/// Sets the 32-byte aead_xchacha20_poly1305_rtpsize transport secret key.
+bool discord_rs_voice_set_secret_key(const uint8_t *key_ptr, size_t key_len);
+
+/// Maps an incoming RTP SSRC to a Discord user snowflake for DAVE decrypt.
+void discord_rs_voice_set_ssrc_user(uint32_t ssrc, uint64_t user_id);
+
+/// Registers connected user IDs (JSON array of strings/ints) for DAVE MLS verification.
+void discord_rs_voice_clients_connect_json(const char *user_ids_json);
+
+/// Removes a disconnected user ID from the DAVE MLS roster.
+void discord_rs_voice_client_disconnect(uint64_t user_id);
+
+/// Handles DAVE opcode 24 (prepare_epoch). Returns JSON action array (caller frees).
+char *discord_rs_voice_dave_prepare_epoch(uint64_t epoch, uint16_t protocol_version);
+
+/// Handles DAVE opcode 21 (prepare_transition). Returns JSON action array (caller frees).
+char *discord_rs_voice_dave_prepare_transition(uint16_t transition_id, uint16_t protocol_version);
+
+/// Handles DAVE opcode 22 (execute_transition).
+bool discord_rs_voice_dave_execute_transition(uint16_t transition_id);
+
+/// Handles DAVE binary server→client frames (opcodes 25, 27, 29, 30). Returns JSON action array (caller frees).
+char *discord_rs_voice_dave_handle_binary(const uint8_t *data_ptr, size_t data_len);
+
+/// Encodes one 20ms stereo 48kHz unclipped Float32 frame (1920 floats) through libopus 1.5.2,
+/// DAVE MLS E2EE (when ready), RTP v2, and aead_xchacha20_poly1305_rtpsize. Returns packet bytes written.
+size_t discord_rs_voice_encode_tx_packet(
+    const float *pcm_f32_ptr,
+    size_t pcm_f32_len,
+    float tx_gain,
+    int32_t bitrate_bps,
+    uint8_t *out_pkt_ptr,
+    size_t out_pkt_cap,
+    float *out_peak_db);
+
+/// Decrypts an incoming UDP audio packet (AEAD + DAVE) and decodes to interleaved 48kHz stereo Float32 PCM.
+size_t discord_rs_voice_decode_rx_packet(
+    const uint8_t *pkt_ptr,
+    size_t pkt_len,
+    float *out_pcm_ptr,
+    size_t out_pcm_cap);
+
+/// Returns native Voice v8 bypass telemetry JSON (caller frees).
+char *discord_rs_voice_stats_json(void);
+
 #ifdef __cplusplus
 }
 #endif

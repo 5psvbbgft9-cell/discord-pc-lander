@@ -1568,6 +1568,7 @@ struct DesktopWebView: UIViewRepresentable {
         uiView.webView.navigationDelegate = nil
         uiView.webView.uiDelegate = nil
         DiscordNativeAudioStreamer.shared.stopAll()
+        DiscordNativeVoiceEngine.shared.stop()
         DiscordVoiceModule.shared.onNativeMicPCMChunk = nil
         DiscordVoiceModule.shared.onNativeMicFailed = nil
         DiscordVoiceModule.shared.onBluetoothStateChanged = nil
@@ -2021,7 +2022,40 @@ struct DesktopWebView: UIViewRepresentable {
                     replyHandler(["ok": ok, "bitrate": Int(br)], nil)
                 case "stats":
                     let js = DiscordRustBridge.shared.shakazOpusStatsJSON()
-                    replyHandler(["ok": true, "stats": js], nil)
+                    let njs = DiscordNativeVoiceEngine.shared.statsJSON()
+                    replyHandler([
+                        "ok": true,
+                        "stats": js,
+                        "nativeStats": njs,
+                        "nativeReady": DiscordNativeVoiceEngine.shared.isTransportReady
+                    ], nil)
+                case "nativeStart":
+                    let ep = (body["endpoint"] as? String) ?? ""
+                    let sid = (body["serverId"] as? String) ?? ""
+                    let cid = (body["channelId"] as? String) ?? sid
+                    let uid = (body["userId"] as? String) ?? ""
+                    let sess = (body["sessionId"] as? String) ?? ""
+                    let tok = (body["token"] as? String) ?? ""
+                    DiscordNativeVoiceEngine.shared.start(
+                        endpoint: ep,
+                        serverId: sid,
+                        channelId: cid,
+                        userId: uid,
+                        sessionId: sess,
+                        token: tok
+                    )
+                    replyHandler(["ok": true], nil)
+                case "nativeStop":
+                    DiscordNativeVoiceEngine.shared.stop()
+                    replyHandler(["ok": true], nil)
+                case "nativePoll":
+                    replyHandler([
+                        "ok": true,
+                        "events": DiscordNativeVoiceEngine.shared.drainPendingEvents(),
+                        "ready": DiscordNativeVoiceEngine.shared.isTransportReady,
+                        "active": DiscordNativeVoiceEngine.shared.isActive,
+                        "stats": DiscordNativeVoiceEngine.shared.statsJSON()
+                    ], nil)
                 default:
                     guard let pcmB64 = body["pcm"] as? String, !pcmB64.isEmpty else {
                         replyHandler(["ok": false], nil)
@@ -2029,14 +2063,24 @@ struct DesktopWebView: UIViewRepresentable {
                     }
                     let gain = (body["gain"] as? NSNumber)?.floatValue ?? 1.0
                     let wantLoopback = (body["loopback"] as? NSNumber)?.boolValue ?? false
+                    let nativeReady = DiscordNativeVoiceEngine.shared.isTransportReady
+                    if nativeReady {
+                        DiscordNativeVoiceEngine.shared.sendTxPCMBase64(
+                            pcmB64,
+                            txGain: gain,
+                            bitrateBps: br
+                        )
+                    }
                     DiscordRustBridge.shared.encodeShakazOpusFrameAsync(
                         pcmBase64: pcmB64,
                         txGain: gain,
                         bitrateBps: br,
                         wantLoopbackPCM: wantLoopback
                     ) { payload in
+                        var out = payload
+                        out["nativeTx"] = nativeReady
                         DispatchQueue.main.async {
-                            replyHandler(payload, nil)
+                            replyHandler(out, nil)
                         }
                     }
                 }
