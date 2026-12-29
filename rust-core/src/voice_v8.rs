@@ -12,7 +12,7 @@ use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use davey::{DaveSession, MediaType, ProposalsOperationType, SessionStatus, DAVE_PROTOCOL_VERSION};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_int;
 use std::num::NonZeroU16;
 use std::sync::{Mutex, OnceLock};
@@ -133,6 +133,25 @@ fn create_rx_decoder() -> Option<DecoderWrap> {
     Some(DecoderWrap { ptr })
 }
 
+const MAX_RX_JITTER_FRAMES: usize = 8; // 160 ms cap per SSRC
+const RX_PREBUFFER_FRAMES: usize = 2; // 40 ms jitter cushion per SSRC
+
+struct SsrcRxQueue {
+    frames: VecDeque<Vec<f32>>,
+    cursor: usize, // sample-frame offset (0..FRAME_SAMPLES) in front frame
+    primed: bool,
+}
+
+impl Default for SsrcRxQueue {
+    fn default() -> Self {
+        Self {
+            frames: VecDeque::with_capacity(MAX_RX_JITTER_FRAMES),
+            cursor: 0,
+            primed: false,
+        }
+    }
+}
+
 struct VoiceV8State {
     active: bool,
     user_id: u64,
@@ -143,6 +162,7 @@ struct VoiceV8State {
     cipher: Option<XChaCha20Poly1305>,
     tx_enc: Option<EncoderWrap>,
     rx_decs: HashMap<u32, DecoderWrap>,
+    rx_queues: HashMap<u32, SsrcRxQueue>,
     ssrc_to_user: HashMap<u32, u64>,
     connected_users: HashSet<u64>,
     tx_seq: u16,
@@ -175,6 +195,7 @@ impl Default for VoiceV8State {
             cipher: None,
             tx_enc: None,
             rx_decs: HashMap::new(),
+            rx_queues: HashMap::new(),
             ssrc_to_user: HashMap::new(),
             connected_users: HashSet::new(),
             tx_seq: 0,
@@ -216,10 +237,16 @@ fn new_dave_session(proto_ver: u16, user_id: u64, channel_id: u64) -> Option<Dav
 
 pub fn reset_session(user_id: u64, channel_id: u64, ssrc: u32, dave_proto_ver: u16) -> bool {
     let mut st = state_lock();
-    let prev_users = if st.channel_id == channel_id {
+    let same_chan = st.channel_id != 0 && st.channel_id == channel_id;
+    let prev_users = if same_chan {
         st.connected_users.clone()
     } else {
         HashSet::new()
+    };
+    let prev_ssrc_map = if same_chan {
+        st.ssrc_to_user.clone()
+    } else {
+        HashMap::new()
     };
     *st = VoiceV8State::default();
     st.active = user_id != 0 && channel_id != 0 && ssrc != 0;
@@ -228,6 +255,7 @@ pub fn reset_session(user_id: u64, channel_id: u64, ssrc: u32, dave_proto_ver: u
     st.ssrc = ssrc;
     st.dave_proto = dave_proto_ver;
     st.connected_users = prev_users;
+    st.ssrc_to_user = prev_ssrc_map;
     if user_id != 0 {
         st.connected_users.insert(user_id);
     }
@@ -238,6 +266,52 @@ pub fn reset_session(user_id: u64, channel_id: u64, ssrc: u32, dave_proto_ver: u
         }
     }
     st.tx_enc = create_tx_encoder(510_000);
+    st.active && st.tx_enc.is_some()
+}
+
+/// Non-destructive Session Description (op:4) configuration: sets transport AEAD key and updates
+/// `dave_proto` WITHOUT wiping `connected_users`, `ssrc_to_user`, or an already-initialized `dave_session`.
+pub fn configure_session(
+    user_id: u64,
+    channel_id: u64,
+    ssrc: u32,
+    dave_proto_ver: u16,
+    key: &[u8],
+) -> bool {
+    if key.len() != 32 {
+        return false;
+    }
+    let Ok(cipher) = XChaCha20Poly1305::new_from_slice(key) else {
+        return false;
+    };
+    let mut st = state_lock();
+    if !st.active || st.channel_id != channel_id || st.ssrc != ssrc || st.user_id != user_id {
+        let prev_users = st.connected_users.clone();
+        let prev_ssrc = st.ssrc_to_user.clone();
+        *st = VoiceV8State::default();
+        st.active = user_id != 0 && channel_id != 0 && ssrc != 0;
+        st.user_id = user_id;
+        st.channel_id = channel_id;
+        st.ssrc = ssrc;
+        st.connected_users = prev_users;
+        st.ssrc_to_user = prev_ssrc;
+        if user_id != 0 {
+            st.connected_users.insert(user_id);
+        }
+    }
+    st.cipher = Some(cipher);
+    st.dave_proto = dave_proto_ver;
+    if dave_proto_ver == 0 {
+        st.dave_session = None;
+    } else if st.dave_session.is_none() {
+        match new_dave_session(dave_proto_ver, st.user_id, st.channel_id) {
+            Some(sess) => st.dave_session = Some(sess),
+            None => st.last_error = "dave_init_failed".to_string(),
+        }
+    }
+    if st.tx_enc.is_none() {
+        st.tx_enc = create_tx_encoder(510_000);
+    }
     st.active && st.tx_enc.is_some()
 }
 
@@ -294,7 +368,16 @@ pub fn client_disconnect(user_id: u64) {
     }
     let mut st = state_lock();
     st.connected_users.remove(&user_id);
+    let dead_ssrcs: Vec<u32> = st
+        .ssrc_to_user
+        .iter()
+        .filter_map(|(&ssrc, &u)| if u == user_id { Some(ssrc) } else { None })
+        .collect();
     st.ssrc_to_user.retain(|_, &mut u| u != user_id);
+    for ssrc in dead_ssrcs {
+        st.rx_queues.remove(&ssrc);
+        st.rx_decs.remove(&ssrc);
+    }
 }
 
 fn emit_dave_bin_action(op: u8, payload: &[u8]) -> Value {
@@ -436,8 +519,17 @@ pub fn dave_handle_binary(frame: &[u8]) -> String {
                 } else {
                     ProposalsOperationType::APPEND
                 };
+                let prop_bytes = &payload[1..];
+                let mut err_msg: Option<String> = None;
                 if let Some(sess) = st.dave_session.as_mut() {
-                    match sess.process_proposals(op_type, &payload[1..], expected_opt) {
+                    let res = match sess.process_proposals(op_type, prop_bytes, expected_opt) {
+                        Ok(v) => Ok(v),
+                        Err(_) if expected_opt.is_some() => {
+                            sess.process_proposals(op_type, prop_bytes, None)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match res {
                         Ok(Some(cw)) => {
                             let mut out = Vec::with_capacity(
                                 cw.commit.len() + cw.welcome.as_ref().map(|w| w.len()).unwrap_or(0),
@@ -449,8 +541,11 @@ pub fn dave_handle_binary(frame: &[u8]) -> String {
                             actions.push(emit_dave_bin_action(28, &out));
                         }
                         Ok(None) => {}
-                        Err(e) => st.last_error = format!("prop_err:{e}"),
+                        Err(e) => err_msg = Some(format!("prop_err:{e}")),
                     }
+                }
+                if let Some(em) = err_msg {
+                    st.last_error = em;
                 }
             }
         }
@@ -469,7 +564,10 @@ pub fn dave_handle_binary(frame: &[u8]) -> String {
                         Ok(joined) => {
                             if joined {
                                 let _ = sess.prepare_transition(transition_id, proto);
-                                if transition_id != 0 {
+                                if transition_id == 0 {
+                                    // Per Discord DAVE spec, transition_id 0 executes immediately with no op:22.
+                                    let _ = sess.execute_transition(0);
+                                } else {
                                     actions.push(emit_dave_ready_action(transition_id));
                                 }
                             }
@@ -506,10 +604,18 @@ pub fn dave_handle_binary(frame: &[u8]) -> String {
                 let mut recover = false;
                 let mut err_msg: Option<String> = None;
                 if let Some(sess) = st.dave_session.as_mut() {
-                    match sess.process_welcome(welcome, expected_opt) {
+                    let res = match sess.process_welcome(welcome, expected_opt) {
+                        Ok(()) => Ok(()),
+                        Err(_) if expected_opt.is_some() => sess.process_welcome(welcome, None),
+                        Err(e) => Err(e),
+                    };
+                    match res {
                         Ok(()) => {
                             let _ = sess.prepare_transition(transition_id, proto);
-                            if transition_id != 0 {
+                            if transition_id == 0 {
+                                // Per Discord DAVE spec, transition_id 0 executes immediately with no op:22.
+                                let _ = sess.execute_transition(0);
+                            } else {
                                 actions.push(emit_dave_ready_action(transition_id));
                             }
                         }
@@ -744,19 +850,53 @@ pub fn encode_tx_udp_packet(
     Some((pkt, peak_db))
 }
 
-/// Decrypts an incoming UDP audio packet (AEAD + optional DAVE) and decodes to interleaved
-/// 48 kHz stereo Float32 PCM (`1920` floats).
-pub fn decode_rx_udp_packet(packet: &[u8], out_pcm: &mut [f32]) -> usize {
-    if out_pcm.len() < INTERLEAVED_LEN {
-        return 0;
-    }
+/// Encodes one standard Discord Opus DTX silence frame (`[0xF8, 0xFF, 0xFE]`) wrapped in DAVE + RTP + AEAD.
+/// Sending 5 of these when stopping speech or muting cleanly closes the SFU speaking state with zero pop.
+pub fn encode_silence_tx_packet() -> Option<Vec<u8>> {
+    const OPUS_SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
     let mut st = state_lock();
-    if !st.active {
-        return 0;
+    if !st.active || st.cipher.is_none() {
+        return None;
+    }
+    let media_payload = if let Some(sess) = st.dave_session.as_mut() {
+        if sess.can_encrypt() {
+            match sess.encrypt_opus(&OPUS_SILENCE) {
+                Ok(enc) => {
+                    st.dave_tx_encrypted = st.dave_tx_encrypted.saturating_add(1);
+                    enc.into_owned()
+                }
+                Err(_) => OPUS_SILENCE.to_vec(),
+            }
+        } else {
+            OPUS_SILENCE.to_vec()
+        }
+    } else {
+        OPUS_SILENCE.to_vec()
+    };
+
+    let seq = st.tx_seq;
+    let ts = st.tx_ts;
+    let ssrc = st.ssrc;
+    let nonce_counter = st.tx_nonce;
+    let pkt = {
+        let cipher = st.cipher.as_ref()?;
+        encrypt_rtp_xchacha_rtpsize(cipher, seq, ts, ssrc, nonce_counter, &media_payload)?
+    };
+    st.tx_seq = st.tx_seq.wrapping_add(1);
+    st.tx_ts = st.tx_ts.wrapping_add(FRAME_SAMPLES as u32);
+    st.tx_nonce = st.tx_nonce.wrapping_add(1);
+    st.tx_packets = st.tx_packets.saturating_add(1);
+    st.last_tx_peak_db = -80.0;
+    Some(pkt)
+}
+
+fn decode_rx_locked(st: &mut VoiceV8State, packet: &[u8], out_pcm: &mut [f32]) -> Option<(u32, usize)> {
+    if !st.active || out_pcm.len() < INTERLEAVED_LEN {
+        return None;
     }
     let Some((ssrc, payload)) = st.cipher.as_ref().and_then(|c| decrypt_rtp_xchacha_rtpsize(c, packet)) else {
         st.rx_decrypt_err = st.rx_decrypt_err.saturating_add(1);
-        return 0;
+        return None;
     };
     st.rx_decrypt_ok = st.rx_decrypt_ok.saturating_add(1);
     st.rx_packets = st.rx_packets.saturating_add(1);
@@ -793,25 +933,22 @@ pub fn decode_rx_udp_packet(packet: &[u8], out_pcm: &mut [f32]) -> usize {
     }
     if rx_dave_fail {
         st.dave_rx_err = st.dave_rx_err.saturating_add(1);
-        return 0;
+        return None;
     }
-
     if opus_bytes.is_empty() {
-        return 0;
+        return None;
     }
 
     if !st.rx_decs.contains_key(&ssrc) {
         if let Some(dec) = create_rx_decoder() {
             st.rx_decs.insert(ssrc, dec);
         } else {
-            return 0;
+            return None;
         }
     }
 
     let decoded_samples = {
-        let Some(dec) = st.rx_decs.get(&ssrc) else {
-            return 0;
-        };
+        let dec = st.rx_decs.get(&ssrc)?;
         unsafe {
             opus_decode_float(
                 dec.ptr,
@@ -824,7 +961,7 @@ pub fn decode_rx_udp_packet(packet: &[u8], out_pcm: &mut [f32]) -> usize {
         }
     };
     if decoded_samples <= 0 {
-        return 0;
+        return None;
     }
     let total_floats = (decoded_samples as usize).min(FRAME_SAMPLES) * CHANNELS;
     let mut peak: f32 = 0.0;
@@ -838,7 +975,130 @@ pub fn decode_rx_udp_packet(packet: &[u8], out_pcm: &mut [f32]) -> usize {
         }
     }
     st.last_rx_peak_db = if peak > 1e-6 { 20.0 * peak.log10() } else { -80.0 };
+    Some((ssrc, total_floats))
+}
+
+/// Decrypts an incoming UDP audio packet (AEAD + optional DAVE) and decodes to interleaved
+/// 48 kHz stereo Float32 PCM (`1920` floats).
+pub fn decode_rx_udp_packet(packet: &[u8], out_pcm: &mut [f32]) -> usize {
+    let mut st = state_lock();
+    decode_rx_locked(&mut st, packet, out_pcm)
+        .map(|(_, n)| n)
+        .unwrap_or(0)
+}
+
+/// Decrypts + decodes an incoming UDP packet and enqueues it into that speaker's dedicated
+/// per-SSRC jitter buffer so multiple simultaneous speakers sum cleanly with ZERO interleaving.
+pub fn ingest_rx_udp_packet(packet: &[u8]) -> usize {
+    let mut frame = vec![0.0_f32; INTERLEAVED_LEN];
+    let mut st = state_lock();
+    let Some((ssrc, total_floats)) = decode_rx_locked(&mut st, packet, &mut frame) else {
+        return 0;
+    };
+    frame.truncate(total_floats);
+    let q = st.rx_queues.entry(ssrc).or_default();
+    if q.frames.len() >= MAX_RX_JITTER_FRAMES {
+        q.frames.pop_front();
+        q.cursor = 0;
+    }
+    q.frames.push_back(frame);
+    if !q.primed && q.frames.len() >= RX_PREBUFFER_FRAMES {
+        q.primed = true;
+    }
     total_floats
+}
+
+#[inline]
+fn soft_clamp_headphone(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    const KNEE: f32 = 0.94;
+    const CEIL: f32 = 0.992;
+    const HEAD: f32 = CEIL - KNEE;
+    if ax <= KNEE {
+        x
+    } else {
+        let y = KNEE + HEAD * ((ax - KNEE) / HEAD).tanh();
+        if x < 0.0 {
+            -y.min(CEIL)
+        } else {
+            y.min(CEIL)
+        }
+    }
+}
+
+/// Simultaneously mixes all active remote SSRCs into non-interleaved stereo `out_l`/`out_r`
+/// buffers for CoreAudio `AVAudioSourceNode`. Safe for 2..30+ simultaneous loud speakers.
+pub fn mix_rx_output(out_l: &mut [f32], out_r: &mut [f32], gain: f32, deafened: bool) -> usize {
+    let frames = out_l.len().min(out_r.len());
+    for i in 0..frames {
+        out_l[i] = 0.0;
+        out_r[i] = 0.0;
+    }
+    if frames == 0 {
+        return 0;
+    }
+    let eff_gain = if deafened || !gain.is_finite() {
+        0.0
+    } else {
+        gain.clamp(0.0, 3.0)
+    };
+
+    let mut st = state_lock();
+    if !st.active {
+        return frames;
+    }
+
+    let mut any_mixed = false;
+    for q in st.rx_queues.values_mut() {
+        if !q.primed {
+            if q.frames.len() >= RX_PREBUFFER_FRAMES {
+                q.primed = true;
+            } else {
+                continue;
+            }
+        }
+        let mut written = 0usize;
+        while written < frames {
+            let Some(front) = q.frames.front() else {
+                q.primed = false;
+                q.cursor = 0;
+                break;
+            };
+            let front_frames = front.len() / CHANNELS;
+            if q.cursor >= front_frames {
+                q.frames.pop_front();
+                q.cursor = 0;
+                continue;
+            }
+            let avail = front_frames - q.cursor;
+            let take = avail.min(frames - written);
+            if eff_gain > 0.0 {
+                for k in 0..take {
+                    let base = (q.cursor + k) * CHANNELS;
+                    out_l[written + k] += front[base];
+                    out_r[written + k] += front[base + 1];
+                }
+                any_mixed = true;
+            }
+            q.cursor += take;
+            written += take;
+            if q.cursor >= front_frames {
+                q.frames.pop_front();
+                q.cursor = 0;
+            }
+        }
+    }
+
+    if any_mixed {
+        for i in 0..frames {
+            out_l[i] = soft_clamp_headphone(out_l[i] * eff_gain);
+            out_r[i] = soft_clamp_headphone(out_r[i] * eff_gain);
+        }
+    }
+    frames
 }
 
 pub fn stats_json() -> String {
@@ -851,6 +1111,7 @@ pub fn stats_json() -> String {
         .and_then(|s| s.epoch())
         .map(|e| e.as_u64())
         .unwrap_or(0);
+    let active_rx_ssrcs = st.rx_queues.values().filter(|q| !q.frames.is_empty()).count();
     json!({
         "active": st.active,
         "hasKey": st.cipher.is_some(),
@@ -871,6 +1132,7 @@ pub fn stats_json() -> String {
         "rxPeakDb": (st.last_rx_peak_db * 10.0).round() / 10.0,
         "ssrcCount": st.ssrc_to_user.len(),
         "userCount": st.connected_users.len(),
+        "activeRxSsrcs": active_rx_ssrcs,
         "lastError": st.last_error
     })
     .to_string()
@@ -946,11 +1208,71 @@ mod tests {
                 }
             }
         }
+        // Silence packet roundtrip
+        let sil_pkt = encode_silence_tx_packet().expect("silence pkt");
+        let sil_n = decode_rx_udp_packet(&sil_pkt, &mut out_pcm);
+        assert_eq!(sil_n, INTERLEAVED_LEN);
+
         stop_session();
         assert!(
             max_rx_peak > 7.5,
             "Expected unclipped >+17.5 dBFS decoded over encrypted UDP RTP, got peak={max_rx_peak}"
         );
+    }
+
+    #[test]
+    fn configure_session_preserves_users_and_multi_ssrc_mixes_simultaneously() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(reset_session(100001, 200002, 0x01020304, 1));
+        clients_connect_json(r#"["300003","400004"]"#);
+        set_ssrc_user(0xAAAABBBB, 300003);
+        let key = [0x77u8; 32];
+        assert!(configure_session(100001, 200002, 0x01020304, 0, &key));
+        let st = stats_json();
+        assert!(st.contains("\"userCount\":3"), "expected 3 users preserved, got {st}");
+        assert!(st.contains("\"ssrcCount\":1"), "expected ssrc map preserved, got {st}");
+
+        // Inject 2 frames each from two different SSRCs and verify simultaneous summing mix
+        let cipher = XChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let enc = create_tx_encoder(128_000).expect("enc");
+        let mut opus_buf = vec![0u8; MAX_OPUS_BYTES];
+        let mut tone_a = vec![0.0_f32; INTERLEAVED_LEN];
+        let mut tone_b = vec![0.0_f32; INTERLEAVED_LEN];
+        for i in 0..FRAME_SAMPLES {
+            let t = (i as f32) / 48_000.0;
+            let a = (2.0 * std::f32::consts::PI * 300.0 * t).sin() * 0.25;
+            let b = (2.0 * std::f32::consts::PI * 600.0 * t).sin() * 0.25;
+            tone_a[i * 2] = a;
+            tone_a[i * 2 + 1] = 0.0;
+            tone_b[i * 2] = 0.0;
+            tone_b[i * 2 + 1] = b;
+        }
+        let na = unsafe { opus_encode_float(enc.ptr, tone_a.as_ptr(), FRAME_SAMPLES as c_int, opus_buf.as_mut_ptr(), opus_buf.len() as i32) } as usize;
+        let opus_a = opus_buf[..na].to_vec();
+        let nb = unsafe { opus_encode_float(enc.ptr, tone_b.as_ptr(), FRAME_SAMPLES as c_int, opus_buf.as_mut_ptr(), opus_buf.len() as i32) } as usize;
+        let opus_b = opus_buf[..nb].to_vec();
+
+        for idx in 0..3u16 {
+            let pa = encrypt_rtp_xchacha_rtpsize(&cipher, idx, (idx as u32) * 960, 0x1111, 100 + idx as u32, &opus_a).unwrap();
+            let pb = encrypt_rtp_xchacha_rtpsize(&cipher, idx, (idx as u32) * 960, 0x2222, 200 + idx as u32, &opus_b).unwrap();
+            assert_eq!(ingest_rx_udp_packet(&pa), INTERLEAVED_LEN);
+            assert_eq!(ingest_rx_udp_packet(&pb), INTERLEAVED_LEN);
+        }
+
+        let mut out_l = vec![0.0_f32; FRAME_SAMPLES];
+        let mut out_r = vec![0.0_f32; FRAME_SAMPLES];
+        let mixed = mix_rx_output(&mut out_l, &mut out_r, 1.0, false);
+        assert_eq!(mixed, FRAME_SAMPLES);
+        let max_l = out_l.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+        let max_r = out_r.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+        assert!(max_l > 0.05 && max_r > 0.05, "Expected both SSRC L and R summed simultaneously, got L={max_l}, R={max_r}");
+
+        // Deafened must output pure silence
+        let mut dl = vec![1.0_f32; 256];
+        let mut dr = vec![1.0_f32; 256];
+        mix_rx_output(&mut dl, &mut dr, 1.0, true);
+        assert!(dl.iter().all(|&v| v == 0.0) && dr.iter().all(|&v| v == 0.0));
+        stop_session();
     }
 
     #[test]

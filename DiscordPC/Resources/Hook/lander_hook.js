@@ -1224,9 +1224,9 @@ _ensureMasterDest:function(ctx){
   bus.connect(anchor);
   anchor.connect(ctx.destination);
   bus.connect(probe);
-  // v10.27 SHAKAZ NATIVE ARM64 LIBOPUS FLOAT32 (>0 dBFS) TX TAP (CSP Blob-URL First + Auto-Retry)
+  // v12.1 SHAKAZ NATIVE ARM64 LIBOPUS FLOAT32 (>0 dBFS) 50Hz UDP TX TAP (CSP Blob-URL + ScriptProcessor Fallback)
   try{
-    var _hasNativeOpus = !window.__landerHookUIMode && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.landerOpusTx && ctx.audioWorklet;
+    var _hasNativeOpus = !window.__landerHookUIMode && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.landerOpusTx;
     if(_hasNativeOpus){
       if(!window.__landerShakazTapStats){
         window.__landerShakazTapStats = { loaded: false, encoded: 0, peakF32: 0, peakDb: -80, lastErr: '' };
@@ -1235,12 +1235,6 @@ _ensureMasterDest:function(ctx){
       var _attachShakaz = function(){
         if(_shSelf._shakazTapAttached || _shSelf._shakazTapLoading) return;
         _shSelf._shakazTapLoading = true;
-        var _shSrc = '(' + WK_SHAKAZ_TAP.toString() + ')();';
-        var _shBlobUrl = '';
-        try{
-          _shBlobUrl = URL.createObjectURL(new Blob([_shSrc], { type: 'application/javascript' }));
-        }catch(_){}
-        var _shDataUrl = 'data:application/javascript;base64,' + btoa(unescape(encodeURIComponent(_shSrc)));
         var _u8ToB64 = function(u8){
           var ch = '', i = 0, n = u8.length;
           for(; i < n; i += 3072){
@@ -1254,8 +1248,150 @@ _ensureMasterDest:function(ctx){
           for(var j = 0; j < len; j++) u8[j] = bin.charCodeAt(j);
           return u8;
         };
-        // Discord CSP allows `blob:` in script-src/child-src while blocking `data:`.
-        // Always load via Blob URL first, falling back to data: URL only if needed.
+        var inFlight = 0;
+        var activeFrameDiv = 0;
+        var nativeQuietStreak = 99;
+        var h = window.webkit.messageHandlers.landerOpusTx;
+        var initBr = Math.max(64000, Math.min(510000, Number(P && P.bitrate) || 510000));
+        try{ h.postMessage({ op: 'init', bitrate: initBr }); }catch(_){}
+        if(typeof window.__landerSetShakazOpusActive === 'function'){
+          window.__landerSetShakazOpusActive(true);
+        }
+        var _handleF32Frame = function(f32){
+          if(!f32 || f32.length !== 1920) return;
+          // Compute true unclipped Float32 peak of EVERY 20ms stereo frame locally (zero IPC cost!)
+          var pk = 0;
+          for(var k = 0; k < 1920; k += 2){
+            var aL = f32[k]; if(aL < 0) aL = -aL; if(aL > pk) pk = aL;
+            var aR = f32[k + 1]; if(aR < 0) aR = -aR; if(aR > pk) pk = aR;
+          }
+          var inDb = pk > 0.00001 ? Math.max(-80, Math.min(30.1, 20 * Math.log10(pk))) : -80;
+          window.__landerShakazTapStats.peakF32 = pk;
+          window.__landerShakazTapStats.peakDb = inDb;
+
+          var isNativeTx = Boolean(window.__landerNativeVoiceStats && window.__landerNativeVoiceStats.ready);
+          if(isNativeTx){
+            // v12.1 FULL 50Hz REALTIME UNCLIPPED FLOAT32 TX (even in background / DC #2!)
+            if(window.__landerVoiceSelfMute){
+              nativeQuietStreak = 99;
+              return;
+            }
+            if(pk >= 0.0005){
+              nativeQuietStreak = 0;
+            }else{
+              nativeQuietStreak++;
+              // Send 14 trailing quiet frames (~280ms) so native engine emits its 5-frame Opus DTX silence tail + op:5 speaking=0
+              if(nativeQuietStreak > 14) return;
+            }
+            if(inFlight >= 3) return;
+          }else{
+            // Fallback WebKit mode: ultra-lean ~3 Hz metering probe, 0 Hz while silent or hidden
+            if(pk < 0.0005 || document.hidden){
+              activeFrameDiv = 0;
+              return;
+            }
+            activeFrameDiv++;
+            if(activeFrameDiv > 1 && (activeFrameDiv % 16) !== 0) return;
+            if(inFlight >= 1) return;
+            if(!window.__landerShakazOpusInjector) return;
+          }
+
+          inFlight++;
+          try{
+            var curBr = Math.max(64000, Math.min(510000, Number(P && P.bitrate) || 510000));
+            var bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+            var b64 = _u8ToB64(bytes);
+            var prom = h.postMessage({ op: 'encode', pcm: b64, gain: 1.0, bitrate: curBr, loopback: false });
+            if(prom && typeof prom.then === 'function'){
+              prom.then(function(res){
+                inFlight = Math.max(0, inFlight - 1);
+                if(res && res.ok){
+                  window.__landerShakazTapStats.encoded++;
+                  var rawDec = (typeof res.decPeakDb === 'number' && isFinite(res.decPeakDb))
+                    ? res.decPeakDb
+                    : ((typeof res.peakDb === 'number' && isFinite(res.peakDb)) ? res.peakDb : -80);
+                  var nowMs = Date.now();
+                  window.__landerShakazTapStats.decPeakDb = rawDec;
+                  window.__landerShakazTapStats.lastDecAt = nowMs;
+                  if(typeof window.__landerShakazTapStats.decHoldDb !== 'number' || rawDec >= window.__landerShakazTapStats.decHoldDb || (nowMs - (window.__landerShakazTapStats.decHoldAt || 0)) > 1400){
+                    window.__landerShakazTapStats.decHoldDb = rawDec;
+                    window.__landerShakazTapStats.decHoldAt = nowMs;
+                  }
+                  if(res.pkt && typeof window.__landerPushShakazOpusPacket === 'function'){
+                    if(typeof window.__landerSetShakazOpusActive === 'function') window.__landerSetShakazOpusActive(true);
+                    window.__landerPushShakazOpusPacket(_b64ToU8(res.pkt));
+                  }
+                }
+              }).catch(function(){ inFlight = Math.max(0, inFlight - 1); });
+            }else{
+              inFlight = Math.max(0, inFlight - 1);
+            }
+          }catch(_){ inFlight = Math.max(0, inFlight - 1); }
+        };
+
+        var _attachScriptProcessorFallback = function(){
+          try{
+            if(typeof ctx.createScriptProcessor !== 'function') return false;
+            var sp = ctx.createScriptProcessor(1024, 2, 2);
+            var sr = ctx.sampleRate || 48000;
+            var step = sr / 48000;
+            var ph = 0, pL = 0, pR = 0, idx = 0;
+            var acc = new Float32Array(1920);
+            sp.onaudioprocess = function(ev){
+              var inp = ev.inputBuffer, out = ev.outputBuffer;
+              if(out){
+                for(var c = 0; c < out.numberOfChannels; c++) out.getChannelData(c).fill(0);
+              }
+              if(!inp || !inp.numberOfChannels) return;
+              var iL = inp.getChannelData(0);
+              var iR = inp.numberOfChannels > 1 ? inp.getChannelData(1) : iL;
+              var len = iL.length;
+              if(Math.abs(sr - 48000) < 10){
+                for(var k = 0; k < len; k++){
+                  var l = iL[k]; if(l !== l) l = 0;
+                  var r = iR[k]; if(r !== r) r = 0;
+                  acc[idx++] = l; acc[idx++] = r;
+                  if(idx >= 1920){ _handleF32Frame(new Float32Array(acc)); idx = 0; }
+                }
+              }else{
+                while(ph < len){
+                  var i0 = ph | 0, frac = ph - i0;
+                  var aL = i0 === 0 ? pL : iL[i0 - 1], bL = iL[i0];
+                  var aR = i0 === 0 ? pR : iR[i0 - 1], bR = iR[i0];
+                  var sL = aL + (bL - aL) * frac, sR = aR + (bR - aR) * frac;
+                  if(sL !== sL) sL = 0; if(sR !== sR) sR = 0;
+                  acc[idx++] = sL; acc[idx++] = sR;
+                  if(idx >= 1920){ _handleF32Frame(new Float32Array(acc)); idx = 0; }
+                  ph += step;
+                }
+                ph -= len; pL = iL[len - 1] || 0; pR = iR[len - 1] || 0;
+              }
+            };
+            bus.connect(sp);
+            sp.connect(anchor);
+            _shSelf._shakazTapNode = sp;
+            _shSelf._shakazTapAttached = true;
+            _shSelf._shakazTapLoading = false;
+            window.__landerShakazTap50Hz = true;
+            window.__landerShakazTapStats.loaded = true;
+            window.__landerShakazTapStats.lastErr = '';
+            return true;
+          }catch(_){ return false; }
+        };
+
+        if(!ctx.audioWorklet){
+          if(!_attachScriptProcessorFallback()){
+            _shSelf._shakazTapLoading = false;
+            _shSelf._shakazTapAttached = false;
+          }
+          return;
+        }
+        var _shSrc = '(' + WK_SHAKAZ_TAP.toString() + ')();';
+        var _shBlobUrl = '';
+        try{
+          _shBlobUrl = URL.createObjectURL(new Blob([_shSrc], { type: 'application/javascript' }));
+        }catch(_){}
+        var _shDataUrl = 'data:application/javascript;base64,' + btoa(unescape(encodeURIComponent(_shSrc)));
         var _loadMod = _shBlobUrl
           ? ctx.audioWorklet.addModule(_shBlobUrl).catch(function(){
               return ctx.audioWorklet.addModule(_shDataUrl);
@@ -1273,78 +1409,24 @@ _ensureMasterDest:function(ctx){
             _shSelf._shakazTapNode = tap;
             _shSelf._shakazTapAttached = true;
             _shSelf._shakazTapLoading = false;
+            window.__landerShakazTap50Hz = true;
             window.__landerShakazTapStats.loaded = true;
             window.__landerShakazTapStats.lastErr = '';
-            var inFlight = 0;
-            var silentFrames = 0;
-            var activeFrameDiv = 0;
-            var h = window.webkit.messageHandlers.landerOpusTx;
-            var initBr = Math.max(64000, Math.min(510000, Number(P && P.bitrate) || 510000));
-            try{ h.postMessage({ op: 'init', bitrate: initBr }); }catch(_){}
-            if(typeof window.__landerSetShakazOpusActive === 'function'){
-              window.__landerSetShakazOpusActive(true);
-            }
-            tap.port.onmessage = function(ev){
-              var f32 = ev && ev.data;
-              if(!f32 || f32.length !== 1920) return;
-              // Compute true unclipped Float32 peak of EVERY 20ms stereo frame locally (zero IPC cost!)
-              var pk = 0;
-              for(var k = 0; k < 1920; k += 2){
-                var aL = f32[k]; if(aL < 0) aL = -aL; if(aL > pk) pk = aL;
-                var aR = f32[k + 1]; if(aR < 0) aR = -aR; if(aR > pk) pk = aR;
-              }
-              var inDb = pk > 0.00001 ? Math.max(-80, Math.min(30, 20 * Math.log10(pk))) : -80;
-              window.__landerShakazTapStats.peakF32 = pk;
-              window.__landerShakazTapStats.peakDb = inDb;
-              // v11.2 ZERO-WASTE IPC: 0 Hz while silent or hidden; ~3 Hz while speaking for honest Rust decPeakDb
-              if(pk < 0.0005 || document.hidden){
-                activeFrameDiv = 0;
-                return;
-              }
-              activeFrameDiv++;
-              if(activeFrameDiv > 1 && (activeFrameDiv % 16) !== 0) return;
-              if(inFlight >= 1) return;
-              if(!window.__landerShakazOpusInjector) return;
-              inFlight++;
-              try{
-                var curBr = Math.max(64000, Math.min(510000, Number(P && P.bitrate) || 510000));
-                var bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
-                var b64 = _u8ToB64(bytes);
-                var prom = h.postMessage({ op: 'encode', pcm: b64, gain: 1.0, bitrate: curBr, loopback: false });
-                if(prom && typeof prom.then === 'function'){
-                  prom.then(function(res){
-                    inFlight = Math.max(0, inFlight - 1);
-                    if(res && res.ok && res.pkt){
-                      window.__landerShakazTapStats.encoded++;
-                      var decDb = (typeof res.decPeakDb === 'number' && isFinite(res.decPeakDb)) ? res.decPeakDb : -80;
-                      var nowMs = Date.now();
-                      window.__landerShakazTapStats.decPeakDb = decDb;
-                      window.__landerShakazTapStats.lastDecAt = nowMs;
-                      if(typeof window.__landerShakazTapStats.decHoldDb !== 'number' || decDb >= window.__landerShakazTapStats.decHoldDb || (nowMs - (window.__landerShakazTapStats.decHoldAt || 0)) > 1400){
-                        window.__landerShakazTapStats.decHoldDb = decDb;
-                        window.__landerShakazTapStats.decHoldAt = nowMs;
-                      }
-                      if(typeof window.__landerPushShakazOpusPacket === 'function'){
-                        if(typeof window.__landerSetShakazOpusActive === 'function') window.__landerSetShakazOpusActive(true);
-                        window.__landerPushShakazOpusPacket(_b64ToU8(res.pkt));
-                      }
-                    }
-                  }).catch(function(){ inFlight = Math.max(0, inFlight - 1); });
-                }else{
-                  inFlight = Math.max(0, inFlight - 1);
-                }
-              }catch(_){ inFlight = Math.max(0, inFlight - 1); }
-            };
+            tap.port.onmessage = function(ev){ _handleF32Frame(ev && ev.data); };
           }catch(eTap){
-            _shSelf._shakazTapLoading = false;
-            _shSelf._shakazTapAttached = false;
-            window.__landerShakazTapStats.lastErr = String(eTap && eTap.message || eTap || 'tap_err');
+            if(!_attachScriptProcessorFallback()){
+              _shSelf._shakazTapLoading = false;
+              _shSelf._shakazTapAttached = false;
+              window.__landerShakazTapStats.lastErr = String(eTap && eTap.message || eTap || 'tap_err');
+            }
           }
         }).catch(function(eMod){
           if(_shBlobUrl){ try{ URL.revokeObjectURL(_shBlobUrl); }catch(_){} }
-          _shSelf._shakazTapLoading = false;
-          _shSelf._shakazTapAttached = false;
-          window.__landerShakazTapStats.lastErr = String(eMod && eMod.message || eMod || 'mod_err');
+          if(!_attachScriptProcessorFallback()){
+            _shSelf._shakazTapLoading = false;
+            _shSelf._shakazTapAttached = false;
+            window.__landerShakazTapStats.lastErr = String(eMod && eMod.message || eMod || 'mod_err');
+          }
         });
       };
       this._retryShakazTap = _attachShakaz;

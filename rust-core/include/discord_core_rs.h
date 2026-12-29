@@ -130,12 +130,39 @@ size_t discord_rs_voice_encode_tx_packet(
     size_t out_pkt_cap,
     float *out_peak_db);
 
+/// Non-destructively configures Session Description (op:4) AEAD key and DAVE protocol version.
+bool discord_rs_voice_configure_session(
+    uint64_t user_id,
+    uint64_t channel_id,
+    uint32_t ssrc,
+    uint16_t dave_proto_ver,
+    const uint8_t *key_ptr,
+    size_t key_len);
+
+/// Encodes one standard Opus DTX silence frame ([0xF8, 0xFF, 0xFE]) wrapped in DAVE + RTP + AEAD.
+size_t discord_rs_voice_encode_silence_packet(
+    uint8_t *out_pkt_ptr,
+    size_t out_pkt_cap);
+
 /// Decrypts an incoming UDP audio packet (AEAD + DAVE) and decodes to interleaved 48kHz stereo Float32 PCM.
 size_t discord_rs_voice_decode_rx_packet(
     const uint8_t *pkt_ptr,
     size_t pkt_len,
     float *out_pcm_ptr,
     size_t out_pcm_cap);
+
+/// Decrypts + decodes an incoming UDP audio packet into its per-SSRC jitter queue.
+size_t discord_rs_voice_ingest_rx_packet(
+    const uint8_t *pkt_ptr,
+    size_t pkt_len);
+
+/// Simultaneously sums all active per-SSRC RX jitter queues into stereo non-interleaved buffers.
+size_t discord_rs_voice_mix_rx_output(
+    float *out_l_ptr,
+    float *out_r_ptr,
+    size_t frames,
+    float gain,
+    bool deafened);
 
 /// Returns native Voice v8 bypass telemetry JSON (caller frees).
 char *discord_rs_voice_stats_json(void);

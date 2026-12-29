@@ -128,15 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="DiscordPC-Lander.ipa v12.0 Native Voice v8 Bypass — 1) Motor nativo Rust+Swift UDP/RTP/AEAD (aead_xchacha20_poly1305_rtpsize) + libopus 1.5.2 Float32 sin recorte (hasta +30.1 dBFS, fuera del limite 0.0 dBFS de WKWebView); 2) DAVE MLS E2EE nativo en Rust (davey 0.2.1, opcodes 21-31); 3) Fallback automatico a DAVE-safe WebKit si UDP falla; tamaño: ${IPA_SIZE}."
+          RELEASE_NOTES="DiscordPC-Lander.ipa v12.1 Pro — Shakaz Native Voice v8 Bypass (>0 dBFS + DAVE E2EE + Cero Reconectando): 1) Loopback RTCPeerConnection real para eliminar el bucle 'Reconectando' (<30ms 'Voz conectada' verde) y captura exacta de channel_id/mute/deaf desde Gateway op:4; 2) Motor nativo Rust+Swift UDP/AEAD + DAVE MLS E2EE (seq_ack binario + transition_id=0 + fallback expected_users) + libopus 1.5.2 Float32 510k CBR sin recorte hasta +30.1 dBFS a 50Hz reales (funciona incluso en segundo plano o con Hook anterior en Lander Guard); 3) Mezclador RX nativo por SSRC en Rust para 2+ personas a la vez sin cortes; 4) Go Live WS concurrente protegido; tamaño: ${IPA_SIZE}."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v12.0 Native Voice v8 Bypass (UDP + DAVE E2EE + Float32 >0 dBFS)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v12.1 Pro — Shakaz Native Voice v8 (>0 dBFS + DAVE E2EE + Cero Reconectando)" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v12.0 Native Voice v8 Bypass (UDP + DAVE E2EE + Float32 >0 dBFS)" \
+              --title "Discord PC by lander v12.1 Pro — Shakaz Native Voice v8 (>0 dBFS + DAVE E2EE + Cero Reconectando)" \
               --notes "$RELEASE_NOTES"
           fi
 

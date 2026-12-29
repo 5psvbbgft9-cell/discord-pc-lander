@@ -330,8 +330,10 @@ final class DesktopWebController: ObservableObject {
     }
 
     func pushRemoteVoiceBoostUpdate() {
+        let pct = DiscordPreferences.shared.remoteVoiceBoostPercent
+        DiscordNativeVoiceEngine.shared.setRemoteGainPercent(pct)
         let js = DesktopIdentityScripts.updateRemoteVoiceBoostJS(
-            percent: DiscordPreferences.shared.remoteVoiceBoostPercent
+            percent: pct
         )
         containerView?.webView.evaluateJavaScript(js, completionHandler: nil)
     }
@@ -2036,6 +2038,9 @@ struct DesktopWebView: UIViewRepresentable {
                     let uid = (body["userId"] as? String) ?? ""
                     let sess = (body["sessionId"] as? String) ?? ""
                     let tok = (body["token"] as? String) ?? ""
+                    DiscordNativeVoiceEngine.shared.setRemoteGainPercent(
+                        DiscordPreferences.shared.remoteVoiceBoostPercent
+                    )
                     DiscordNativeVoiceEngine.shared.start(
                         endpoint: ep,
                         serverId: sid,
@@ -2047,6 +2052,16 @@ struct DesktopWebView: UIViewRepresentable {
                     replyHandler(["ok": true], nil)
                 case "nativeStop":
                     DiscordNativeVoiceEngine.shared.stop()
+                    replyHandler(["ok": true], nil)
+                case "nativeState":
+                    let sMute = body["selfMute"] as? Bool
+                    let sDeaf = body["selfDeaf"] as? Bool
+                    let rGain = (body["remoteGain"] as? NSNumber)?.floatValue
+                    DiscordNativeVoiceEngine.shared.setAudioState(
+                        selfMute: sMute,
+                        selfDeaf: sDeaf,
+                        remoteGain: rGain
+                    )
                     replyHandler(["ok": true], nil)
                 case "nativePoll":
                     replyHandler([
@@ -2064,6 +2079,24 @@ struct DesktopWebView: UIViewRepresentable {
                     let gain = (body["gain"] as? NSNumber)?.floatValue ?? 1.0
                     let wantLoopback = (body["loopback"] as? NSNumber)?.boolValue ?? false
                     let nativeReady = DiscordNativeVoiceEngine.shared.isTransportReady
+                    if nativeReady && !wantLoopback {
+                        // Fast 50 Hz unclipped Float32 UDP path — ZERO duplicate Opus encode!
+                        DiscordNativeVoiceEngine.shared.sendTxPCMBase64(
+                            pcmB64,
+                            txGain: gain,
+                            bitrateBps: br
+                        ) { peakDb in
+                            DispatchQueue.main.async {
+                                replyHandler([
+                                    "ok": true,
+                                    "nativeTx": true,
+                                    "peakDb": Double(peakDb),
+                                    "decPeakDb": Double(peakDb)
+                                ], nil)
+                            }
+                        }
+                        return
+                    }
                     if nativeReady {
                         DiscordNativeVoiceEngine.shared.sendTxPCMBase64(
                             pcmB64,

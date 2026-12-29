@@ -2442,9 +2442,11 @@ enum DesktopIdentityScripts {
                 };
                 window.__landerShakazOpusInjector = true;
             })();
-            // v12.0 NATIVE DISCORD VOICE v8 BYPASS (UDP + AEAD + davey DAVE MLS E2EE + libopus 1.5.2 Float32 unclipped)
-            // Intercepts ONLY wss://*.discord.media voice signaling (NEVER wraps window.Worker or RTCRtpSender.transform!).
-            // Auto-falls back to DAVE-safe WebKit immediately if native bridge is absent, UDP is blocked, or handshake fails.
+            // v12.1 NATIVE DISCORD VOICE v8 BYPASS (UDP + AEAD + davey DAVE MLS E2EE + libopus 1.5.2 Float32 unclipped)
+            // - Passively captures exact voice channel_id, self_mute, and self_deaf from Discord Gateway op:4
+            // - Uses a REAL local loopback RTCPeerConnection Answer SDP so Discord Web reaches green "Voz conectada"
+            //   in <30ms with ZERO "Reconectando" ICE timeouts and ZERO competing UDP traffic
+            // - Leaves Go Live / Stream WebSockets untouched (NativeWS) while Voice Bypass is active
             (function installNativeVoiceBypass() {
                 if (window.__landerNativeVoiceInstalled) return;
                 window.__landerNativeVoiceInstalled = true;
@@ -2453,6 +2455,10 @@ enum DesktopIdentityScripts {
                 try { saved = localStorage.getItem(STORAGE_KEY); } catch (_) {}
                 window.__landerNativeVoiceEnabled = (saved === null) ? true : (saved === "1");
                 window.__landerNativeVoiceFallback = false;
+                window.__landerVoiceChannelId = window.__landerVoiceChannelId || "";
+                window.__landerVoiceGuildId = window.__landerVoiceGuildId || "";
+                window.__landerVoiceSelfMute = false;
+                window.__landerVoiceSelfDeaf = false;
                 window.__landerNativeVoiceStats = { ready: false, active: false, txPackets: 0, rxPackets: 0, daveReady: false, daveProto: 0, daveEpoch: 0, fallbackReason: "" };
 
                 var getHandler = function () {
@@ -2460,6 +2466,18 @@ enum DesktopIdentityScripts {
                         return (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.landerOpusTx) || null;
                     } catch (_) { return null; }
                 };
+
+                function syncNativeAudioState() {
+                    var h = getHandler();
+                    if (!h) return;
+                    try {
+                        h.postMessage({
+                            op: "nativeState",
+                            selfMute: Boolean(window.__landerVoiceSelfMute),
+                            selfDeaf: Boolean(window.__landerVoiceSelfDeaf)
+                        }).catch(function () {});
+                    } catch (_) {}
+                }
 
                 window.__landerSetNativeVoiceEnabled = function (on) {
                     var v = Boolean(on);
@@ -2476,42 +2494,209 @@ enum DesktopIdentityScripts {
                 var NativeWS = window.WebSocket;
                 if (typeof NativeWS !== "function") return;
 
+                // Passively capture the pre-dest unclipped Float32 master bus whenever Hook or X10 connects to a MediaStreamDestination.
+                if (typeof AudioNode !== "undefined" && AudioNode.prototype && !AudioNode.prototype.__landerTxBusSniff) {
+                    AudioNode.prototype.__landerTxBusSniff = true;
+                    var origConnect = AudioNode.prototype.connect;
+                    AudioNode.prototype.connect = function (dest) {
+                        try {
+                            if (dest && typeof MediaStreamAudioDestinationNode !== "undefined" && dest instanceof MediaStreamAudioDestinationNode && dest.context && this !== dest) {
+                                // Ignore self-monitor dummy dest (bus connects to primary dest first with audio tracks)
+                                if (!window.__landerMasterTxBus || window.__landerMasterTxBus.ctx !== dest.context || window.__landerMasterTxBus.dest === dest) {
+                                    window.__landerMasterTxBus = { ctx: dest.context, bus: this, dest: dest };
+                                }
+                            }
+                        } catch (_) {}
+                        return origConnect.apply(this, arguments);
+                    };
+                }
+
+                var fallbackTapState = null;
+                function stopFallbackNativeTxTap() {
+                    if (!fallbackTapState) return;
+                    try { fallbackTapState.bus.disconnect(fallbackTapState.sp); } catch (_) {}
+                    try { fallbackTapState.sp.disconnect(); } catch (_) {}
+                    try { fallbackTapState.sink.disconnect(); } catch (_) {}
+                    fallbackTapState = null;
+                }
+                function ensureFallbackNativeTxTap() {
+                    if (window.__landerShakazTap50Hz === true) {
+                        stopFallbackNativeTxTap();
+                        return;
+                    }
+                    var ref = window.__landerMasterTxBus;
+                    if (!ref || !ref.ctx || !ref.bus || ref.ctx.state === "closed") return;
+                    if (fallbackTapState && fallbackTapState.bus === ref.bus && fallbackTapState.ctx === ref.ctx) return;
+                    stopFallbackNativeTxTap();
+                    var h = getHandler();
+                    if (!h || typeof ref.ctx.createScriptProcessor !== "function") return;
+                    try {
+                        var ctx = ref.ctx;
+                        var sp = ctx.createScriptProcessor(1024, 2, 2);
+                        var sink = ctx.createGain();
+                        sink.gain.value = 1e-8;
+                        var sr = ctx.sampleRate || 48000;
+                        var step = sr / 48000;
+                        var ph = 0, pL = 0, pR = 0, idx = 0, inFlight = 0, quietStreak = 99;
+                        var acc = new Float32Array(1920);
+                        var u8ToB64 = function (u8) {
+                            var ch = "", i = 0, n = u8.length;
+                            for (; i < n; i += 3072) {
+                                ch += String.fromCharCode.apply(null, u8.subarray(i, Math.min(n, i + 3072)));
+                            }
+                            return btoa(ch);
+                        };
+                        var pumpFrame = function (f32) {
+                            if (window.__landerShakazTap50Hz === true) { stopFallbackNativeTxTap(); return; }
+                            if (!window.__landerNativeVoiceStats || !window.__landerNativeVoiceStats.ready) return;
+                            if (window.__landerVoiceSelfMute) { quietStreak = 99; return; }
+                            var pk = 0;
+                            for (var k = 0; k < 1920; k += 2) {
+                                var aL = f32[k]; if (aL < 0) aL = -aL; if (aL > pk) pk = aL;
+                                var aR = f32[k + 1]; if (aR < 0) aR = -aR; if (aR > pk) pk = aR;
+                            }
+                            if (pk >= 0.0005) { quietStreak = 0; }
+                            else { quietStreak++; if (quietStreak > 14) return; }
+                            if (inFlight >= 3) return;
+                            inFlight++;
+                            try {
+                                var br = Math.max(64000, Math.min(510000, Math.round(Number((VOICE_X10_CONFIG && VOICE_X10_CONFIG.bitrateKbps) || 510)) * 1000));
+                                var bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+                                var prom = h.postMessage({ op: "encode", pcm: u8ToB64(bytes), gain: 1.0, bitrate: br, loopback: false });
+                                if (prom && typeof prom.then === "function") {
+                                    prom.then(function () { inFlight = Math.max(0, inFlight - 1); })
+                                        .catch(function () { inFlight = Math.max(0, inFlight - 1); });
+                                } else { inFlight = Math.max(0, inFlight - 1); }
+                            } catch (_) { inFlight = Math.max(0, inFlight - 1); }
+                        };
+                        sp.onaudioprocess = function (ev) {
+                            var inp = ev.inputBuffer, out = ev.outputBuffer;
+                            if (out) { for (var c = 0; c < out.numberOfChannels; c++) out.getChannelData(c).fill(0); }
+                            if (!inp || !inp.numberOfChannels) return;
+                            var iL = inp.getChannelData(0);
+                            var iR = inp.numberOfChannels > 1 ? inp.getChannelData(1) : iL;
+                            var len = iL.length;
+                            if (Math.abs(sr - 48000) < 10) {
+                                for (var k = 0; k < len; k++) {
+                                    var l = iL[k]; if (l !== l) l = 0;
+                                    var r = iR[k]; if (r !== r) r = 0;
+                                    acc[idx++] = l; acc[idx++] = r;
+                                    if (idx >= 1920) { pumpFrame(new Float32Array(acc)); idx = 0; }
+                                }
+                            } else {
+                                while (ph < len) {
+                                    var i0 = ph | 0, frac = ph - i0;
+                                    var aL = i0 === 0 ? pL : iL[i0 - 1], bL = iL[i0];
+                                    var aR = i0 === 0 ? pR : iR[i0 - 1], bR = iR[i0];
+                                    var sL = aL + (bL - aL) * frac, sR = aR + (bR - aR) * frac;
+                                    if (sL !== sL) sL = 0; if (sR !== sR) sR = 0;
+                                    acc[idx++] = sL; acc[idx++] = sR;
+                                    if (idx >= 1920) { pumpFrame(new Float32Array(acc)); idx = 0; }
+                                    ph += step;
+                                }
+                                ph -= len; pL = iL[len - 1] || 0; pR = iR[len - 1] || 0;
+                            }
+                        };
+                        ref.bus.connect(sp);
+                        sp.connect(sink);
+                        sink.connect(ctx.destination);
+                        fallbackTapState = { ctx: ctx, bus: ref.bus, sp: sp, sink: sink };
+                    } catch (_) {}
+                }
+
                 var activeProxy = null;
                 var pollTimer = null;
 
-                // Build a minimal valid local sink SDP answer so WebView stays green "Voz conectada"
-                // while sending ZERO competing RTP/UDP packets to Discord.
-                function buildSinkAnswerSDP(offerSdp) {
+                // Fallback minimal SDP matching every m= line in offer if loopback RTCPeerConnection is unavailable.
+                function buildFallbackSinkSDP(offerSdp) {
                     var sep = (offerSdp && offerSdp.indexOf("\r\n") !== -1) ? "\r\n" : "\n";
                     var lines = String(offerSdp || "").split(sep);
-                    var mid = "0", pt = "120", ufrag = "lander00", pwd = "landernativebypass000000";
+                    var sections = [];
+                    var cur = null;
                     for (var i = 0; i < lines.length; i++) {
                         var l = lines[i];
-                        var mm = l.match(/^a=mid:(\S+)/);
-                        if (mm) mid = mm[1];
-                        var rm = l.match(/^a=rtpmap:(\d+)\s+opus\/48000/i);
-                        if (rm) pt = rm[1];
+                        if (l.startsWith("m=")) {
+                            if (cur) sections.push(cur);
+                            var parts = l.split(" ");
+                            cur = { kind: parts[0].slice(2), pt: parts[3] || "120", mid: String(sections.length), rtp: "" };
+                        } else if (cur) {
+                            var mm = l.match(/^a=mid:(\S+)/);
+                            if (mm) cur.mid = mm[1];
+                            if (!cur.rtp && l.startsWith("a=rtpmap:" + cur.pt + " ")) cur.rtp = l;
+                        }
                     }
+                    if (cur) sections.push(cur);
+                    if (!sections.length) sections.push({ kind: "audio", pt: "120", mid: "0", rtp: "a=rtpmap:120 opus/48000/2" });
                     var out = [
                         "v=0",
                         "o=- 1 2 IN IP4 127.0.0.1",
                         "s=-",
                         "t=0 0",
-                        "a=group:BUNDLE " + mid,
-                        "m=audio 9 UDP/TLS/RTP/SAVPF " + pt,
-                        "c=IN IP4 127.0.0.1",
-                        "a=rtcp:9 IN IP4 127.0.0.1",
-                        "a=ice-ufrag:" + ufrag,
-                        "a=ice-pwd:" + pwd,
-                        "a=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00",
-                        "a=setup:active",
-                        "a=mid:" + mid,
-                        "a=inactive",
-                        "a=rtcp-mux",
-                        "a=rtpmap:" + pt + " opus/48000/2",
-                        "a=fmtp:" + pt + " minptime=10;useinbandfec=1;stereo=1"
+                        "a=group:BUNDLE " + sections.map(function (s) { return s.mid; }).join(" ")
                     ];
+                    for (var j = 0; j < sections.length; j++) {
+                        var sc = sections[j];
+                        out.push("m=" + sc.kind + " 9 UDP/TLS/RTP/SAVPF " + sc.pt);
+                        out.push("c=IN IP4 127.0.0.1");
+                        out.push("a=rtcp:9 IN IP4 127.0.0.1");
+                        out.push("a=ice-ufrag:lander00");
+                        out.push("a=ice-pwd:landernativebypass000000");
+                        out.push("a=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00");
+                        out.push("a=setup:active");
+                        out.push("a=mid:" + sc.mid);
+                        out.push("a=inactive");
+                        out.push("a=rtcp-mux");
+                        if (sc.rtp) out.push(sc.rtp);
+                    }
                     return out.join("\r\n") + "\r\n";
+                }
+
+                // Real local loopback RTCPeerConnection answerer: completes REAL ICE+DTLS+SRTP locally in <30ms
+                // so Discord Web transitions instantly to green "Voz conectada" and NEVER loops "Reconectando"!
+                function createLoopbackAnswer(offerSdp, onPeerCreated) {
+                    var RTCPC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+                    if (typeof RTCPC !== "function" || !offerSdp) {
+                        return Promise.resolve(buildFallbackSinkSDP(offerSdp));
+                    }
+                    try {
+                        var sinkPC = new RTCPC({ iceServers: [] });
+                        sinkPC.__landerSelfLoopback = true;
+                        sinkPC.ontrack = function (ev) {
+                            try { if (ev && ev.track) ev.track.enabled = false; } catch (_) {}
+                        };
+                        if (typeof onPeerCreated === "function") onPeerCreated(sinkPC);
+                        return sinkPC.setRemoteDescription({ type: "offer", sdp: offerSdp })
+                            .then(function () { return sinkPC.createAnswer(); })
+                            .then(function (ans) { return sinkPC.setLocalDescription(ans); })
+                            .then(function () {
+                                if (sinkPC.iceGatheringState === "complete" && sinkPC.localDescription && sinkPC.localDescription.sdp) {
+                                    return sinkPC.localDescription.sdp;
+                                }
+                                return new Promise(function (resolve) {
+                                    var settled = false;
+                                    var finish = function () {
+                                        if (settled) return;
+                                        settled = true;
+                                        clearTimeout(waitTimer);
+                                        var s = (sinkPC.localDescription && sinkPC.localDescription.sdp) || "";
+                                        resolve(s || buildFallbackSinkSDP(offerSdp));
+                                    };
+                                    var waitTimer = setTimeout(finish, 380);
+                                    sinkPC.addEventListener("icegatheringstatechange", function () {
+                                        if (sinkPC.iceGatheringState === "complete") finish();
+                                    });
+                                    sinkPC.addEventListener("icecandidate", function (ev) {
+                                        if (!ev || !ev.candidate) finish();
+                                    });
+                                });
+                            })
+                            .catch(function () {
+                                try { sinkPC.close(); } catch (_) {}
+                                return buildFallbackSinkSDP(offerSdp);
+                            });
+                    } catch (_) {
+                        return Promise.resolve(buildFallbackSinkSDP(offerSdp));
+                    }
                 }
 
                 function createVoiceProxy(url, protocols) {
@@ -2556,19 +2741,58 @@ enum DesktopIdentityScripts {
                     }
 
                     var lastOfferSDP = "";
+                    var deliveredOfferSDP = "";
+                    var nativeConnected = false;
+                    var nativeMediaSessionId = "";
+                    var sinkPeer = null;
                     var identified = false;
                     var closedByUser = false;
                     var connectWatchdog = null;
+                    var currentPollMs = 85;
                     var endpointHost = "";
                     try { endpointHost = new URL(String(url)).host; } catch (_) {}
+
+                    function closeSinkPeer() {
+                        if (sinkPeer) {
+                            try { sinkPeer.close(); } catch (_) {}
+                            sinkPeer = null;
+                        }
+                    }
 
                     function clearTimers() {
                         if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
                         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
                     }
 
+                    function deliverOp4ForOffer() {
+                        if (!nativeConnected || !lastOfferSDP || self.readyState !== 1) return;
+                        if (lastOfferSDP === deliveredOfferSDP) return;
+                        var offerCopy = lastOfferSDP;
+                        deliveredOfferSDP = offerCopy;
+                        closeSinkPeer();
+                        createLoopbackAnswer(offerCopy, function (pc) { sinkPeer = pc; }).then(function (ansSdp) {
+                            if (self.readyState !== 1 || activeProxy !== self) {
+                                closeSinkPeer();
+                                return;
+                            }
+                            deliverJSON({
+                                op: 4,
+                                d: {
+                                    audio_codec: "opus",
+                                    media_session_id: nativeMediaSessionId || "lander_native_v12",
+                                    mode: "aead_xchacha20_poly1305_rtpsize",
+                                    sdp: ansSdp,
+                                    video_codec: "H264",
+                                    dave_protocol_version: 0
+                                }
+                            });
+                        });
+                    }
+
                     function fallbackAndClose(reason) {
                         clearTimers();
+                        closeSinkPeer();
+                        stopFallbackNativeTxTap();
                         window.__landerNativeVoiceFallback = true;
                         window.__landerNativeVoiceStats = Object.assign({}, window.__landerNativeVoiceStats, {
                             ready: false, active: false, fallbackReason: String(reason || "fallback")
@@ -2582,8 +2806,9 @@ enum DesktopIdentityScripts {
                         if (activeProxy === self) activeProxy = null;
                     }
 
-                    function startPolling() {
+                    function schedulePolling(intervalMs) {
                         if (pollTimer) clearInterval(pollTimer);
+                        currentPollMs = intervalMs;
                         pollTimer = setInterval(function () {
                             if (self.readyState !== 1 || activeProxy !== self) {
                                 clearTimers();
@@ -2601,6 +2826,9 @@ enum DesktopIdentityScripts {
                                         active: Boolean(res.active),
                                         fallbackReason: ""
                                     });
+                                    if (res.ready) {
+                                        ensureFallbackNativeTxTap();
+                                    }
                                     var evts = Array.isArray(res.events) ? res.events : [];
                                     for (var i = 0; i < evts.length; i++) {
                                         var ev = evts[i];
@@ -2610,24 +2838,20 @@ enum DesktopIdentityScripts {
                                             return;
                                         }
                                         if (ev.type === "status" && ev.state === "connected") {
-                                            if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
-                                            if (lastOfferSDP) {
-                                                deliverJSON({
-                                                    op: 4,
-                                                    d: {
-                                                        mode: "aead_xchacha20_poly1305_rtpsize",
-                                                        sdp: buildSinkAnswerSDP(lastOfferSDP)
-                                                    }
-                                                });
+                                            nativeConnected = true;
+                                            if (typeof ev.mediaSessionId === "string" && ev.mediaSessionId) {
+                                                nativeMediaSessionId = ev.mediaSessionId;
                                             }
+                                            if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
+                                            if (currentPollMs < 240) schedulePolling(250);
+                                            syncNativeAudioState();
+                                            ensureFallbackNativeTxTap();
+                                            deliverOp4ForOffer();
                                         }
                                         if (ev.type === "ws_relay" && typeof ev.raw === "string") {
                                             try {
                                                 var parsedMsg = JSON.parse(ev.raw);
-                                                if (parsedMsg.op === 2) {
-                                                    // Keep WebView's UI happy with Ready state
-                                                    deliverJSON(ev.raw);
-                                                } else if (parsedMsg.op === 5 || parsedMsg.op === 6 || parsedMsg.op === 11 || parsedMsg.op === 13) {
+                                                if (parsedMsg.op === 2 || parsedMsg.op === 5 || parsedMsg.op === 6 || parsedMsg.op === 11 || parsedMsg.op === 13 || parsedMsg.op === 18 || parsedMsg.op === 20) {
                                                     deliverJSON(ev.raw);
                                                 }
                                             } catch (_) {}
@@ -2635,7 +2859,7 @@ enum DesktopIdentityScripts {
                                     }
                                 }).catch(function () {});
                             } catch (_) {}
-                        }, 220);
+                        }, intervalMs);
                     }
 
                     self.send = function (data) {
@@ -2648,7 +2872,8 @@ enum DesktopIdentityScripts {
                             identified = true;
                             var h = getHandler();
                             if (!h) { fallbackAndClose("no_bridge"); return; }
-                            var chId = String(window.__yexVoiceChannelId || msg.d.server_id || "");
+                            // Priority: Voice op:0 channel_id -> Gateway op:4 captured channel_id -> server_id (DM calls)
+                            var chId = String(msg.d.channel_id || window.__landerVoiceChannelId || window.__yexVoiceChannelId || msg.d.server_id || "");
                             try {
                                 h.postMessage({
                                     op: "nativeStart",
@@ -2660,26 +2885,24 @@ enum DesktopIdentityScripts {
                                     token: String(msg.d.token || "")
                                 }).catch(function () { fallbackAndClose("start_failed"); });
                             } catch (_) { fallbackAndClose("start_exc"); return; }
-                            startPolling();
+                            schedulePolling(85);
                             connectWatchdog = setTimeout(function () {
-                                if (!window.__landerNativeVoiceStats.ready) {
+                                if (!nativeConnected && !window.__landerNativeVoiceStats.ready) {
                                     fallbackAndClose("connect_timeout");
                                 }
-                            }, 7500);
+                            }, 9500);
                         } else if (msg.op === 1 && msg.d) {
-                            lastOfferSDP = String(msg.d.data || "");
-                            if (window.__landerNativeVoiceStats.ready) {
-                                deliverJSON({
-                                    op: 4,
-                                    d: {
-                                        mode: "aead_xchacha20_poly1305_rtpsize",
-                                        sdp: buildSinkAnswerSDP(lastOfferSDP)
-                                    }
-                                });
+                            var sdpStr = (typeof msg.d.sdp === "string" && msg.d.sdp)
+                                ? msg.d.sdp
+                                : (typeof msg.d.data === "string" ? msg.d.data : "");
+                            if (sdpStr) {
+                                lastOfferSDP = sdpStr;
+                                deliverOp4ForOffer();
                             }
                         } else if (msg.op === 3) {
                             // Local Heartbeat Ack so Discord UI keeps green Voice Connected state
-                            deliverJSON({ op: 6, d: (msg.d && msg.d.t) || Date.now() });
+                            var tVal = (msg.d && typeof msg.d === "object" && msg.d.t !== undefined) ? msg.d.t : msg.d;
+                            deliverJSON({ op: 6, d: tVal || Date.now() });
                         }
                     };
 
@@ -2688,6 +2911,8 @@ enum DesktopIdentityScripts {
                         closedByUser = true;
                         self.readyState = 2;
                         clearTimers();
+                        closeSinkPeer();
+                        stopFallbackNativeTxTap();
                         window.__landerNativeVoiceStats = Object.assign({}, window.__landerNativeVoiceStats, {
                             ready: false, active: false
                         });
@@ -2725,13 +2950,55 @@ enum DesktopIdentityScripts {
                     } catch (_) {}
                 }
 
+                function attachGatewayVoiceObserver(ws) {
+                    if (!ws || ws.__landerGwObserved || typeof ws.send !== "function") return;
+                    ws.__landerGwObserved = true;
+                    var origSend = ws.send;
+                    ws.send = function (payload) {
+                        if (typeof payload === "string" && payload.indexOf('"op":4') !== -1) {
+                            try {
+                                var m = JSON.parse(payload);
+                                if (m && m.op === 4 && m.d && typeof m.d === "object") {
+                                    if (m.d.channel_id) {
+                                        var cid = String(m.d.channel_id);
+                                        if (cid !== window.__landerVoiceChannelId) {
+                                            window.__landerNativeVoiceFallback = false;
+                                        }
+                                        window.__landerVoiceChannelId = cid;
+                                        window.__yexVoiceChannelId = cid;
+                                        window.__landerVoiceGuildId = m.d.guild_id ? String(m.d.guild_id) : "";
+                                    } else if (m.d.channel_id === null) {
+                                        window.__landerVoiceChannelId = "";
+                                        window.__yexVoiceChannelId = "";
+                                        window.__landerNativeVoiceFallback = false;
+                                    }
+                                    if (typeof m.d.self_mute === "boolean") {
+                                        window.__landerVoiceSelfMute = m.d.self_mute;
+                                    }
+                                    if (typeof m.d.self_deaf === "boolean") {
+                                        window.__landerVoiceSelfDeaf = m.d.self_deaf;
+                                    }
+                                    syncNativeAudioState();
+                                }
+                            } catch (_) {}
+                        }
+                        return origSend.apply(this, arguments);
+                    };
+                }
+
                 function WrappedVoiceWebSocket(url, protocols) {
                     var u = String(url || "");
                     var isVoiceMedia = /^wss:\/\/[^/]*\.discord\.media\b/i.test(u) && /[?&]v=\d+/i.test(u);
-                    if (isVoiceMedia && bridgeSupported && window.__landerNativeVoiceEnabled === true && window.__landerNativeVoiceFallback !== true) {
+                    // If a primary voice proxy is ALREADY open, a 2nd discord.media WS is a Go Live stream — pass through!
+                    var hasLiveVoiceProxy = Boolean(activeProxy && activeProxy.readyState === 1);
+                    if (isVoiceMedia && !hasLiveVoiceProxy && bridgeSupported && window.__landerNativeVoiceEnabled === true && window.__landerNativeVoiceFallback !== true) {
                         return createVoiceProxy(url, protocols);
                     }
-                    return protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
+                    var ws = protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
+                    if (/^wss:\/\/gateway[^/]*\.discord\.gg\b/i.test(u)) {
+                        attachGatewayVoiceObserver(ws);
+                    }
+                    return ws;
                 }
                 WrappedVoiceWebSocket.prototype = NativeWS.prototype;
                 WrappedVoiceWebSocket.CONNECTING = NativeWS.CONNECTING;

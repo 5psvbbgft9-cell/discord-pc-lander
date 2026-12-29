@@ -355,6 +355,47 @@ pub unsafe extern "C" fn discord_rs_voice_encode_tx_packet(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn discord_rs_voice_configure_session(
+    user_id: u64,
+    channel_id: u64,
+    ssrc: u32,
+    dave_proto_ver: u16,
+    key_ptr: *const u8,
+    key_len: usize,
+) -> bool {
+    if key_ptr.is_null() || key_len != 32 {
+        return false;
+    }
+    voice_v8::configure_session(
+        user_id,
+        channel_id,
+        ssrc,
+        dave_proto_ver,
+        slice::from_raw_parts(key_ptr, key_len),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_voice_encode_silence_packet(
+    out_pkt_ptr: *mut u8,
+    out_pkt_cap: usize,
+) -> usize {
+    if out_pkt_ptr.is_null() || out_pkt_cap == 0 {
+        return 0;
+    }
+    match voice_v8::encode_silence_tx_packet() {
+        Some(pkt) => {
+            if pkt.len() > out_pkt_cap {
+                return 0;
+            }
+            std::ptr::copy_nonoverlapping(pkt.as_ptr(), out_pkt_ptr, pkt.len());
+            pkt.len()
+        }
+        None => 0,
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn discord_rs_voice_decode_rx_packet(
     pkt_ptr: *const u8,
     pkt_len: usize,
@@ -367,6 +408,33 @@ pub unsafe extern "C" fn discord_rs_voice_decode_rx_packet(
     let pkt = slice::from_raw_parts(pkt_ptr, pkt_len);
     let out = slice::from_raw_parts_mut(out_pcm_ptr, out_pcm_cap);
     voice_v8::decode_rx_udp_packet(pkt, out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_voice_ingest_rx_packet(
+    pkt_ptr: *const u8,
+    pkt_len: usize,
+) -> usize {
+    if pkt_ptr.is_null() || pkt_len == 0 {
+        return 0;
+    }
+    voice_v8::ingest_rx_udp_packet(slice::from_raw_parts(pkt_ptr, pkt_len))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn discord_rs_voice_mix_rx_output(
+    out_l_ptr: *mut f32,
+    out_r_ptr: *mut f32,
+    frames: usize,
+    gain: f32,
+    deafened: bool,
+) -> usize {
+    if out_l_ptr.is_null() || out_r_ptr.is_null() || frames == 0 {
+        return 0;
+    }
+    let out_l = slice::from_raw_parts_mut(out_l_ptr, frames);
+    let out_r = slice::from_raw_parts_mut(out_r_ptr, frames);
+    voice_v8::mix_rx_output(out_l, out_r, gain, deafened)
 }
 
 #[no_mangle]
