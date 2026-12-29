@@ -319,11 +319,13 @@ pub fn dave_prepare_epoch(epoch: u64, protocol_version: u16) -> String {
     let mut actions: Vec<Value> = Vec::new();
     st.dave_proto = protocol_version;
     if epoch == 1 {
-        if protocol_version > 0 && st.user_id != 0 && st.channel_id != 0 {
+        let uid = st.user_id;
+        let cid = st.channel_id;
+        if protocol_version > 0 && uid != 0 && cid != 0 {
             let ver = NonZeroU16::new(protocol_version).unwrap();
             let ok = if let Some(sess) = st.dave_session.as_mut() {
-                sess.reinit(ver, st.user_id, st.channel_id, None).is_ok()
-            } else if let Some(s) = new_dave_session(protocol_version, st.user_id, st.channel_id) {
+                sess.reinit(ver, uid, cid, None).is_ok()
+            } else if let Some(s) = new_dave_session(protocol_version, uid, cid) {
                 st.dave_session = Some(s);
                 true
             } else {
@@ -458,7 +460,10 @@ pub fn dave_handle_binary(frame: &[u8]) -> String {
                 let transition_id = u16::from_be_bytes([payload[0], payload[1]]);
                 let commit = &payload[2..];
                 let proto = st.dave_proto;
+                let uid = st.user_id;
+                let cid = st.channel_id;
                 let mut recover = false;
+                let mut err_msg: Option<String> = None;
                 if let Some(sess) = st.dave_session.as_mut() {
                     match sess.process_commit(commit) {
                         Ok(joined) => {
@@ -470,20 +475,23 @@ pub fn dave_handle_binary(frame: &[u8]) -> String {
                             }
                         }
                         Err(e) => {
-                            st.last_error = format!("commit_err:{e}");
+                            err_msg = Some(format!("commit_err:{e}"));
                             recover = true;
                         }
                     }
                     if recover {
                         actions.push(emit_dave_invalid_action(transition_id));
                         if let Some(ver) = NonZeroU16::new(if proto > 0 { proto } else { DAVE_PROTOCOL_VERSION }) {
-                            if sess.reinit(ver, st.user_id, st.channel_id, None).is_ok() {
+                            if sess.reinit(ver, uid, cid, None).is_ok() {
                                 if let Ok(kp) = sess.create_key_package() {
                                     actions.push(emit_dave_bin_action(26, &kp));
                                 }
                             }
                         }
                     }
+                }
+                if let Some(em) = err_msg {
+                    st.last_error = em;
                 }
             }
         }
@@ -493,7 +501,10 @@ pub fn dave_handle_binary(frame: &[u8]) -> String {
                 let transition_id = u16::from_be_bytes([payload[0], payload[1]]);
                 let welcome = &payload[2..];
                 let proto = st.dave_proto;
+                let uid = st.user_id;
+                let cid = st.channel_id;
                 let mut recover = false;
+                let mut err_msg: Option<String> = None;
                 if let Some(sess) = st.dave_session.as_mut() {
                     match sess.process_welcome(welcome, expected_opt) {
                         Ok(()) => {
@@ -503,20 +514,23 @@ pub fn dave_handle_binary(frame: &[u8]) -> String {
                             }
                         }
                         Err(e) => {
-                            st.last_error = format!("welcome_err:{e}");
+                            err_msg = Some(format!("welcome_err:{e}"));
                             recover = true;
                         }
                     }
                     if recover {
                         actions.push(emit_dave_invalid_action(transition_id));
                         if let Some(ver) = NonZeroU16::new(if proto > 0 { proto } else { DAVE_PROTOCOL_VERSION }) {
-                            if sess.reinit(ver, st.user_id, st.channel_id, None).is_ok() {
+                            if sess.reinit(ver, uid, cid, None).is_ok() {
                                 if let Ok(kp) = sess.create_key_package() {
                                     actions.push(emit_dave_bin_action(26, &kp));
                                 }
                             }
                         }
                     }
+                }
+                if let Some(em) = err_msg {
+                    st.last_error = em;
                 }
             }
         }
@@ -748,20 +762,23 @@ pub fn decode_rx_udp_packet(packet: &[u8], out_pcm: &mut [f32]) -> usize {
     st.rx_packets = st.rx_packets.saturating_add(1);
 
     // DAVE decrypt layer when active for this SSRC's user_id
+    let rx_uid = st.ssrc_to_user.get(&ssrc).copied().unwrap_or(0);
+    let rx_dave_proto = st.dave_proto;
+    let mut rx_dave_ok = false;
+    let mut rx_dave_fail = false;
     let opus_bytes = if let Some(sess) = st.dave_session.as_mut() {
-        let uid = st.ssrc_to_user.get(&ssrc).copied().unwrap_or(0);
-        if st.dave_proto > 0 && sess.status() == SessionStatus::ACTIVE && uid != 0 {
-            match sess.decrypt(uid, MediaType::AUDIO, &payload) {
+        if rx_dave_proto > 0 && sess.status() == SessionStatus::ACTIVE && rx_uid != 0 {
+            match sess.decrypt(rx_uid, MediaType::AUDIO, &payload) {
                 Ok(plain) => {
-                    st.dave_rx_decrypted = st.dave_rx_decrypted.saturating_add(1);
+                    rx_dave_ok = true;
                     plain
                 }
                 Err(_) => {
-                    if sess.can_passthrough(uid) {
+                    if sess.can_passthrough(rx_uid) {
                         payload
                     } else {
-                        st.dave_rx_err = st.dave_rx_err.saturating_add(1);
-                        return 0;
+                        rx_dave_fail = true;
+                        Vec::new()
                     }
                 }
             }
@@ -771,6 +788,13 @@ pub fn decode_rx_udp_packet(packet: &[u8], out_pcm: &mut [f32]) -> usize {
     } else {
         payload
     };
+    if rx_dave_ok {
+        st.dave_rx_decrypted = st.dave_rx_decrypted.saturating_add(1);
+    }
+    if rx_dave_fail {
+        st.dave_rx_err = st.dave_rx_err.saturating_add(1);
+        return 0;
+    }
 
     if opus_bytes.is_empty() {
         return 0;
