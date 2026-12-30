@@ -201,7 +201,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v12.12 Pro")
+                                Text("v12.13 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -1335,12 +1335,12 @@ struct ControlCenterSheet: View {
                     }
                     .padding(.vertical, 2)
 
-                    Toggle("Aislamiento de Voz Apple (BT A2DP)", isOn: $preferences.btVoiceIsolationEnabled)
+                    Toggle("Aislamiento de Voz Limpio (BT A2DP)", isOn: $preferences.btVoiceIsolationEnabled)
                         .tint(discordGreen)
                 } header: {
                     Text("Shakaz 510k & Audio Bluetooth Hi-Fi")
                 } footer: {
-                    Text("Shakaz 510k nativo ARM64 (6 parches de shakaz/discord_voice.node + VideoToolbox/AVFoundation) + Aislamiento de Voz nativo de iOS en micrófono del iPhone con audífonos BT A2DP Stereo (AGC desactivado para >0 dBFS).")
+                    Text("Shakaz 510k nativo ARM64 (6 parches de shakaz/discord_voice.node + VideoToolbox/AVFoundation) + Aislamiento de Voz limpio nativo (micrófono direccional cardioide de Apple + supresor de ruido de fondo) en el micrófono del iPhone con audífonos BT A2DP Stereo, sin cortar tu audio ni el de los demás (>0 dBFS intacto).")
                 }
                 .listRowBackground(discordSurface)
 
@@ -1591,7 +1591,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v12.12 Pro")
+                    Text("Discord PC by lander v12.13 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

@@ -622,8 +622,15 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
 
         case 5: // Speaking
             if let ssrcVal = (d["ssrc"] as? NSNumber)?.uint32Value,
-               let uidStr = d["user_id"] as? String,
-               let uid = UInt64(uidStr) {
+               let uid = Self.parseVoiceUserId(d["user_id"]) {
+                discord_rs_voice_set_ssrc_user(ssrcVal, uid)
+            }
+            emitEvent(["type": "ws_relay", "raw": text])
+
+        case 12: // Video/Audio streams: maps audio_ssrc -> user_id for users who were ALREADY in the VC
+            // (Discord does not re-send op 5 for them). Without this per-user local mute / volume never matched.
+            if let ssrcVal = (d["audio_ssrc"] as? NSNumber)?.uint32Value, ssrcVal != 0,
+               let uid = Self.parseVoiceUserId(d["user_id"]) {
                 discord_rs_voice_set_ssrc_user(ssrcVal, uid)
             }
             emitEvent(["type": "ws_relay", "raw": text])
@@ -670,6 +677,12 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         default:
             break
         }
+    }
+
+    private static func parseVoiceUserId(_ raw: Any?) -> UInt64? {
+        if let str = raw as? String { return UInt64(str) }
+        if let num = raw as? NSNumber { return num.uint64Value }
+        return nil
     }
 
     private func handleWSBinary(_ data: Data) {

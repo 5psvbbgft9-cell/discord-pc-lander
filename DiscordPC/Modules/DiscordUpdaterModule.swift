@@ -331,7 +331,7 @@ final class DiscordUpdaterModule: ObservableObject {
                                 if (typeof ep.micMutedManual === "boolean") st.micMutedManual = ep.micMutedManual;
                                 if (typeof ep.muteMicOnMp3 === "boolean") st.muteMicOnMp3 = ep.muteMicOnMp3;
                             }
-                            if (br && typeof br.getMeter === "function") {
+                            if (st.mp3 && br && typeof br.getMeter === "function") {
                                 var gm = JSON.parse(br.getMeter() || "{}");
                                 if (typeof gm.isMp3Playing === "boolean" || typeof gm.isMp3Playing2 === "boolean") {
                                     st.mp3 = Boolean(gm.isMp3Playing || gm.isMp3Playing2);
@@ -419,11 +419,17 @@ final class DiscordUpdaterModule: ObservableObject {
                             if (wrapBridge() || tries > 30) clearInterval(waitIv);
                         }, 150);
                     }
-                    setInterval(function () {
-                        if (document.hidden) return;
-                        wrapBridge();
-                        syncFromBridge();
-                    }, 450);
+                    // v12.13: adaptive polling (450ms only while an MP3 is playing, otherwise ~3s) so the
+                    // main thread isn't serializing 200+ params + FFT meter every 450ms forever.
+                    (function pollLoop() {
+                        setTimeout(function () {
+                            if (!document.hidden) {
+                                wrapBridge();
+                                syncFromBridge();
+                            }
+                            pollLoop();
+                        }, st.mp3 ? 450 : 3000);
+                    })();
                 })();
             } catch (_) {}
         }

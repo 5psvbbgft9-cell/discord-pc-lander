@@ -14,6 +14,7 @@ struct LanderGuardRootView: View {
                 LanderGuardGateView(guardClient: guardClient)
             }
         }
+        .ignoresSafeArea(.keyboard, edges: .all)
         .task {
             guard !didStartBoot else { return }
             didStartBoot = true

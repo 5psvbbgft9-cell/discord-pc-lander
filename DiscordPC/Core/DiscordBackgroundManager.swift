@@ -482,7 +482,10 @@ struct DiscordBackgroundLayer: View {
     @ObservedObject private var voiceModule = DiscordVoiceModule.shared
 
     var body: some View {
-        let baseColor = Color(hexString: preferences.bgBaseHex)
+        // v12.13: with no custom background, use the exact Discord/pillarbox color so no #101116 strip can ever show.
+        let baseColor: Color = preferences.bgDisplayMode == .off
+            ? (preferences.pcAspectFit16x9 ? Color.black : Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255))
+            : Color(hexString: preferences.bgBaseHex)
         let tintColor = Color(hexString: preferences.bgTintHex)
         let accentColor = Color(hexString: preferences.bgAccentHex)
         let pauseMediaForVC = preferences.bgVideoPaused || voiceModule.isCallActive

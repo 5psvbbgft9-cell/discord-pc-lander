@@ -727,6 +727,12 @@ final class DiscordVoiceModule: ObservableObject {
                     $0.orientation == .front || $0.dataSourceName.localizedCaseInsensitiveContains("front")
                 })
             if let preferredSource {
+                // v12.13: Apple hardware directional beamforming rejects room noise behind/around the phone.
+                if DiscordPreferences.shared.btVoiceIsolationEnabled,
+                   let patterns = preferredSource.supportedPolarPatterns,
+                   patterns.contains(.cardioid) {
+                    try? preferredSource.setPreferredPolarPattern(.cardioid)
+                }
                 try? builtInMic.setPreferredDataSource(preferredSource)
             }
         }
@@ -1351,30 +1357,13 @@ final class DiscordVoiceModule: ObservableObject {
 
         let inputNode = engine.inputNode
 
-        // STEP 2: Enable Apple's native VoiceProcessingIO (enables iOS Control Center "Aislamiento de voz")
-        // on attempt 0 when user has enabled BT Voice Isolation, keeping AGC OFF (zero >0 dBFS limiter),
-        // ducking = .min (others' audio never dips), and AirPods locked on 48 kHz Stereo A2DP!
-        // If iOS rejects VPIO on an unusual BT headset, attempt 1 automatically drops to unified RemoteIO.
-        var vpioEnabled = false
-        if prefs.btVoiceIsolationEnabled && nativeMicRetryCount == 0 {
-            do {
-                try inputNode.setVoiceProcessingEnabled(true)
-                inputNode.isVoiceProcessingBypassed = false
-                inputNode.isVoiceProcessingAGCEnabled = false
-                if #available(iOS 17.0, *) {
-                    inputNode.voiceProcessingOtherAudioDuckingConfiguration =
-                        AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                            enableAdvancedDucking: ObjCBool(false),
-                            duckingLevel: .min
-                        )
-                }
-                if btPresentNow {
-                    selectPreferredBuiltInMic(on: session)
-                }
-                vpioEnabled = true
-            } catch {
-                vpioEnabled = false
-            }
+        // STEP 2 (v12.13): VoiceProcessingIO is NEVER enabled. iOS CoreAudio's VPIO cannot render to
+        // BluetoothA2DPOutput: it silently zeroes BOTH the mic and the engine output (nobody hears you,
+        // you hear nobody). Clean voice isolation is done natively instead: Apple hardware cardioid
+        // mic beamforming + a studio noise-floor expander inside NativeMicTapProcessor.
+        let vpioEnabled = false
+        if btPresentNow {
+            selectPreferredBuiltInMic(on: session)
         }
 
         // STEP 3: Read hardware format AFTER enabling VoiceProcessingIO (VPIO may change input rate/channels).
@@ -1404,7 +1393,7 @@ final class DiscordVoiceModule: ObservableObject {
         let chunkCallback = onNativeMicPCMChunk
         let counter = NativeMicChunkCounter()
         let telemetryThrottle = MicTapThrottle(minInterval: 0.30)
-        let processor = NativeMicTapProcessor(targetChunkSamples: 2048)
+        let processor = NativeMicTapProcessor(targetChunkSamples: 2048, isolation: prefs.btVoiceIsolationEnabled)
 
         // Install CoreAudio render-thread tap inside a `nonisolated static` helper to prevent
         // Xcode 16 / Swift 6 `@MainActor` closure isolation crashes on CoreAudio's IO thread!
@@ -1610,6 +1599,21 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     // Gentle voice presence lift (~1.8 kHz high-shelf) 1-pole low-pass state
     private var presenceLP: Float = 0.0
 
+    // v12.13 studio noise-floor expander (voice isolation): adaptive floor tracker + hysteresis gate
+    private let isolation: Bool
+    private var nfEnv: Float = 0.0
+    private var nfFloor: Float = 0.003
+    private var nfGain: Float = 1.0
+    private var nfOpen: Bool = false
+    private var nfHoldSamples: Int = 0
+    private var nfEnvAtk: Float = 0.01
+    private var nfEnvRel: Float = 0.0004
+    private var nfFloorDown: Float = 0.0004
+    private var nfFloorUp: Float = 0.0000026
+    private var nfGainAtk: Float = 0.005
+    private var nfGainRel: Float = 0.00014
+    private var nfHoldMax: Int = 8640
+
     // 2:1 anti-alias pair state when hardware rate >= 40 kHz -> 24 kHz output
     private var decimatePending: Bool = false
     private var decimateCarry: Float = 0.0
@@ -1625,7 +1629,8 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     private var accumulatedSamples: Int = 0
     private var accumulatedPeak: Float = 0.0
 
-    init(targetChunkSamples: Int = 2048) {
+    init(targetChunkSamples: Int = 2048, isolation: Bool = false) {
+        self.isolation = isolation
         let cap = max(512, targetChunkSamples)
         self.targetChunkSamples = cap
         self.pcmBytes = [UInt8](repeating: 0, count: cap * 2)
@@ -1645,6 +1650,13 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             let srFloat = Float(hwSr)
             hpAlpha = 1.0 / (1.0 + (2.0 * Float.pi * 80.0) / srFloat)
             lpAlpha = 1.0 - expf((-2.0 * Float.pi * 1_800.0) / srFloat)
+            nfEnvAtk = 1.0 - expf(-1.0 / (0.003 * srFloat))
+            nfEnvRel = 1.0 - expf(-1.0 / (0.050 * srFloat))
+            nfFloorDown = 1.0 - expf(-1.0 / (0.060 * srFloat))
+            nfFloorUp = 1.0 - expf(-1.0 / (8.0 * srFloat))
+            nfGainAtk = 1.0 - expf(-1.0 / (0.004 * srFloat))
+            nfGainRel = 1.0 - expf(-1.0 / (0.140 * srFloat))
+            nfHoldMax = Int(0.18 * srFloat)
             decimatePending = false
             decimateCarry = 0.0
             accumulatedSamples = 0
@@ -1665,8 +1677,18 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
 
         // Shakaz ARM64 raw capture baseline: clean +6.5 dB headroom lift with transparent ceiling
         // (mirrors shakaz/discord_voice.node Patch #1 limiter bypass + Patch #5/#6 float32 boost)
-        let baseGain: Float = 2.05
-        let presenceBoost: Float = 0.26
+        // With voice isolation ON the room-noise amplification is removed: lower makeup gain + softer
+        // presence shelf (the old +6.2 dB / +1.8 kHz lift boosted hiss by ~8 dB).
+        let iso = isolation
+        let baseGain: Float = iso ? 1.75 : 2.05
+        let presenceBoost: Float = iso ? 0.10 : 0.26
+        var env = nfEnv
+        var floorV = nfFloor
+        var gGain = nfGain
+        var gOpen = nfOpen
+        var hold = nfHoldSamples
+        let envAtk = nfEnvAtk, envRel = nfEnvRel, floorDown = nfFloorDown, floorUp = nfFloorUp
+        let gainAtk = nfGainAtk, gainRel = nfGainRel, holdMax = nfHoldMax
         let limiterKnee: Float = 0.90
         let limiterHeadroom: Float = 0.095 // Transparent high-headroom ceiling at 0.995 (less premature BT compression)
 
@@ -1687,9 +1709,32 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             hpX = dcOut
             hpY = hpOut
 
+            // 2b. Studio noise-floor expander (only when Voice Isolation is on): tracks the room floor and
+            // smoothly closes (-15 dB) between words while speech passes at unity (zero artifacts >0 dBFS).
+            var gated = hpOut
+            if iso {
+                let a = abs(hpOut)
+                env += (a > env ? envAtk : envRel) * (a - env)
+                if env < floorV {
+                    floorV += floorDown * (env - floorV)
+                } else {
+                    floorV += floorUp * (env - floorV)
+                }
+                if floorV < 0.0004 { floorV = 0.0004 } else if floorV > 0.012 { floorV = 0.012 }
+                if env > floorV * 2.8 {
+                    gOpen = true
+                    hold = holdMax
+                } else if gOpen && env < floorV * 1.8 {
+                    if hold > 0 { hold -= 1 } else { gOpen = false }
+                }
+                let targetG: Float = gOpen ? 1.0 : 0.18
+                gGain += (targetG > gGain ? gainAtk : gainRel) * (targetG - gGain)
+                gated = hpOut * gGain
+            }
+
             // 3. Clean voice presence lift (+1.8 dB clarity shelf above ~1.8 kHz)
-            lp += lpA * (hpOut - lp)
-            let present = hpOut + presenceBoost * (hpOut - lp)
+            lp += lpA * (gated - lp)
+            let present = gated + presenceBoost * (gated - lp)
 
             // 4. 1.85x baseline boost + smooth soft-knee tanh peak limiter
             let boosted = present * baseGain
@@ -1750,6 +1795,11 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         hpPrevX = hpX.isFinite ? hpX : 0.0
         hpPrevY = hpY.isFinite ? hpY : 0.0
         presenceLP = lp.isFinite ? lp : 0.0
+        nfEnv = env.isFinite ? env : 0.0
+        nfFloor = floorV.isFinite ? floorV : 0.003
+        nfGain = gGain.isFinite ? gGain : 1.0
+        nfOpen = gOpen
+        nfHoldSamples = hold
 
         return emitted
     }

@@ -590,6 +590,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     var onResetZoom: (() -> Void)?
 
     private var lastAppliedSize: CGSize = .zero
+    // v12.13: keyboard height-pin (a transient safe-area/keyboard height dip must NEVER relayout or fire window.resize)
+    private var keyboardPinActive: Bool = false
+    private var keyboardPinReleaseWork: DispatchWorkItem?
     private var lastAppliedSafeArea: UIEdgeInsets = .zero
     private var lastAppliedRespectSafeArea: Bool = true
     private var lastAppliedPCAspect16x9: Bool = false
@@ -721,6 +724,21 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     }
 
     @objc private func handleKeyboardNotification(_ notification: Notification) {
+        let kbName = notification.name
+        if kbName == UIResponder.keyboardWillShowNotification
+            || kbName == UIResponder.keyboardWillChangeFrameNotification
+            || kbName == UIResponder.keyboardDidShowNotification {
+            keyboardPinReleaseWork?.cancel()
+            keyboardPinActive = true
+        } else if kbName == UIResponder.keyboardWillHideNotification
+                    || kbName == UIResponder.keyboardDidHideNotification {
+            keyboardPinReleaseWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.keyboardPinActive = false
+            }
+            keyboardPinReleaseWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+        }
         lockScrollForKeyboard()
         if notification.name == UIResponder.keyboardWillShowNotification
             || notification.name == UIResponder.keyboardDidShowNotification
@@ -1083,6 +1101,14 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let viewWidth = bounds.width
         let viewHeight = bounds.height
         guard viewWidth > 50, viewHeight > 50 else { return }
+
+        // v12.13: while the keyboard is up/animating, ignore pure height dips of the container
+        // (same width, < 80pt shorter) so Discord never gets a bogus resize + no bottom line shows.
+        if keyboardPinActive, !force, lastAppliedSize.height > 50,
+           abs(viewWidth - lastAppliedSize.width) <= 1.5,
+           viewHeight < lastAppliedSize.height, lastAppliedSize.height - viewHeight < 80 {
+            return
+        }
 
         let isLandscape = currentIsLandscape()
         let stage = stageGeometry(viewWidth: viewWidth, viewHeight: viewHeight, isLandscape: isLandscape)
@@ -1966,7 +1992,7 @@ struct DesktopWebView: UIViewRepresentable {
             // 720p -> 960px / 1080p & Source -> 1152px @ 8-10 FPS, JPEG 0.68 (crisp text + tiny RAM),
             // gracefully dropping to 720px @ 5 FPS (JPEG 0.54) on dual-stream or memory pressure,
             // and pausing 2s on didReceiveMemoryWarning so iOS Jetsam NEVER kills WebContent!
-            screenShareTargetWidth = max(720, min(2560, width))
+            screenShareTargetWidth = max(720, min(1920, width))
             let clampedFps = max(8, min(30, fps))
             screenShareFrameIntervalNs = UInt64(1_000_000_000 / clampedFps)
             screenShareAwaitingAck = false
@@ -2431,7 +2457,7 @@ struct DesktopWebView: UIViewRepresentable {
             case "screenShareUpdate":
                 if let sessionId = body["sessionId"] as? String, sessionId == activeScreenShareSessionId {
                     if let width = (body["width"] as? NSNumber)?.intValue {
-                        screenShareTargetWidth = max(720, min(2560, width))
+                        screenShareTargetWidth = max(720, min(1920, width))
                     }
                     if let fps = (body["fps"] as? NSNumber)?.intValue {
                         let clampedFps = max(8, min(30, fps))
@@ -2512,13 +2538,9 @@ struct DesktopWebView: UIViewRepresentable {
                 // v10.31 ANTI-JETSAM VC CHAT SWITCH:
                 // When opening a chat channel while in VC, trim host URLCache immediately and on <=6.5 GB iPhones
                 // purge WebKit decoded bitmap MemoryCache (rate-limited) so opening GIF/media chats NEVER hits Jetsam!
-                let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
-                let nowSec = CFAbsoluteTimeGetCurrent()
-                let shouldPurgeWK = (ramGB <= 6.5) && ((nowSec - lastVcChatMemPurgeAt) >= 8.0)
-                if shouldPurgeWK {
-                    lastVcChatMemPurgeAt = nowSec
-                }
-                trimTransientMemory(includeWebMemory: false, purgeWebKitMemoryCache: shouldPurgeWK, lowMem: false)
+                // v12.13: NEVER purge WKWebsiteDataTypeMemoryCache on a channel switch (it wiped decoded
+                // avatars/icons/emojis mid-render = the channel-switch lag). Only real memory warnings purge it.
+                URLCache.shared.removeAllCachedResponses()
 
             case "callEnded":
                 resetNativeMicIPC()

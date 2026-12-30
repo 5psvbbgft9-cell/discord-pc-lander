@@ -859,11 +859,18 @@ enum DesktopIdentityScripts {
                         : (typeof state.inputVolume === "number" ? state.inputVolume : null);
                     const inputDev = (ctxDef && typeof ctxDef.inputDeviceId === "string") ? ctxDef.inputDeviceId : null;
                     const outputDev = (ctxDef && typeof ctxDef.outputDeviceId === "string") ? ctxDef.outputDeviceId : null;
-                    return { rawVol, inputDev, outputDev };
+                    const rawOutVol = (ctxDef && typeof ctxDef.outputVolume === "number")
+                        ? ctxDef.outputVolume
+                        : (typeof state.outputVolume === "number" ? state.outputVolume : null);
+                    const localMutes = (ctxDef && ctxDef.localMutes && typeof ctxDef.localMutes === "object") ? ctxDef.localMutes : null;
+                    const localVolumes = (ctxDef && ctxDef.localVolumes && typeof ctxDef.localVolumes === "object") ? ctxDef.localVolumes : null;
+                    return { rawVol, inputDev, outputDev, rawOutVol, localMutes, localVolumes };
                 } catch (_) {
                     return null;
                 }
             }
+
+            window.__landerParseMediaEngine = parseDiscordMediaEngineVolume;
 
             function scalarToProgressiveGain(v) {
                 if (!Number.isFinite(v) || v <= 0.004) return 0.0;
@@ -940,6 +947,55 @@ enum DesktopIdentityScripts {
             // whose gain starts at 0. Mirroring those 0-gain nodes back into C.discordInputVolGain created a
             // permanent silence deadlock (Discord Error: 3002). Input Volume is synced EXCLUSIVELY from
             // MediaEngineStore, FluxDispatcher AUDIO_SET_INPUT_VOLUME, and the real Input Volume DOM slider.
+            // v12.13 OUTPUT VOLUME + PER-USER LOCAL MUTE/VOLUME: applied straight from Discord's persisted
+            // MediaEngineStore snapshot (works even when Webpack hooks are not wired yet / Discord renames internals).
+            window.__landerSetDiscordOutputVol = function (norm) {
+                try {
+                    if (!Number.isFinite(norm)) return;
+                    const v = Math.max(0.0, Math.min(2.0, Number(norm)));
+                    const changed = window.__landerDiscordOutputVol !== v;
+                    window.__landerDiscordOutputVol = v;
+                    if (!changed) return;
+                    if (window.__landerHookBridge && typeof window.__landerHookBridge.syncOutputVol === "function") {
+                        try { window.__landerHookBridge.syncOutputVol(v); } catch (_) {}
+                    }
+                    if (typeof window.__landerSyncNativeAudioState === "function") {
+                        try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                    }
+                } catch (_) {}
+            };
+            window.__landerLastLocalAudioIds = window.__landerLastLocalAudioIds || new Set();
+            window.__landerApplyMediaEngineSnapshot = function (info) {
+                try {
+                    if (!info) return;
+                    if (typeof info.rawOutVol === "number" && info.rawOutVol >= 0 && info.rawOutVol <= 200) {
+                        window.__landerSetDiscordOutputVol(info.rawOutVol / 100.0);
+                    }
+                    if (info.localMutes || info.localVolumes) {
+                        const ids = new Set(window.__landerLastLocalAudioIds);
+                        if (info.localMutes) for (const k of Object.keys(info.localMutes)) ids.add(String(k));
+                        if (info.localVolumes) for (const k of Object.keys(info.localVolumes)) ids.add(String(k));
+                        if (window.__landerKnownVoiceUserIds) for (const k of window.__landerKnownVoiceUserIds) ids.add(String(k));
+                        const list = [];
+                        for (const uid of ids) {
+                            const muted = Boolean(info.localMutes && info.localMutes[uid]);
+                            let vol = 1.0;
+                            if (info.localVolumes && typeof info.localVolumes[uid] === "number") {
+                                const raw = info.localVolumes[uid];
+                                vol = Math.max(0.0, Math.min(2.0, raw > 2.5 ? raw / 100.0 : raw));
+                            }
+                            list.push({ userId: uid, muted: muted, volume: vol });
+                            if (muted || vol !== 1.0) window.__landerLastLocalAudioIds.add(uid);
+                        }
+                        if (list.length) {
+                            const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.landerOpusTx;
+                            if (h && typeof h.postMessage === "function") {
+                                h.postMessage({ op: "nativeUserAudio", json: JSON.stringify(list) }).catch(() => {});
+                            }
+                        }
+                    }
+                } catch (_) {}
+            };
             let initialRawInputDev = "";
             let initialRawOutputDev = "";
             try {
@@ -950,6 +1006,7 @@ enum DesktopIdentityScripts {
                     }
                     if (typeof initEngine.inputDev === "string") initialRawInputDev = initEngine.inputDev;
                     if (typeof initEngine.outputDev === "string") initialRawOutputDev = initEngine.outputDev;
+                    window.__landerApplyMediaEngineSnapshot(initEngine);
                 }
             } catch (_) {}
             window.__landerDiscordInputVol = currentDiscordInputVol;
@@ -968,6 +1025,7 @@ enum DesktopIdentityScripts {
                             if (key === "MediaEngineStore" && typeof value === "string") {
                                 const info = parseDiscordMediaEngineVolume(value);
                                 if (info) {
+                                    window.__landerApplyMediaEngineSnapshot(info);
                                     let volChangedInWrite = false;
                                     if (typeof info.rawVol === "number" && info.rawVol >= 0 && info.rawVol <= 200) {
                                         if (Math.abs(info.rawVol - lastSavedVol) > 0.05) {
@@ -1250,6 +1308,86 @@ enum DesktopIdentityScripts {
                 window.addEventListener("input", onSliderInputOrChange, { capture: true, passive: true });
                 window.addEventListener("change", onSliderInputOrChange, { capture: true, passive: true });
 
+                // v12.13 OUTPUT VOLUME SLIDER (Volumen de salida): live DOM tracking at 60 fps, mirrors the input slider.
+                const OUTPUT_VOL_MATCH_RE = /volumen de salida|output volume|volumen del altavoz|speaker volume/i;
+                let activeOutputSlider = null;
+                let outRafPending = false;
+                let outMoveBound = false;
+                function isOutputVolumeSlider(el) {
+                    if (!el || typeof el.getAttribute !== "function") return false;
+                    let t = (el.getAttribute("aria-label") || "") + " " + (el.getAttribute("aria-valuetext") || "");
+                    const lb = el.getAttribute("aria-labelledby");
+                    if (lb) {
+                        for (const id of lb.split(/\s+/)) {
+                            const r = id && document.getElementById(id);
+                            if (r) t += " " + (r.textContent || "");
+                        }
+                    }
+                    if (OUTPUT_VOL_MATCH_RE.test(t)) return true;
+                    let parent = el.parentElement;
+                    for (let d = 0; d < 5 && parent; d++) {
+                        if (parent.querySelectorAll('[role="slider"], input[type="range"]').length > 1) break;
+                        const txt = (parent.textContent || "").trim();
+                        if (txt.length > 0 && txt.length <= 220) {
+                            if (OUTPUT_VOL_MATCH_RE.test(txt)) return true;
+                            if (INPUT_VOL_MATCH_RE.test(txt)) return false;
+                        }
+                        parent = parent.parentElement;
+                    }
+                    return false;
+                }
+                function applyOutputSlider(sl) {
+                    if (!sl) return;
+                    const v = readSliderScalar(sl);
+                    if (v !== null && typeof window.__landerSetDiscordOutputVol === "function") {
+                        window.__landerSetDiscordOutputVol(v);
+                    }
+                }
+                const scheduleOutputSliderSync = () => {
+                    if (!activeOutputSlider || outRafPending) return;
+                    outRafPending = true;
+                    const raf = window.requestAnimationFrame || ((cb) => setTimeout(cb, 16));
+                    raf(() => { outRafPending = false; applyOutputSlider(activeOutputSlider); });
+                };
+                const onOutStart = (e) => {
+                    const sl = findSliderNear(e.target);
+                    if (sl && isOutputVolumeSlider(sl)) {
+                        activeOutputSlider = sl;
+                        applyOutputSlider(sl);
+                        if (!outMoveBound) {
+                            outMoveBound = true;
+                            window.addEventListener("pointermove", scheduleOutputSliderSync, { capture: true, passive: true });
+                            window.addEventListener("touchmove", scheduleOutputSliderSync, { capture: true, passive: true });
+                        }
+                    }
+                };
+                const onOutEnd = (e) => {
+                    if (outMoveBound) {
+                        outMoveBound = false;
+                        window.removeEventListener("pointermove", scheduleOutputSliderSync, { capture: true });
+                        window.removeEventListener("touchmove", scheduleOutputSliderSync, { capture: true });
+                    }
+                    const sl = activeOutputSlider;
+                    if (!sl) return;
+                    applyOutputSlider(sl);
+                    setTimeout(() => { applyOutputSlider(sl); if (!document.contains(sl)) activeOutputSlider = null; }, 90);
+                };
+                const onOutInput = (e) => {
+                    const sl = findSliderNear(e.target);
+                    if (sl && isOutputVolumeSlider(sl)) {
+                        activeOutputSlider = sl;
+                        scheduleOutputSliderSync();
+                    }
+                };
+                window.addEventListener("pointerdown", onOutStart, { capture: true, passive: true });
+                window.addEventListener("touchstart", onOutStart, { capture: true, passive: true });
+                window.addEventListener("click", onOutStart, { capture: true, passive: true });
+                window.addEventListener("pointerup", onOutEnd, { capture: true, passive: true });
+                window.addEventListener("pointercancel", onOutEnd, { capture: true, passive: true });
+                window.addEventListener("touchend", onOutEnd, { capture: true, passive: true });
+                window.addEventListener("input", onOutInput, { capture: true, passive: true });
+                window.addEventListener("change", onOutInput, { capture: true, passive: true });
+
                 // v10.13 ROCK-SOLID NATIVE WEBPACK HOOK (Webpack 5 numeric chunk ID + dispatch intercept + persistent retry):
                 // 1) Hooks FluxDispatcher (subscribe + dispatch wrap) AND MediaEngineStore.addChangeListener(getInputVolume)
                 //    so BOTH Discord's ^ mic-dropdown slider AND Voice Settings slider scale smoothly 0%-200% with ZERO audio drop!
@@ -1290,8 +1428,22 @@ enum DesktopIdentityScripts {
                 function readUserAudioFromStore(store, uid) {
                     let muted = false;
                     let vol = 1.0;
-                    if (!store || !uid) return { muted, volume: vol };
+                    if (!uid) return { muted, volume: vol };
                     const sUid = String(uid);
+                    if (!store || (typeof store.isLocalMute !== "function" && typeof store.getLocalVolume !== "function")) {
+                        // v12.13: Webpack store not wired yet -> read Discord's persisted MediaEngineStore snapshot instead
+                        try {
+                            const snap = window.__landerParseMediaEngine && window.__landerParseMediaEngine(window.localStorage.getItem("MediaEngineStore"));
+                            if (snap) {
+                                if (snap.localMutes) muted = Boolean(snap.localMutes[sUid]);
+                                if (snap.localVolumes && typeof snap.localVolumes[sUid] === "number") {
+                                    const rawV = snap.localVolumes[sUid];
+                                    vol = Math.max(0.0, Math.min(2.0, rawV > 2.5 ? rawV / 100.0 : rawV));
+                                }
+                            }
+                        } catch (_) {}
+                        return { muted, volume: vol };
+                    }
                     try {
                         if (typeof store.isLocalMute === "function") {
                             muted = Boolean(store.isLocalMute(sUid, "default"));
@@ -1342,6 +1494,13 @@ enum DesktopIdentityScripts {
                             }
                         }
                         for (const id of window.__landerKnownVoiceUserIds) idSet.add(id);
+                        if (!store || typeof store.getState !== "function") {
+                            try {
+                                const snap = window.__landerParseMediaEngine && window.__landerParseMediaEngine(window.localStorage.getItem("MediaEngineStore"));
+                                if (snap && snap.localMutes) for (const k of Object.keys(snap.localMutes)) idSet.add(String(k));
+                                if (snap && snap.localVolumes) for (const k of Object.keys(snap.localVolumes)) idSet.add(String(k));
+                            } catch (_) {}
+                        }
                         if (store && typeof store.getState === "function") {
                             try {
                                 const st = store.getState();
@@ -1646,8 +1805,10 @@ enum DesktopIdentityScripts {
                         for (let i = 0; i < keys.length; i++) {
                             const modKey = keys[i];
                             if (scannedWebpackKeys.has(modKey)) continue;
-                            scannedWebpackKeys.add(modKey);
                             const mod = cache[modKey];
+                            // v12.13: only mark FULLY LOADED modules as scanned (half-initialised ones were skipped forever)
+                            if (!mod || mod.loaded === false) continue;
+                            scannedWebpackKeys.add(modKey);
                             const ex = mod && mod.exports;
                             if (!ex || (typeof ex !== "object" && typeof ex !== "function")) continue;
                             inspectObj(ex);
@@ -1673,7 +1834,7 @@ enum DesktopIdentityScripts {
                             }
                             if (nativeWebpackWired && nativeMediaStoreWired && nativeGoLiveUnlocked) return true;
                         }
-                        return nativeWebpackWired && nativeMediaStoreWired;
+                        return nativeWebpackWired && nativeMediaStoreWired && nativeGoLiveUnlocked;
                     } catch (_) {
                         return false;
                     }
@@ -1684,7 +1845,7 @@ enum DesktopIdentityScripts {
                     let wpTries = 0;
                     const wpTimer = setInterval(() => {
                         wpTries++;
-                        if (tryNativeWebpackHooks() || wpTries >= 8) {
+                        if (tryNativeWebpackHooks() || wpTries >= 60) {
                             clearInterval(wpTimer);
                         }
                     }, 2800);
@@ -1699,6 +1860,9 @@ enum DesktopIdentityScripts {
                         try {
                             if (this && this.__landerIsLocalMic && cloned) {
                                 cloned.__landerIsLocalMic = true;
+                            }
+                            if (this && this.__landerIsScreenShare && cloned) {
+                                cloned.__landerIsScreenShare = true;
                             }
                         } catch (_) {}
                         return cloned;
@@ -3671,8 +3835,43 @@ enum DesktopIdentityScripts {
                 if (typeof window.__landerAttachShakazToPC === "function") {
                     window.__landerAttachShakazToPC(pc);
                 }
+                // v12.13 GO LIVE QUALITY: the screen-share sender is created AFTER the PC connected, so the old
+                // one-shot unlock never touched it (WebRTC then starts at ~300 kbps and downscales to 320p).
+                // Re-apply on every (re)negotiation / track attach with retries until encodings exist.
+                pc.__landerApplyScreenShareBitrate = () => {
+                    try {
+                        const senders = typeof pc.getSenders === "function" ? pc.getSenders() : [];
+                        for (const s of senders) {
+                            if (!s || !s.track || s.track.kind !== "video" || !s.track.__landerIsScreenShare) continue;
+                            if (typeof s.getParameters !== "function" || typeof s.setParameters !== "function") continue;
+                            const params = s.getParameters();
+                            if (!params || !Array.isArray(params.encodings) || params.encodings.length === 0) continue;
+                            let tw = 1280;
+                            try { tw = Math.max(Number(s.track.getSettings().width) || 1280, 640); } catch (_) {}
+                            const bps = tw >= 1800 ? 8000000 : (tw >= 1200 ? 5500000 : 3500000);
+                            const enc = params.encodings[0];
+                            if (params.degradationPreference === "maintain-resolution" && enc.maxBitrate === bps && enc.scaleResolutionDownBy === 1.0) continue;
+                            params.degradationPreference = "maintain-resolution";
+                            enc.scaleResolutionDownBy = 1.0;
+                            enc.maxBitrate = bps;
+                            try { enc.networkPriority = "high"; enc.priority = "high"; } catch (_) {}
+                            s.setParameters(params).catch(() => {});
+                        }
+                    } catch (_) {}
+                };
+                pc.__landerScheduleScreenShareBitrate = () => {
+                    for (const d of [0, 250, 900, 2200, 5000, 10000]) {
+                        setTimeout(() => { if (pc.__landerApplyScreenShareBitrate) pc.__landerApplyScreenShareBitrate(); }, d);
+                    }
+                };
+                try {
+                    pc.addEventListener("negotiationneeded", () => pc.__landerScheduleScreenShareBitrate());
+                    pc.addEventListener("signalingstatechange", () => {
+                        if (pc.signalingState === "stable") pc.__landerScheduleScreenShareBitrate();
+                    });
+                } catch (_) {}
                 const applyBitrateCapUnlock = () => {
-                    if (pc.__landerBitrateApplied) return;
+                    if (pc.__landerBitrateApplied) { pc.__landerScheduleScreenShareBitrate(); return; }
                     pc.__landerBitrateApplied = true;
                     try {
                         const senders = typeof pc.getSenders === "function" ? pc.getSenders() : [];
@@ -3728,6 +3927,13 @@ enum DesktopIdentityScripts {
                         const res = origTrackFn.apply(this, args);
                         if (this && !this.__landerSelfLoopback) {
                             registerTrackedPC(this);
+                            try {
+                                const a0 = args[0];
+                                const tk = (a0 && a0.kind) ? a0 : null;
+                                if (tk && tk.kind === "video" && tk.__landerIsScreenShare && this.__landerScheduleScreenShareBitrate) {
+                                    this.__landerScheduleScreenShareBitrate();
+                                }
+                            } catch (_) {}
                             if (typeof window.__landerAttachDirectShakazNow === "function") {
                                 const pcRef = this;
                                 Promise.resolve().then(() => {
@@ -4633,9 +4839,19 @@ enum DesktopIdentityScripts {
                             const bin = atob(b64);
                             const len = bin.length;
                             const bytes = new Uint8Array(len);
-                            for (let i = 0; i < len; i++) {
-                                bytes[i] = bin.charCodeAt(i);
+                            // 8x unrolled copy (the plain per-byte loop dominated main-thread time at high fps)
+                            let bi = 0;
+                            for (; bi + 8 <= len; bi += 8) {
+                                bytes[bi] = bin.charCodeAt(bi);
+                                bytes[bi + 1] = bin.charCodeAt(bi + 1);
+                                bytes[bi + 2] = bin.charCodeAt(bi + 2);
+                                bytes[bi + 3] = bin.charCodeAt(bi + 3);
+                                bytes[bi + 4] = bin.charCodeAt(bi + 4);
+                                bytes[bi + 5] = bin.charCodeAt(bi + 5);
+                                bytes[bi + 6] = bin.charCodeAt(bi + 6);
+                                bytes[bi + 7] = bin.charCodeAt(bi + 7);
                             }
+                            for (; bi < len; bi++) bytes[bi] = bin.charCodeAt(bi);
                             const blob = new Blob([bytes], { type: "image/jpeg" });
                             createImageBitmap(blob).then((bmp) => {
                                 try {
@@ -4704,7 +4920,10 @@ enum DesktopIdentityScripts {
                         const repFps = (typeof rFps === "number" && rFps >= 10 && rFps <= 60) ? Math.round(rFps) : 30;
                         const rW = typeof vc.width === "number" ? vc.width : (vc.width && (vc.width.ideal || vc.width.max || vc.width.exact));
                         const rH = typeof vc.height === "number" ? vc.height : (vc.height && (vc.height.ideal || vc.height.max || vc.height.exact));
-                        const hCap = remoteVideoActiveNow ? 1280 : 2560;
+                        // v12.13: NEVER allocate a 2560x1440 encode canvas (instant Jetsam at 2K/3K/4K virtual UI);
+                        // 1080p max (1600 when the virtual UI is >= 2400px wide), 1280 while watching someone else's stream.
+                        const vWide = Number(window.__landerVirtualWidth) || 0;
+                        const hCap = remoteVideoActiveNow ? 1280 : (vWide >= 2400 ? 1600 : 1920);
                         let dLong = 1920;
                         if ((typeof rW === "number" && rW >= 2000) || (typeof rH === "number" && rH >= 1200)) {
                             dLong = 2560;
@@ -5467,7 +5686,7 @@ enum DesktopIdentityScripts {
                     "/* ZERO universal '*' or ':has()' selectors so opening Edit Channel / Settings / switching servers is instant! */",
                     "[class*='backdrop_'], [class*='blur_'], [class*='glass_'], [class*='popout_'], [class*='menu_'] { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; -webkit-filter: none !important; filter: none !important; }",
                     "[class*='scroller_'] { -webkit-overflow-scrolling: touch !important; overscroll-behavior: contain !important; contain: layout style !important; }",
-                    "[id^='chat-messages-'] { contain: layout style !important; content-visibility: auto !important; contain-intrinsic-size: auto 72px !important; }",
+                    "/* v12.13: NO content-visibility on chat messages (it caused cascading ResizeObserver relayouts on every channel switch) */",
                     "[class*='membersWrap_'], [class*='tile_'], [class*='participant_'], [class*='member_'], [class*='voiceUser_'] { contain: layout style !important; }",
                     "[class*='messageListItem_'], [class*='channel_'], [class*='listItem_'], [class*='member_'], [class*='voiceUser_'], [class*='interactive_'], [class*='containerDefault_'] { transition: none !important; }",
                     "[class*='layer_'], [class*='standardSidebarView_'], [class*='modal_'], [class*='modalRoot_'], [class*='popout_'], [class*='menu_'], [class*='backdrop_'] { transition: none !important; animation: none !important; }",
@@ -5782,7 +6001,11 @@ enum DesktopIdentityScripts {
                 // v12.3 SAFE POPOUT VIEWPORT CLAMP:
                 // ONLY clamp anchored floating popouts/menus (NEVER full-viewport Settings / Profile [role='dialog'] layers,
                 // which use inset:0 + flex centering — touching top/bottom on those cropped Settings & Profile modals!).
-                setTimeout(() => {
+                // v12.13: skip entirely for channel-list taps (switching channels) and coalesce rapid taps.
+                const isChannelListTap = Boolean(target.closest("[data-list-item-id^='channels___'], [data-list-item-id^='private-channels'], [data-list-item-id^='guildsnav']"));
+                if (window.__landerPopoutClampTimer) { clearTimeout(window.__landerPopoutClampTimer); window.__landerPopoutClampTimer = 0; }
+                if (!isChannelListTap) window.__landerPopoutClampTimer = setTimeout(() => {
+                    window.__landerPopoutClampTimer = 0;
                     try {
                         const vh = (window.__landerVirtualHeight > 180) ? window.__landerVirtualHeight : (window.innerHeight || 600);
                         const vw = (window.__landerVirtualWidth > 180) ? window.__landerVirtualWidth : (window.innerWidth || 1000);
@@ -6031,10 +6254,10 @@ enum DesktopIdentityScripts {
                         const origCW = Object.getOwnPropertyDescriptor(Element.prototype, "clientWidth");
                         const origCH = Object.getOwnPropertyDescriptor(Element.prototype, "clientHeight");
                         if (origCW && origCW.get) {
-                            Object.defineProperty(Element.prototype, "clientWidth", {
+                            Object.defineProperty(document.documentElement, "clientWidth", {
                                 configurable: true,
                                 get() {
-                                    if (this === document.documentElement && window.__landerVirtualWidth > 0) {
+                                    if (window.__landerVirtualWidth > 0) {
                                         return Math.round(window.__landerVirtualWidth);
                                     }
                                     return origCW.get.call(this);
@@ -6042,10 +6265,10 @@ enum DesktopIdentityScripts {
                             });
                         }
                         if (origCH && origCH.get) {
-                            Object.defineProperty(Element.prototype, "clientHeight", {
+                            Object.defineProperty(document.documentElement, "clientHeight", {
                                 configurable: true,
                                 get() {
-                                    if (this === document.documentElement && window.__landerVirtualHeight > 0) {
+                                    if (window.__landerVirtualHeight > 0) {
                                         return Math.round(window.__landerVirtualHeight);
                                     }
                                     return origCH.get.call(this);
