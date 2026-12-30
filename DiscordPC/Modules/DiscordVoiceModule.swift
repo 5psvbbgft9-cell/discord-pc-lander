@@ -2062,6 +2062,40 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         return []
     }
 
+    private func runForwardFFT512(setup: FFTSetup) {
+        let half = fftHalf
+        specReal.withUnsafeMutableBufferPointer { rBuf in
+            specImag.withUnsafeMutableBufferPointer { iBuf in
+                guard let rp = rBuf.baseAddress, let ip = iBuf.baseAddress else { return }
+                var split = DSPSplitComplex(realp: rp, imagp: ip)
+                specFrame.withUnsafeBufferPointer { fBuf in
+                    guard let fp = fBuf.baseAddress else { return }
+                    fp.withMemoryRebound(to: DSPComplex.self, capacity: half) { cPtr in
+                        vDSP_ctoz(cPtr, 2, &split, 1, vDSP_Length(half))
+                    }
+                }
+                vDSP_fft_zrip(setup, &split, 1, vDSP_Length(9), FFTDirection(kFFTDirection_Forward))
+            }
+        }
+    }
+
+    private func runInverseFFT512(setup: FFTSetup) {
+        let half = fftHalf
+        specReal.withUnsafeMutableBufferPointer { rBuf in
+            specImag.withUnsafeMutableBufferPointer { iBuf in
+                guard let rp = rBuf.baseAddress, let ip = iBuf.baseAddress else { return }
+                var split = DSPSplitComplex(realp: rp, imagp: ip)
+                vDSP_fft_zrip(setup, &split, 1, vDSP_Length(9), FFTDirection(kFFTDirection_Inverse))
+                specFrame.withUnsafeMutableBufferPointer { fBuf in
+                    guard let fp = fBuf.baseAddress else { return }
+                    fp.withMemoryRebound(to: DSPComplex.self, capacity: half) { cPtr in
+                        vDSP_ztoc(&split, 1, cPtr, 2, vDSP_Length(half))
+                    }
+                }
+            }
+        }
+    }
+
     private func runSpectralVoiceIsolationFrame() {
         guard let setup = fftSetup else { return }
         let N = fftN
@@ -2077,217 +2111,188 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         }
         let frameRms = sqrtf(sqSum / Float(N))
 
-        specReal.withUnsafeMutableBufferPointer { rBuf in
-            specImag.withUnsafeMutableBufferPointer { iBuf in
-                guard let rp = rBuf.baseAddress, let ip = iBuf.baseAddress else { return }
-                var split = DSPSplitComplex(realp: rp, imagp: ip)
+        runForwardFFT512(setup: setup)
 
-                specFrame.withUnsafeBufferPointer { fBuf in
-                    guard let fp = fBuf.baseAddress else { return }
-                    fp.withMemoryRebound(to: DSPComplex.self, capacity: half) { cPtr in
-                        vDSP_ctoz(cPtr, 2, &split, 1, vDSP_Length(half))
-                    }
-                }
-
-                vDSP_fft_zrip(setup, &split, 1, vDSP_Length(9), FFTDirection(kFFTDirection_Forward))
-
-                // vDSP_fft_zrip outputs 2*X[k], so normalize by 1 / (4 * N^2)
-                let inv4N2: Float = 1.0 / Float(4 * N * N)
-                let nB = specNumBands
-                for b in 0..<nB {
-                    let k0 = specEdges[b]
-                    let k1 = specEdges[b + 1]
-                    var sum: Float = 0.0
-                    for k in k0..<k1 {
-                        if k == 0 {
-                            let r0 = rp[0]
-                            sum += r0 * r0
-                        } else if k == half {
-                            let rN = ip[0]
-                            sum += rN * rN
-                        } else {
-                            let rk = rp[k]
-                            let ik = ip[k]
-                            sum += rk * rk + ik * ik
-                        }
-                    }
-                    let eb0 = (sum / Float(max(1, k1 - k0))) * inv4N2
-                    specBE[b] = eb0
-                    specSE[b] = (specFrameCount == 0) ? eb0 : (specSE[b] * 0.78 + eb0 * 0.22)
-                }
-
-                // Tonal / harmonic peak check so turning on mid-speech never poisons noise floor
-                var sharpCnt = 0
-                for bs in 1..<(nB - 1) {
-                    let nbMin = min(specSE[bs - 1], specSE[bs + 1])
-                    if specSE[bs] > nbMin * 6.0 + 1e-9 {
-                        sharpCnt += 1
-                    }
-                }
-                let isTonal = (sharpCnt >= 2)
-                specFrameCount += 1
-
-                let amt: Float = 0.88
-                let rmsMin: Float = 0.0022 // -53 dBFS absolute speech floor
-
-                if specFrameCount <= 10 {
-                    for b0 in 0..<nB {
-                        let e0 = specSE[b0]
-                        if frameRms < 0.045 && !isTonal {
-                            let seedN = e0 * 1.18
-                            specNoise[b0] = (specFrameCount == 1) ? seedN : (specNoise[b0] * 0.70 + seedN * 0.30)
-                        }
-                        if e0 < specMinA[b0] { specMinA[b0] = e0 }
-                        if e0 < specMinB[b0] { specMinB[b0] = e0 }
-                    }
+        let inv4N2: Float = 1.0 / Float(4 * N * N)
+        let nB = specNumBands
+        for b in 0..<nB {
+            let k0 = specEdges[b]
+            let k1 = specEdges[b + 1]
+            var sum: Float = 0.0
+            for k in k0..<k1 {
+                if k == 0 {
+                    let r0 = specReal[0]
+                    sum += r0 * r0
+                } else if k == half {
+                    let rN = specImag[0]
+                    sum += rN * rN
                 } else {
-                    specMinAge += 1
-                    if specMinAge >= 60 {
-                        specMinAge = 0
-                        for bm in 0..<nB {
-                            let mRef = min(specMinA[bm], specMinB[bm])
-                            if mRef < 1e8 && !isTonal {
-                                let capped = mRef * 1.68
-                                specNoise[bm] = specNoise[bm] * 0.35 + capped * 0.65
-                            }
-                            specMinA[bm] = specMinB[bm]
-                            specMinB[bm] = 1e9
-                        }
+                    let rk = specReal[k]
+                    let ik = specImag[k]
+                    sum += rk * rk + ik * ik
+                }
+            }
+            let eb0 = (sum / Float(max(1, k1 - k0))) * inv4N2
+            specBE[b] = eb0
+            specSE[b] = (specFrameCount == 0) ? eb0 : (specSE[b] * 0.78 + eb0 * 0.22)
+        }
+
+        var sharpCnt = 0
+        for bs in 1..<(nB - 1) {
+            let nbMin = min(specSE[bs - 1], specSE[bs + 1])
+            if specSE[bs] > nbMin * 6.0 + 1e-9 {
+                sharpCnt += 1
+            }
+        }
+        let isTonal = (sharpCnt >= 2)
+        specFrameCount += 1
+
+        let amt: Float = 0.88
+        let rmsMin: Float = 0.0022
+
+        if specFrameCount <= 10 {
+            for b0 in 0..<nB {
+                let e0 = specSE[b0]
+                if frameRms < 0.045 && !isTonal {
+                    let seedN = e0 * 1.18
+                    specNoise[b0] = (specFrameCount == 1) ? seedN : (specNoise[b0] * 0.70 + seedN * 0.30)
+                }
+                if e0 < specMinA[b0] { specMinA[b0] = e0 }
+                if e0 < specMinB[b0] { specMinB[b0] = e0 }
+            }
+        } else {
+            specMinAge += 1
+            if specMinAge >= 60 {
+                specMinAge = 0
+                for bm in 0..<nB {
+                    let mRef = min(specMinA[bm], specMinB[bm])
+                    if mRef < 1e8 && !isTonal {
+                        let capped = mRef * 1.68
+                        specNoise[bm] = specNoise[bm] * 0.35 + capped * 0.65
                     }
-                    for b1 in 0..<nB {
-                        let e1 = specSE[b1]
-                        if e1 < specMinA[b1] { specMinA[b1] = e1 }
-                        if e1 < specMinB[b1] { specMinB[b1] = e1 }
-                    }
+                    specMinA[bm] = specMinB[bm]
+                    specMinB[bm] = 1e9
                 }
-
-                // Voice-band SNR across 94 Hz .. 4.1 kHz (bands 1..14)
-                var vPow: Float = 0.0
-                var nPow: Float = 0.0
-                var vHit = 0
-                for bv in 1...14 {
-                    let ebv = specSE[bv]
-                    let nbv = specNoise[bv] + 1e-12
-                    vPow += ebv
-                    nPow += nbv
-                    if ebv > nbv * 4.2 {
-                        vHit += 1
-                    }
-                }
-                let vSnr = vPow / (nPow + 1e-12)
-                let thr: Float = 3.8
-                var vadRaw: Float = 0.0
-                if frameRms > rmsMin {
-                    vadRaw = (vSnr - thr) / (thr * 1.10)
-                    if vHit >= 2 && vSnr > thr * 0.85 && vadRaw < 0.86 {
-                        vadRaw = 0.86
-                    }
-                    if isTonal && vSnr > 2.2 && vadRaw < 0.90 {
-                        vadRaw = 0.90
-                    }
-                    if vadRaw < 0.0 { vadRaw = 0.0 } else if vadRaw > 1.0 { vadRaw = 1.0 }
-                }
-
-                if vadRaw > 0.24 {
-                    specVad += (vadRaw - specVad) * 0.88
-                    specHang = 26 // ~277 ms smooth hangover at 24 kHz
-                } else if specHang > 0 {
-                    specHang -= 1
-                    let hv = specVad * 0.94
-                    specVad = max(0.30, hv)
-                } else {
-                    specVad += (vadRaw - specVad) * 0.30
-                }
-
-                // Smooth silence floor (-62 dB -> -80+ dBFS quiet pauses so green ring stays OFF!)
-                let silFloor: Float = 0.0008
-                var silGain: Float = 1.0
-                if specVad < 0.30 {
-                    let u = specVad / 0.30
-                    silGain = silFloor + (1.0 - silFloor) * (u * u)
-                }
-
-                let beta: Float = 0.85 + amt * 1.65
-                let gActMin: Float = 0.125 // -18 dB active noise-band floor (natural, zero metallic warble)
-
-                for b2 in 0..<nB {
-                    let eb = specBE[b2]
-                    let se = specSE[b2]
-                    let nb = specNoise[b2] + 1e-12
-                    let postS = se / nb
-                    if specFrameCount > 10 {
-                        if se < nb {
-                            specNoise[b2] = nb * 0.78 + se * 0.22
-                        } else if specVad < 0.24 && postS < 2.8 && !isTonal {
-                            specNoise[b2] = nb * 0.90 + se * 0.10
-                        }
-                        let mCap = min(specMinA[b2], specMinB[b2]) * 2.15
-                        if mCap < 1e7 && specNoise[b2] > mCap {
-                            specNoise[b2] = specNoise[b2] * 0.86 + mCap * 0.14
-                        }
-                    }
-
-                    let post2 = eb / (specNoise[b2] + 1e-12)
-                    var xi = 0.90 * (specPG[b2] * specPG[b2] * specPSnr[b2]) + 0.10 * max(0.0, post2 - 1.0)
-                    if xi < 1e-6 { xi = 1e-6 }
-                    specPSnr[b2] = min(120.0, post2)
-
-                    let bBeta: Float = (b2 <= 14) ? (beta * 0.78) : (beta * 1.15)
-                    let xiEff = xi / bBeta
-                    var gTgt = sqrtf(xiEff / (xiEff + 1.0))
-
-                    // Protect active vocal harmonics/formants so voice stays crisp and natural
-                    if specVad > 0.32 && b2 >= 1 && b2 <= 14 && post2 > 1.75 {
-                        let prot = min(1.0 as Float, (post2 - 1.25) / 1.8)
-                        if prot > gTgt { gTgt = prot }
-                    }
-                    if gTgt < gActMin { gTgt = gActMin }
-                    gTgt *= silGain
-                    if gTgt > 1.0 { gTgt = 1.0 }
-
-                    let sm: Float = (gTgt > specPG[b2]) ? 0.84 : 0.32
-                    let gSm = specPG[b2] + (gTgt - specPG[b2]) * sm
-                    specPG[b2] = gSm
-                    specBG[b2] = gSm
-                }
-
-                // 3-tap cross-band smoothing (prevents musical noise)
-                specBG2[0] = specBG[0] * 0.80 + specBG[1] * 0.20
-                for b3 in 1..<(nB - 1) {
-                    specBG2[b3] = specBG[b3 - 1] * 0.20 + specBG[b3] * 0.60 + specBG[b3 + 1] * 0.20
-                }
-                specBG2[nB - 1] = specBG[nB - 2] * 0.20 + specBG[nB - 1] * 0.80
-
-                for b4 in 0..<nB {
-                    let gCur = specBG2[b4]
-                    let kA = specEdges[b4]
-                    let kB = specEdges[b4 + 1]
-                    for kk in kA..<kB {
-                        specBinG[kk] = gCur
-                    }
-                }
-
-                // Apply gains to split-complex spectrum
-                rp[0] *= specBinG[0]
-                ip[0] *= specBinG[half]
-                for k2 in 1..<half {
-                    let gk = specBinG[k2]
-                    rp[k2] *= gk
-                    ip[k2] *= gk
-                }
-
-                vDSP_fft_zrip(setup, &split, 1, vDSP_Length(9), FFTDirection(kFFTDirection_Inverse))
-
-                specFrame.withUnsafeMutableBufferPointer { fBuf in
-                    guard let fp = fBuf.baseAddress else { return }
-                    fp.withMemoryRebound(to: DSPComplex.self, capacity: half) { cPtr in
-                        vDSP_ztoc(&split, 1, cPtr, 2, vDSP_Length(half))
-                    }
-                }
+            }
+            for b1 in 0..<nB {
+                let e1 = specSE[b1]
+                if e1 < specMinA[b1] { specMinA[b1] = e1 }
+                if e1 < specMinB[b1] { specMinB[b1] = e1 }
             }
         }
 
-        // Scale by 1 / (2 * N) = 1 / 1024 and overlap-add with synthesis sqrt-Hann window (exact 1.0 COLA)
+        var vPow: Float = 0.0
+        var nPow: Float = 0.0
+        var vHit = 0
+        for bv in 1...14 {
+            let ebv = specSE[bv]
+            let nbv = specNoise[bv] + 1e-12
+            vPow += ebv
+            nPow += nbv
+            if ebv > nbv * 4.2 {
+                vHit += 1
+            }
+        }
+        let vSnr = vPow / (nPow + 1e-12)
+        let thr: Float = 3.8
+        var vadRaw: Float = 0.0
+        if frameRms > rmsMin {
+            vadRaw = (vSnr - thr) / (thr * 1.10)
+            if vHit >= 2 && vSnr > thr * 0.85 && vadRaw < 0.86 {
+                vadRaw = 0.86
+            }
+            if isTonal && vSnr > 2.2 && vadRaw < 0.90 {
+                vadRaw = 0.90
+            }
+            if vadRaw < 0.0 { vadRaw = 0.0 } else if vadRaw > 1.0 { vadRaw = 1.0 }
+        }
+
+        if vadRaw > 0.24 {
+            specVad += (vadRaw - specVad) * 0.88
+            specHang = 26
+        } else if specHang > 0 {
+            specHang -= 1
+            let hv = specVad * 0.94
+            specVad = max(0.30, hv)
+        } else {
+            specVad += (vadRaw - specVad) * 0.30
+        }
+
+        let silFloor: Float = 0.0008
+        var silGain: Float = 1.0
+        if specVad < 0.30 {
+            let u = specVad / 0.30
+            silGain = silFloor + (1.0 - silFloor) * (u * u)
+        }
+
+        let beta: Float = 0.85 + amt * 1.65
+        let gActMin: Float = 0.125
+
+        for b2 in 0..<nB {
+            let eb = specBE[b2]
+            let se = specSE[b2]
+            let nb = specNoise[b2] + 1e-12
+            let postS = se / nb
+            if specFrameCount > 10 {
+                if se < nb {
+                    specNoise[b2] = nb * 0.78 + se * 0.22
+                } else if specVad < 0.24 && postS < 2.8 && !isTonal {
+                    specNoise[b2] = nb * 0.90 + se * 0.10
+                }
+                let mCap = min(specMinA[b2], specMinB[b2]) * 2.15
+                if mCap < 1e7 && specNoise[b2] > mCap {
+                    specNoise[b2] = specNoise[b2] * 0.86 + mCap * 0.14
+                }
+            }
+
+            let post2 = eb / (specNoise[b2] + 1e-12)
+            var xi = 0.90 * (specPG[b2] * specPG[b2] * specPSnr[b2]) + 0.10 * max(0.0, post2 - 1.0)
+            if xi < 1e-6 { xi = 1e-6 }
+            specPSnr[b2] = min(120.0, post2)
+
+            let bBeta: Float = (b2 <= 14) ? (beta * 0.78) : (beta * 1.15)
+            let xiEff = xi / bBeta
+            var gTgt = sqrtf(xiEff / (xiEff + 1.0))
+
+            if specVad > 0.32 && b2 >= 1 && b2 <= 14 && post2 > 1.75 {
+                let prot = min(1.0 as Float, (post2 - 1.25) / 1.8)
+                if prot > gTgt { gTgt = prot }
+            }
+            if gTgt < gActMin { gTgt = gActMin }
+            gTgt *= silGain
+            if gTgt > 1.0 { gTgt = 1.0 }
+
+            let sm: Float = (gTgt > specPG[b2]) ? 0.84 : 0.32
+            let gSm = specPG[b2] + (gTgt - specPG[b2]) * sm
+            specPG[b2] = gSm
+            specBG[b2] = gSm
+        }
+
+        specBG2[0] = specBG[0] * 0.80 + specBG[1] * 0.20
+        for b3 in 1..<(nB - 1) {
+            specBG2[b3] = specBG[b3 - 1] * 0.20 + specBG[b3] * 0.60 + specBG[b3 + 1] * 0.20
+        }
+        specBG2[nB - 1] = specBG[nB - 2] * 0.20 + specBG[nB - 1] * 0.80
+
+        for b4 in 0..<nB {
+            let gCur = specBG2[b4]
+            let kA = specEdges[b4]
+            let kB = specEdges[b4 + 1]
+            for kk in kA..<kB {
+                specBinG[kk] = gCur
+            }
+        }
+
+        specReal[0] *= specBinG[0]
+        specImag[0] *= specBinG[half]
+        for k2 in 1..<half {
+            let gk = specBinG[k2]
+            specReal[k2] *= gk
+            specImag[k2] *= gk
+        }
+
+        runInverseFFT512(setup: setup)
+
         let inv2N: Float = 1.0 / Float(2 * N)
         for n2 in 0..<N {
             specOut[(pos + n2) & mask] += (specFrame[n2] * inv2N) * specWin[n2]
