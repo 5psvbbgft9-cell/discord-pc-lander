@@ -6345,20 +6345,73 @@ enum DesktopIdentityScripts {
                         for (const pop of pops) {
                             pop.style.setProperty("max-height", Math.round(vh - 24) + "px", "important");
                             const kids = pop.querySelectorAll("div, section, aside");
-                            const limit = Math.min(kids.length, 40);
+                            const limit = Math.min(kids.length, 160);
                             for (let ki = 0; ki < limit; ki++) {
                                 const kEl = kids[ki];
                                 const kcs = getComputedStyle(kEl);
                                 const mh = parseFloat(kcs.maxHeight);
-                                if (Number.isFinite(mh) && mh > 120 && mh < vh * 0.65) {
+                                if (Number.isFinite(mh) && mh > 120 && mh < vh * 0.72) {
                                     kEl.style.setProperty("max-height", Math.round(vh - 40) + "px", "important");
                                 }
                             }
                         }
                     } catch (_) {}
                 };
+                // v12.17 Hybrid-Mode CSSStyleSheet vh/dvh rewriter (2K/3K/4K fallback):
+                // Rewrites Discord's compiled CSS height/max-height/min-height rules using `vh`/`dvh`
+                // to `var(--lander-vh)` so modals & profile popouts NEVER shrink to physical 435px height!
+                let lastHybridVhSheetCount = -1;
+                window.__landerPatchHybridVhSheets = (enableHybrid) => {
+                    try {
+                        const headOrRoot = document.head || document.documentElement;
+                        if (!headOrRoot) return;
+                        let st = document.getElementById("lander-hybrid-vh-fix");
+                        if (!enableHybrid) {
+                            if (st) st.textContent = "";
+                            lastHybridVhSheetCount = -1;
+                            return;
+                        }
+                        const sheets = document.styleSheets;
+                        if (!sheets || sheets.length === lastHybridVhSheetCount) return;
+                        lastHybridVhSheetCount = sheets.length;
+                        const outRules = [];
+                        const vhRx = /([0-9]+(?:\.[0-9]+)?)(?:d|s|l)?vh\b/gi;
+                        const replaceVh = (val) => val.replace(vhRx, (_, num) => "calc(var(--lander-vh, 100vh) * " + (parseFloat(num) / 100).toFixed(4) + ")");
+                        const props = ["height", "max-height", "min-height"];
+                        for (let si = 0; si < sheets.length; si++) {
+                            const ss = sheets[si];
+                            if (!ss || (ss.ownerNode && (ss.ownerNode.id === "lander-zoom-sheet" || ss.ownerNode.id === "lander-hybrid-vh-fix"))) continue;
+                            let rules = null;
+                            try { rules = ss.cssRules; } catch (_) { continue; }
+                            if (!rules) continue;
+                            for (let ri = 0; ri < rules.length; ri++) {
+                                const r = rules[ri];
+                                if (!r || r.type !== 1 || !r.style || !r.selectorText) continue;
+                                const decls = [];
+                                for (let pi = 0; pi < props.length; pi++) {
+                                    const p = props[pi];
+                                    const v = r.style.getPropertyValue(p);
+                                    if (v && /vh\b/i.test(v)) {
+                                        decls.push(p + ":" + replaceVh(v) + " !important");
+                                    }
+                                }
+                                if (decls.length > 0) {
+                                    outRules.push(r.selectorText + "{" + decls.join(";") + "}");
+                                }
+                            }
+                        }
+                        if (!st) {
+                            st = document.createElement("style");
+                            st.id = "lander-hybrid-vh-fix";
+                            headOrRoot.appendChild(st);
+                        }
+                        st.textContent = outRules.join("\n");
+                    } catch (_) {}
+                };
                 window.__landerFixHybridOverlays = () => {
                     try {
+                        const sc = Number(window.__landerCssScale || 1.0);
+                        window.__landerPatchHybridVhSheets(sc < 0.99);
                         const containers = document.querySelectorAll("#app-mount [class*='layerContainer_']");
                         containers.forEach((c) => {
                             for (let i = 0; i < c.children.length; i++) {
@@ -7576,8 +7629,11 @@ enum DesktopIdentityScripts {
                 ].join("\\n");
             }
             window.__landerNeedsRectScale = Boolean(useHybrid && (nextScaleX < 0.999 || nextScaleY < 0.999));
+            if (typeof window.__landerPatchHybridVhSheets === "function") {
+                setTimeout(() => { try { window.__landerPatchHybridVhSheets(Boolean(useHybrid)); } catch (_) {} }, 60);
+            }
             if (useHybrid && typeof window.__landerFixHybridOverlays === "function") {
-                setTimeout(() => { try { window.__landerFixHybridOverlays(); } catch (_) {} }, 60);
+                setTimeout(() => { try { window.__landerFixHybridOverlays(); } catch (_) {} }, 80);
             }
             root.style.removeProperty("zoom");
             root.style.setProperty("-webkit-text-size-adjust", "none", "important");

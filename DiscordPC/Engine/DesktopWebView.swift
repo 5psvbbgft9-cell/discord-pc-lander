@@ -676,7 +676,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     private var keyboardBurstWorkItems: [DispatchWorkItem] = []
     private let pillarboxBarA = UIView()
     private let pillarboxBarB = UIView()
+    private let keyboardDismissButton = UIButton(type: .system)
     private var lastPillarboxed: Bool = false
+    private var lastAppliedLandscape: Bool? = nil
     private(set) var lowMemorySafeMode: Bool = false
     private static var keyboardWindowsHidden: Bool = false
 
@@ -692,7 +694,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
         let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
         backgroundColor = discordDark
-        clipsToBounds = true
+        // v12.17: Never clip the bottom 21pt if SwiftUI transiently dips frame.height by home-indicator
+        // inset when iOS keyboard presents — webView & pillarbox bars stay locked to full window.bounds!
+        clipsToBounds = false
 
         // Use explicit virtual-monitor bounds + center + CGAffineTransform instead of AutoLayout
         // so WKWebView renders genuine high-resolution PC viewports (1280px, 1920px, 2560px, 4K)
@@ -715,6 +719,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             bar.isHidden = true
             addSubview(bar)
         }
+        configureNativeKeyboardDismissButton()
         installKeyboardAntiCropObservers()
     }
 
@@ -798,6 +803,50 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
+    private func configureNativeKeyboardDismissButton() {
+        var config = UIButton.Configuration.filled()
+        config.baseBackgroundColor = UIColor.black.withAlphaComponent(0.78)
+        config.baseForegroundColor = .white
+        config.cornerStyle = .capsule
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 11, bottom: 6, trailing: 11)
+        config.image = UIImage(
+            systemName: "keyboard.chevron.compact.down",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)
+        )
+        config.imagePadding = 5
+        var titleAttr = AttributedString("Cerrar")
+        titleAttr.font = .systemFont(ofSize: 11, weight: .bold)
+        config.attributedTitle = titleAttr
+        keyboardDismissButton.configuration = config
+        keyboardDismissButton.layer.borderColor = UIColor.white.withAlphaComponent(0.24).cgColor
+        keyboardDismissButton.layer.borderWidth = 1.0
+        keyboardDismissButton.layer.cornerRadius = 15.0
+        keyboardDismissButton.clipsToBounds = true
+        keyboardDismissButton.isHidden = true
+        keyboardDismissButton.addTarget(self, action: #selector(handleNativeDismissKeyboardTap), for: .touchUpInside)
+        addSubview(keyboardDismissButton)
+    }
+
+    @objc private func handleNativeDismissKeyboardTap() {
+        DiscordUtilsModule.shared.triggerLightHaptic()
+        keyboardDismissButton.isHidden = true
+        controller?.dismissKeyboard()
+    }
+
+    private func layoutNativeKeyboardDismissButton(viewWidth: CGFloat, isLandscape: Bool) {
+        let btnW: CGFloat = 86.0
+        let btnH: CGFloat = 30.0
+        let topPad: CGFloat = isLandscape ? 10.0 : 12.0
+        let rightSafe: CGFloat = isLandscape ? max(14.0, (window?.safeAreaInsets.right ?? 0) + 8.0) : 14.0
+        keyboardDismissButton.frame = CGRect(
+            x: max(12.0, viewWidth - rightSafe - btnW),
+            y: topPad,
+            width: btnW,
+            height: btnH
+        )
+        bringSubviewToFront(keyboardDismissButton)
+    }
+
     @objc private func handleKeyboardNotification(_ notification: Notification) {
         let kbName = notification.name
         if kbName == UIResponder.keyboardWillShowNotification
@@ -805,9 +854,15 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             || kbName == UIResponder.keyboardDidShowNotification {
             keyboardPinReleaseWork?.cancel()
             keyboardPinActive = true
-            if (kbName == UIResponder.keyboardWillShowNotification || kbName == UIResponder.keyboardDidShowNotification),
-               controller?.isKeyboardVisible != true {
-                controller?.isKeyboardVisible = true
+            // v12.17: Toggle native UIKit button directly (ZERO SwiftUI body redraw on keyboard open!)
+            if kbName == UIResponder.keyboardWillShowNotification || kbName == UIResponder.keyboardDidShowNotification {
+                let isLand = currentIsLandscape()
+                let sz = stableContainerSize(isLandscape: isLand)
+                layoutNativeKeyboardDismissButton(viewWidth: sz.width, isLandscape: isLand)
+                if keyboardDismissButton.isHidden {
+                    keyboardDismissButton.isHidden = false
+                }
+                bringSubviewToFront(keyboardDismissButton)
             }
             applyZeroScrollInsetsAndOffsetNow()
             if kbName == UIResponder.keyboardDidShowNotification {
@@ -817,8 +872,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
                     || kbName == UIResponder.keyboardDidHideNotification {
             keyboardPinReleaseWork?.cancel()
             keyboardPinActive = true
-            if controller?.isKeyboardVisible != false {
-                controller?.isKeyboardVisible = false
+            if !keyboardDismissButton.isHidden {
+                keyboardDismissButton.isHidden = true
             }
             applyZeroScrollInsetsAndOffsetNow()
             if kbName == UIResponder.keyboardDidHideNotification {
@@ -827,13 +882,15 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
                     guard let self else { return }
                     self.keyboardPinActive = false
                     self.applyZeroScrollInsetsAndOffsetNow()
-                    if abs(self.bounds.width - self.lastAppliedSize.width) > 1.5
-                        || abs(self.bounds.height - self.lastAppliedSize.height) > 1.5 {
+                    let isLand = self.currentIsLandscape()
+                    let stable = self.stableContainerSize(isLandscape: isLand)
+                    if abs(stable.width - self.lastAppliedSize.width) > 1.5
+                        || abs(stable.height - self.lastAppliedSize.height) > 1.5 {
                         self.applyLayoutAndZoom(force: false)
                     }
                 }
                 keyboardPinReleaseWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: work)
             }
         } else if kbName == UIScreen.capturedDidChangeNotification
                     || kbName == .discordStreamModeDidChange {
@@ -1183,23 +1240,45 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         bringSubviewToFront(pillarboxBarB)
     }
 
+    /// v12.17: Returns the rock-solid full-screen canvas dimensions for the active orientation using
+    /// `window.bounds` (minus ONLY the static top status bar in portrait). Completely immune to SwiftUI's
+    /// 21pt home-indicator / keyboard height dips that previously fired 1 frame BEFORE keyboardWillShow!
+    private func stableContainerSize(isLandscape: Bool) -> CGSize {
+        var w = bounds.width
+        var h = bounds.height
+        if let win = window, win.bounds.width > 50, win.bounds.height > 50 {
+            let winIsLand = win.bounds.width > win.bounds.height
+            if winIsLand == isLandscape {
+                w = max(w, win.bounds.width)
+                let topSafe: CGFloat = isLandscape ? 0.0 : max(0.0, win.safeAreaInsets.top)
+                let fullH = max(50.0, win.bounds.height - topSafe)
+                h = max(h, fullH)
+            }
+        }
+        return CGSize(width: w, height: h)
+    }
+
     func applyLayoutAndZoom(force: Bool) {
         if !force && isPreviewingZoom { return }
         if force { isPreviewingZoom = false }
-        let viewWidth = bounds.width
-        let viewHeight = bounds.height
+        let isLandscape = currentIsLandscape()
+        let stableSize = stableContainerSize(isLandscape: isLandscape)
+        let viewWidth = stableSize.width
+        let viewHeight = stableSize.height
         guard viewWidth > 50, viewHeight > 50 else { return }
 
-        // v12.14: while the keyboard is up or animating, freeze the entire PC viewport whenever
-        // width matches the active orientation (any keyboard height dip, 44pt..300pt) so Discord
-        // NEVER changes resolution, drops pillarbox bars, shows a bottom strip, or lags.
+        if lastAppliedLandscape != isLandscape {
+            lastAppliedLandscape = isLandscape
+            DiscordVoiceModule.shared.refreshMicOrientationIfNeeded()
+        }
+
+        // Freeze viewport completely during keyboard transitions whenever width matches active orientation.
         if keyboardPinActive, !force, lastAppliedSize.height > 50,
            abs(viewWidth - lastAppliedSize.width) <= 1.5 {
             applyZeroScrollInsetsAndOffsetNow()
             return
         }
 
-        let isLandscape = currentIsLandscape()
         let stage = stageGeometry(viewWidth: viewWidth, viewHeight: viewHeight, isLandscape: isLandscape)
         let stageWidth = stage.width
         let stageHeight = stage.height
@@ -1212,6 +1291,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             stageHeight: stageHeight,
             pillarboxed: stage.pillarboxed
         )
+        layoutNativeKeyboardDismissButton(viewWidth: viewWidth, isLandscape: isLandscape)
 
         let result = DiscordRustBridge.shared.computeZoom(
             viewWidth: Double(stageWidth),
@@ -1241,7 +1321,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
         guard force || widthChanged || heightChanged || safeChanged || pcAspectChanged || zoomChanged else { return }
 
-        lastAppliedSize = bounds.size
+        lastAppliedSize = stableSize
         lastAppliedSafeArea = effectiveSafe
         lastAppliedRespectSafeArea = respectSafe
         lastAppliedPCAspect16x9 = pcAspectPref
@@ -1278,36 +1358,52 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         //    Floating-UI render with native WebKit precision and ZERO cropping or weird zoom!
         // 2) Extreme 1080p/2K/3K/4K zooms stay in Hybrid Mode on a constant lean physical surface
         //    (maxPhysWidth/Height/Area) so switching resolutions NEVER spikes VRAM or triggers Jetsam.
+        // v12.17 SCREEN-SCALE-AWARE PURE-NATIVE BUDGET (@2x uses 2.25x LESS VRAM than @3x!):
+        // On @2x 4 GB iPhones (iPhone 11 / XR) and all 6 GB+ iPhones, 1080p (1920x1080) now runs
+        // 100% PURE NATIVE (cssScale = 1.0, real 100vh = 1080px!) so Landscape Profile popouts &
+        // Settings modals render identically to PC with ZERO cropping or shrunken dialogs!
+        let screenScale = Double(window?.screen.scale ?? UIScreen.main.scale)
+        let is2xDisplay = screenScale <= 2.1
+
         if ramGB <= 4.5 {
             maxVirtualWidth = 2560.0
             maxVirtualHeight = 2000.0
             maxVirtualArea = 3_400_000.0 * memFactor
-            pureMaxWidth = max(1360.0, screenLongPt)
-            pureMaxHeight = max(760.0, screenShortPt)
-            pureMaxArea = max(920_000.0, screenAreaPt2 + 2000.0) * memFactor
-            maxPhysWidth = max(960.0, screenLongPt)
-            maxPhysHeight = max(560.0, screenShortPt)
-            maxPhysArea = max(420_000.0, screenAreaPt2 + 2000.0) * memFactor
+            if is2xDisplay {
+                pureMaxWidth = 1960.0
+                pureMaxHeight = 1120.0
+                pureMaxArea = 2_120_000.0 * memFactor
+                maxPhysWidth = 1280.0
+                maxPhysHeight = 760.0
+                maxPhysArea = 840_000.0 * memFactor
+            } else {
+                pureMaxWidth = max(1520.0, screenLongPt)
+                pureMaxHeight = max(880.0, screenShortPt)
+                pureMaxArea = max(1_280_000.0, screenAreaPt2 + 2000.0) * memFactor
+                maxPhysWidth = max(1080.0, screenLongPt)
+                maxPhysHeight = max(640.0, screenShortPt)
+                maxPhysArea = max(560_000.0, screenAreaPt2 + 2000.0) * memFactor
+            }
         } else if ramGB <= 6.5 {
             maxVirtualWidth = 3440.0
             maxVirtualHeight = 2200.0
             maxVirtualArea = 5_400_000.0 * memFactor
-            pureMaxWidth = 1640.0
-            pureMaxHeight = 940.0
-            pureMaxArea = 1_420_000.0 * memFactor
-            maxPhysWidth = 1080.0
-            maxPhysHeight = 640.0
-            maxPhysArea = 540_000.0 * memFactor
+            pureMaxWidth = 1960.0
+            pureMaxHeight = 1120.0
+            pureMaxArea = 2_120_000.0 * memFactor
+            maxPhysWidth = 1200.0
+            maxPhysHeight = 700.0
+            maxPhysArea = 680_000.0 * memFactor
         } else {
             maxVirtualWidth = 4096.0
             maxVirtualHeight = 2560.0
             maxVirtualArea = 8_500_000.0 * memFactor
-            pureMaxWidth = 1960.0
-            pureMaxHeight = 1120.0
-            pureMaxArea = 2_120_000.0 * memFactor
-            maxPhysWidth = 1240.0
-            maxPhysHeight = 720.0
-            maxPhysArea = 720_000.0 * memFactor
+            pureMaxWidth = 2048.0
+            pureMaxHeight = 1200.0
+            pureMaxArea = 2_380_000.0 * memFactor
+            maxPhysWidth = 1320.0
+            maxPhysHeight = 760.0
+            maxPhysArea = 820_000.0 * memFactor
         }
 
         var virtualW = max(Double(stageWidth) / targetWZoom, minDimPt)

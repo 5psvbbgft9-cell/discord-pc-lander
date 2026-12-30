@@ -208,6 +208,17 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         let conn = _activeUDPConn
         stateLock.unlock()
 
+        if vadAuto != nil || vadThresholdDb != nil {
+            let vaCopy = vadAuto
+            let vtCopy = vadThresholdDb
+            Task { @MainActor in
+                DiscordVoiceModule.shared.updateNativeMicVoiceGate(
+                    vadAuto: vaCopy,
+                    vadThresholdDb: vtCopy
+                )
+            }
+        }
+
         if didMute && ready, let conn {
             txQueue.async { [weak self] in
                 guard let self, self.isTransportReady else { return }

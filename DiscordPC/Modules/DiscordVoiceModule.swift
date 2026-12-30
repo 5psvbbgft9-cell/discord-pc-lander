@@ -97,7 +97,12 @@ final class DiscordVoiceModule: ObservableObject {
     /// 0 = Apple Control Center Voice Isolation via AVCaptureSession (lowest latency, 100% A2DP Stereo)
     /// 1 = Apple built-in Neural Engine AUSoundIsolation (kAudioUnitSubType_AUSoundIsolation, 100% A2DP Stereo)
     /// 2 = Direct RemoteIO fallback (unity gain + mild noise gate)
+    /// 0 = Apple Hardware VoiceProcessingIO + Control Center Neural Voice Isolation (48 kHz Stereo A2DP guarded)
+    /// 2 = Direct RemoteIO + vDSP Spectral Isolator + Vocal AGC fallback (100% Stereo A2DP)
     private var nativeMicIsolationStage: Int = 0
+    private var activeMicProcessor: NativeMicTapProcessor?
+    private var syncedVadAuto: Bool = true
+    private var syncedVadThresholdDb: Float = -50.0
     /// Callback delivering compact Base64 Int16 mono PCM frames (48 kHz / hardware rate) to WKWebView AudioBridge.
     var onNativeMicPCMChunk: (@Sendable (String, Double) -> Void)?
     var onNativeMicFailed: (@MainActor () -> Void)?
@@ -729,20 +734,52 @@ final class DiscordVoiceModule: ObservableObject {
             || session.currentRoute.inputs.contains(where: { $0.portType == .bluetoothHFP })
     }
 
+    private func isCurrentlyLandscape() -> Bool {
+        for scene in UIApplication.shared.connectedScenes {
+            if let ws = scene as? UIWindowScene, ws.interfaceOrientation != .unknown {
+                return ws.interfaceOrientation.isLandscape
+            }
+        }
+        return UIScreen.main.bounds.width > UIScreen.main.bounds.height
+    }
+
+    func updateNativeMicVoiceGate(vadAuto: Bool?, vadThresholdDb: Float?) {
+        if let va = vadAuto {
+            syncedVadAuto = va
+        }
+        if let vt = vadThresholdDb, vt.isFinite {
+            syncedVadThresholdDb = max(-75.0, min(-5.0, vt))
+        }
+        activeMicProcessor?.updateGate(
+            manualActive: !syncedVadAuto,
+            thresholdDb: syncedVadThresholdDb
+        )
+    }
+
+    func refreshMicOrientationIfNeeded() {
+        guard nativeMicActive && isCallActive else { return }
+        let session = AVAudioSession.sharedInstance()
+        let prefs = DiscordPreferences.shared
+        guard shouldUseA2DPSplit(session: session, prefs: prefs) else { return }
+        selectPreferredBuiltInMic(on: session)
+    }
+
     private func selectPreferredBuiltInMic(on session: AVAudioSession) {
         guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
             return
         }
+        let landscape = isCurrentlyLandscape()
         if let dataSources = builtInMic.dataSources, !dataSources.isEmpty {
-            let preferredSource =
-                dataSources.first(where: {
-                    $0.orientation == .bottom || $0.dataSourceName.localizedCaseInsensitiveContains("bottom")
-                })
-                ?? dataSources.first(where: {
-                    $0.orientation == .front || $0.dataSourceName.localizedCaseInsensitiveContains("front")
-                })
+            let frontSource = dataSources.first(where: {
+                $0.orientation == .front || $0.dataSourceName.localizedCaseInsensitiveContains("front")
+            })
+            let bottomSource = dataSources.first(where: {
+                $0.orientation == .bottom || $0.dataSourceName.localizedCaseInsensitiveContains("bottom")
+            })
+            // v12.17: In Landscape the bottom mic points sideways into the user's hand, while the front mic
+            // points directly at the user's face (+6..+10 dB better voice-to-room ratio with cardioid!).
+            let preferredSource = landscape ? (frontSource ?? bottomSource) : (bottomSource ?? frontSource)
             if let preferredSource {
-                // v12.13: Apple hardware directional beamforming rejects room noise behind/around the phone.
                 if DiscordPreferences.shared.btVoiceIsolationEnabled,
                    let patterns = preferredSource.supportedPolarPatterns,
                    patterns.contains(.cardioid) {
@@ -1305,7 +1342,7 @@ final class DiscordVoiceModule: ObservableObject {
         activeMode = prefs.callAudioMode
         activeSpeakerPreferred = prefs.speakerRoutePreferred
         resumeNativeMicAfterInterruption = false
-        nativeMicIsolationStage = 2
+        nativeMicIsolationStage = prefs.btVoiceIsolationEnabled ? 0 : 2
 
         let session = AVAudioSession.sharedInstance()
         switch session.recordPermission {
@@ -1336,7 +1373,7 @@ final class DiscordVoiceModule: ObservableObject {
         let prefs = DiscordPreferences.shared
         guard nativeMicActive || shouldUseA2DPSplit(session: session, prefs: prefs) else { return }
         nativeMicRetryCount = 0
-        nativeMicIsolationStage = 2
+        nativeMicIsolationStage = prefs.btVoiceIsolationEnabled ? 0 : 2
         scheduleNativeMicRestart(delayNs: 120_000_000)
     }
 
@@ -1355,20 +1392,16 @@ final class DiscordVoiceModule: ObservableObject {
         // Stage 1: Apple built-in Neural Engine AUSoundIsolation (kAudioUnitSubType_AUSoundIsolation / 'vois')
         //          inserted ONLY on the mic input branch inside AVAudioEngine (never touches A2DP output!).
         // Stage 2: Clean unity-gain RemoteIO fallback (never silent, never boosts background noise by +6 dB).
-        if wantIsolation && nativeMicIsolationStage == 0 {
-            beginAppleControlCenterCaptureMic(btPresentNow: btPresentNow, generation: generation)
-            return
-        }
-
-        if wantIsolation && nativeMicIsolationStage == 1 {
-            beginAppleSoundIsolationEngine(btPresentNow: btPresentNow, generation: generation)
-            return
-        }
-
+        // v12.17: Stage 0 activates Apple's real hardware VoiceProcessingIO (unlocks iPhone Control Center
+        // Neural Voice Isolation + Apple AGC) inside our unified AVAudioEngine while AVAudioSession stays
+        // strictly in `.playAndRecord` + `.default` + `[.allowBluetoothA2DP, .mixWithOthers]` (NO HFP!).
+        // If a Bluetooth device drops A2DP stereo under VPIO, health check auto-switches to Stage 2 in 650ms.
+        let useAppleVPIO = wantIsolation && (nativeMicIsolationStage == 0)
         beginDirectUnifiedAudioEngine(
             btPresentNow: btPresentNow,
             generation: generation,
             appleIsolationUnit: nil,
+            useAppleVPIO: useAppleVPIO,
             useFallbackExpander: wantIsolation
         )
     }
@@ -1553,6 +1586,7 @@ final class DiscordVoiceModule: ObservableObject {
         btPresentNow: Bool,
         generation: UInt64,
         appleIsolationUnit: AVAudioUnit?,
+        useAppleVPIO: Bool = false,
         useFallbackExpander: Bool
     ) {
         let prefs = DiscordPreferences.shared
@@ -1570,19 +1604,40 @@ final class DiscordVoiceModule: ObservableObject {
         )
 
         let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        var vpioEnabled = false
 
-        // STEP 1: Attach RX playback graph FIRST -> 48 kHz Stereo Bluetooth A2DP output (ZERO VPIO!).
+        // STEP 0 (v12.17): Enable Apple VoiceProcessingIO BEFORE connecting nodes so iOS engages the
+        // real Control Center Neural Engine Voice Isolation + Apple AGC on the iPhone built-in mic
+        // while keeping AVAudioSession in `.default` + `[.allowBluetoothA2DP]` (NO `.allowBluetooth` HFP!).
+        if useAppleVPIO {
+            do {
+                try inputNode.setVoiceProcessingEnabled(true)
+                inputNode.isVoiceProcessingBypassed = false
+                inputNode.isVoiceProcessingAGCEnabled = true
+                if #available(iOS 17.0, *) {
+                    inputNode.voiceProcessingOtherAudioDuckingConfiguration =
+                        AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                            enableAdvancedDucking: false,
+                            duckingLevel: .min
+                        )
+                }
+                vpioEnabled = true
+            } catch {
+                vpioEnabled = false
+            }
+        }
+
+        if btPresentNow {
+            selectPreferredBuiltInMic(on: session)
+        }
+
+        // STEP 1: Attach RX playback graph -> 48 kHz Stereo Bluetooth A2DP output.
         var attachedRXNode: AVAudioSourceNode? = nil
         if let (rxNode, rxFmt) = DiscordNativeVoiceEngine.shared.makeRXSourceNode() {
             engine.attach(rxNode)
             engine.connect(rxNode, to: engine.mainMixerNode, format: rxFmt)
             attachedRXNode = rxNode
-        }
-
-        let inputNode = engine.inputNode
-        let vpioEnabled = false
-        if btPresentNow {
-            selectPreferredBuiltInMic(on: session)
         }
 
         let hwFormat = inputNode.outputFormat(forBus: 0)
@@ -1632,11 +1687,17 @@ final class DiscordVoiceModule: ObservableObject {
         let counter = NativeMicChunkCounter()
         let telemetryThrottle = MicTapThrottle(minInterval: 0.35)
         let isolationWanted = prefs.btVoiceIsolationEnabled
+        let appleIsoActive = vpioEnabled || (attachedIsolationUnit != nil)
         let processor = NativeMicTapProcessor(
             targetChunkSamples: 2048,
-            appleIsolationActive: (attachedIsolationUnit != nil),
-            cleanCalibrationActive: isolationWanted
+            appleIsolationActive: appleIsoActive,
+            cleanCalibrationActive: isolationWanted && !appleIsoActive
         )
+        processor.updateGate(
+            manualActive: !syncedVadAuto,
+            thresholdDb: syncedVadThresholdDb
+        )
+        activeMicProcessor = processor
 
         Self.installNativeMicTap(
             on: tapTargetNode,
@@ -1681,10 +1742,13 @@ final class DiscordVoiceModule: ObservableObject {
             nativeMicActive = true
             nativeMicPacketsSent = 0
             nativeMicInputLevelDB = -80.0
-            if attachedIsolationUnit != nil {
+            if vpioEnabled {
+                let ccActive = (AVCaptureDevice.activeMicrophoneMode == .voiceIsolation)
+                nativeMicIsolationLabel = ccActive ? "Apple Aislamiento Neural" : "Apple VPIO + AGC"
+            } else if attachedIsolationUnit != nil {
                 nativeMicIsolationLabel = "Apple ML (AUSoundIsolation)"
             } else if isolationWanted {
-                nativeMicIsolationLabel = "Aislamiento Espectral vDSP"
+                nativeMicIsolationLabel = "Aislamiento Espectral + AGC"
             } else {
                 nativeMicIsolationLabel = "Raw Sin Filtro"
             }
@@ -1693,17 +1757,30 @@ final class DiscordVoiceModule: ObservableObject {
 
             nativeMicHealthTask?.cancel()
             nativeMicHealthTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_400_000_000)
+                let waitNs: UInt64 = vpioEnabled ? 650_000_000 : 1_400_000_000
+                try? await Task.sleep(nanoseconds: waitNs)
                 guard !Task.isCancelled, let self,
                       self.nativeMicActive,
                       self.isCallActive,
                       self.nativeMicStartGeneration == generation else { return }
                 let running = self.nativeMicEngine?.isRunning ?? false
                 let gotSignal = processor.hasSeenNonZeroSignal()
-                if running && counter.value() > 0 && (attachedIsolationUnit == nil || gotSignal) {
+                let activeSession = AVAudioSession.sharedInstance()
+                let stuckHFP = self.isStuckOnHFP(session: activeSession)
+                let stereoOK = !btPresentNow || (activeSession.outputNumberOfChannels >= 2 && !stuckHFP)
+
+                if vpioEnabled && (!running || counter.value() == 0 || !gotSignal || !stereoOK) {
+                    // VPIO degraded BT A2DP stereo or delivered silence on this headset/iOS -> fall back cleanly to Stage 2
+                    self.nativeMicIsolationStage = 2
+                    self.scheduleNativeMicRestart(delayNs: 100_000_000)
+                } else if running && counter.value() > 0 && (attachedIsolationUnit == nil || gotSignal) {
                     self.nativeMicRetryCount = 0
+                    if vpioEnabled {
+                        let ccActive = (AVCaptureDevice.activeMicrophoneMode == .voiceIsolation)
+                        self.nativeMicIsolationLabel = ccActive ? "Apple Aislamiento Neural" : "Apple VPIO + AGC"
+                        self.syncRegistryStatus()
+                    }
                 } else if attachedIsolationUnit != nil {
-                    // AUSoundIsolation delivered 0 frames or all-zero silence on this device/format -> Stage 2
                     self.nativeMicIsolationStage = 2
                     self.scheduleNativeMicRestart(delayNs: 140_000_000)
                 } else if self.nativeMicRetryCount < 2 {
@@ -1732,9 +1809,9 @@ final class DiscordVoiceModule: ObservableObject {
             nativeMicPacketsSent = 0
             nativeMicInputLevelDB = -80.0
 
-            if attachedIsolationUnit != nil && isCallActive {
+            if (vpioEnabled || attachedIsolationUnit != nil) && isCallActive {
                 nativeMicIsolationStage = 2
-                scheduleNativeMicRestart(delayNs: 140_000_000)
+                scheduleNativeMicRestart(delayNs: 120_000_000)
             } else if nativeMicRetryCount < 2 && isCallActive {
                 nativeMicRetryCount += 1
                 scheduleNativeMicRestart(delayNs: 180_000_000)
@@ -1833,6 +1910,7 @@ final class DiscordVoiceModule: ObservableObject {
             engine.stop()
             nativeMicEngine = nil
         }
+        activeMicProcessor = nil
         nativeMicRXNode = nil
         nativeMicSoundIsolationUnit = nil
         nativeMicTapMixer = nil
@@ -1922,6 +2000,16 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     private var specMinAge: Int = 0
     private var specVad: Float = 0.0
     private var specHang: Int = 0
+    private var specOnsetStreak: Int = 0
+    private var vocalAgcGain: Float = 1.0
+    private var gateEnvDb: Float = -80.0
+    private var gateGain: Float = 1.0
+    private var gateHoldSamples: Int = 0
+    private var gateOpenState: Bool = false
+
+    private let gateLock = NSLock()
+    private var manualGateActive: Bool = false
+    private var manualGateThresholdDb: Float = -50.0
 
     private let signalLock = NSLock()
     private var sawNonZero: Bool = false
@@ -1972,6 +2060,21 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         return sawNonZero
     }
 
+    func updateGate(manualActive: Bool, thresholdDb: Float) {
+        gateLock.lock()
+        manualGateActive = manualActive
+        manualGateThresholdDb = max(-75.0, min(-5.0, thresholdDb))
+        gateLock.unlock()
+    }
+
+    private func readGate() -> (active: Bool, thresholdDb: Float) {
+        gateLock.lock()
+        let a = manualGateActive
+        let t = manualGateThresholdDb
+        gateLock.unlock()
+        return (a, t)
+    }
+
     private func markNonZeroSignal() {
         signalLock.lock()
         sawNonZero = true
@@ -1986,10 +2089,11 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         let chCount = Int(buffer.format.channelCount)
         guard chCount >= 1 else { return [] }
         let ch0 = floatData[0]
-        let ch1 = chCount > 1 ? floatData[1] : ch0
+        let useMonoCh0 = appleIsolationActive || chCount != 2
+        let ch1 = (!useMonoCh0 && chCount > 1) ? floatData[1] : ch0
         let hwSr = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : 48_000.0
         return processMonoFrames(frameCount: frameCount, hwSr: hwSr) { i in
-            chCount > 1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i]
+            useMonoCh0 ? ch0[i] : (ch0[i] + ch1[i]) * 0.5
         }
     }
 
@@ -2207,15 +2311,29 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             if vadRaw < 0.0 { vadRaw = 0.0 } else if vadRaw > 1.0 { vadRaw = 1.0 }
         }
 
-        if vadRaw > 0.24 {
-            specVad += (vadRaw - specVad) * 0.88
-            specHang = 26
-        } else if specHang > 0 {
-            specHang -= 1
-            let hv = specVad * 0.94
-            specVad = max(0.30, hv)
+        if vadRaw > 0.28 {
+            specOnsetStreak = min(10, specOnsetStreak + 1)
+            if specOnsetStreak >= 2 || specVad > 0.30 {
+                specVad += (vadRaw - specVad) * 0.86
+                specHang = 22
+            }
         } else {
-            specVad += (vadRaw - specVad) * 0.30
+            specOnsetStreak = 0
+            if specHang > 0 {
+                specHang -= 1
+                let hv = specVad * 0.93
+                specVad = max(0.30, hv)
+            } else {
+                specVad += (vadRaw - specVad) * 0.34
+            }
+        }
+        // Voice-only AGC: gently lift soft speech toward -16 dBFS (max +9 dB), NEVER boost silence/noise!
+        if specVad > 0.48 && frameRms > 0.008 {
+            let desiredGain = min(2.8 as Float, max(1.0 as Float, 0.16 / frameRms))
+            let rate: Float = (desiredGain > vocalAgcGain) ? 0.08 : 0.22
+            vocalAgcGain += (desiredGain - vocalAgcGain) * rate
+        } else {
+            vocalAgcGain += (1.0 - vocalAgcGain) * 0.14
         }
 
         let silFloor: Float = 0.0008
@@ -2340,9 +2458,17 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         var lEnv = lvlEnv
         let lAtk = lvlAtk, lRel = lvlRel
 
-        // Full natural vocal level (0.95x when spectral isolation active, 1.0x when raw)
-        let preGain: Float = cleanCalibrationActive ? 0.95 : 1.0
-        let useSpectral = cleanCalibrationActive && (fftSetup != nil)
+        let preGain: Float = 1.0
+        let useSpectral = cleanCalibrationActive && !appleIsolationActive && (fftSetup != nil)
+        let gateCfg = readGate()
+        let outSrF = Float(outSr)
+        let gateHangMax = Int(0.24 * outSrF)
+        let gateEnvAtk: Float = 1.0 - expf(-1.0 / (0.008 * outSrF))
+        let gateEnvRel: Float = 1.0 - expf(-1.0 / (0.065 * outSrF))
+        var gEnvLin: Float = powf(10.0, gateEnvDb / 20.0)
+        var gGain: Float = gateGain
+        var gHold: Int = gateHoldSamples
+        var gOpen: Bool = gateOpenState
         let limiterKnee: Float = 0.93
         let limiterHeadroom: Float = 0.06
 
@@ -2396,7 +2522,8 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
                     specHop = 0
                     runSpectralVoiceIsolationFrame()
                 }
-                // Gentle vocal leveler (2.2:1 above -10 dBFS so loud speech stays smooth, never quiet!)
+                // Apply voice-only AGC + gentle vocal leveler (2.2:1 above -10 dBFS)
+                processed *= vocalAgcGain
                 let sAbs = abs(processed)
                 lEnv += (sAbs > lEnv ? lAtk : lRel) * (sAbs - lEnv)
                 if lEnv > 0.32 {
@@ -2405,6 +2532,35 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
                 }
             } else {
                 processed = sample24k
+            }
+
+            // 3b. Synced Discord Manual Input Sensitivity Gate (cuts room floor to digital 0.0 below user slider!)
+            if gateCfg.active {
+                let pAbs = abs(processed)
+                gEnvLin += (pAbs > gEnvLin ? gateEnvAtk : gateEnvRel) * (pAbs - gEnvLin)
+                let curDb: Float = gEnvLin > 0.00003 ? (20.0 * log10f(gEnvLin)) : -90.0
+                let openThr = gateCfg.thresholdDb
+                let closeThr = openThr - 4.5
+                if gOpen {
+                    if curDb >= closeThr {
+                        gHold = gateHangMax
+                    } else if gHold > 0 {
+                        gHold -= 1
+                    } else {
+                        gOpen = false
+                    }
+                } else if curDb >= openThr {
+                    gOpen = true
+                    gHold = gateHangMax
+                }
+                let tgtG: Float = gOpen ? 1.0 : 0.0
+                let gStep: Float = gOpen ? 0.035 : 0.0035
+                gGain += (tgtG - gGain) * gStep
+                if gGain < 0.0005 && !gOpen { gGain = 0.0 }
+                processed *= gGain
+            } else {
+                gGain = 1.0
+                gOpen = true
             }
 
             // 4. Transparent peak guard
@@ -2448,6 +2604,10 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         if batchNonZero {
             markNonZeroSignal()
         }
+        gateEnvDb = (gEnvLin.isFinite && gEnvLin > 0.00003) ? max(-90.0, 20.0 * log10f(gEnvLin)) : -90.0
+        gateGain = gGain.isFinite ? gGain : 1.0
+        gateHoldSamples = gHold
+        gateOpenState = gOpen
         dcPrevX = dcX.isFinite ? dcX : 0.0
         dcPrevY = dcY.isFinite ? dcY : 0.0
         hpX1 = x1.isFinite ? x1 : 0.0

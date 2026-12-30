@@ -281,42 +281,6 @@ struct ContentView: View {
                 .zIndex(9999)
             }
 
-            if activeDC == 1 && controller.isKeyboardVisible {
-                VStack {
-                    HStack {
-                        Spacer()
-                        Button {
-                            DiscordUtilsModule.shared.triggerLightHaptic()
-                            controller.dismissKeyboard()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "keyboard.chevron.compact.down")
-                                    .font(.system(size: 13, weight: .bold))
-                                Text("Cerrar")
-                                    .font(.system(size: 11, weight: .bold))
-                            }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(Color.black.opacity(0.78))
-                                    .overlay(
-                                        Capsule(style: .continuous)
-                                            .stroke(Color.white.opacity(0.24), lineWidth: 1)
-                                    )
-                            )
-                        }
-                        .padding(.top, 10)
-                        .padding(.trailing, 14)
-                    }
-                    Spacer()
-                }
-                .ignoresSafeArea(.keyboard, edges: .all)
-                .transition(.opacity)
-                .zIndex(9997)
-            }
-
             if !controller.isLoading || isMultiMounted {
                 SecureStealthOverlay(
                     passThroughTransparent: true,
@@ -1134,7 +1098,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v12.16 Pro")
+                    Text("Discord PC · v12.17 Pro")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }
