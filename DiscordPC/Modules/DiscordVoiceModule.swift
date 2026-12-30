@@ -1302,6 +1302,11 @@ final class DiscordVoiceModule: ObservableObject {
         }
     }
 
+    func restartNativeMicForVoiceIsolationToggle() {
+        guard nativeMicActive, isCallActive else { return }
+        scheduleNativeMicRestart(delayNs: 120_000_000)
+    }
+
     private func beginNativeMicEngine() {
         let prefs = DiscordPreferences.shared
         let session = AVAudioSession.sharedInstance()
@@ -1319,6 +1324,31 @@ final class DiscordVoiceModule: ObservableObject {
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
+
+        // v12.11 APPLE VOICE ISOLATION ON BT A2DP SPLIT MIC:
+        // Enables Apple's hardware VoiceProcessingIO (exact same Control Center Voice Isolation / Noise Suppression
+        // you get without headphones!) while keeping AirPods locked on 48 kHz Stereo A2DP Hi-Fi, AGC OFF (zero >0 dBFS
+        // limiter), and minimum ducking so incoming Discord audio NEVER dips when you speak!
+        if prefs.btVoiceIsolationEnabled && nativeMicRetryCount < 2 {
+            do {
+                try inputNode.setVoiceProcessingEnabled(true)
+                inputNode.isVoiceProcessingBypassed = false
+                inputNode.isVoiceProcessingAGCEnabled = false
+                if #available(iOS 17.0, *) {
+                    inputNode.voiceProcessingOtherAudioDuckingConfiguration =
+                        AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                            enableAdvancedDucking: ObjCBool(false),
+                            duckingLevel: .min
+                        )
+                }
+                if btPresentNow {
+                    selectPreferredBuiltInMic(on: session)
+                }
+            } catch {
+                // Gracefully fall back to standard RemoteIO if iOS rejects VoiceProcessing on an unusual route.
+            }
+        }
+
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.channelCount > 0, hwFormat.sampleRate > 0 else {
             if nativeMicRetryCount < 3 && isCallActive {

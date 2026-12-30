@@ -50,6 +50,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private var sessionId: String = ""
     private var token: String = ""
     private var endpoint: String = ""
+    private var activeGatewayVersion: Int = 9
+    private var wsRetryAttempt: Int = 0
     private var ssrc: UInt32 = 0
     private var seqAck: Int = -1
     private var daveProtoVer: UInt16 = 0
@@ -286,6 +288,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             let myToken = self.sessionToken
 
             self.endpoint = cleanEndpoint
+            self.activeGatewayVersion = gwVer
+            self.wsRetryAttempt = 0
             self.serverId = serverId
             self.channelId = channelId.isEmpty ? serverId : channelId
             self.userId = userId
@@ -307,34 +311,50 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             }
             self.setFlags(active: true, ready: false, udp: nil, updateUDP: true)
 
-            guard let url = URL(string: "wss://\(cleanEndpoint)/?v=\(gwVer)") else {
-                self.triggerFallback("bad_ws_url")
-                return
-            }
-
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 15
-            req.setValue("https://discord.com", forHTTPHeaderField: "Origin")
-            req.setValue(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-                forHTTPHeaderField: "User-Agent"
-            )
-
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 15
-            config.waitsForConnectivity = false
-            let session = URLSession(configuration: config)
-            self.urlSession = session
-
-            let task = session.webSocketTask(with: req)
-            task.maximumMessageSize = 4 * 1024 * 1024
-            self.wsTask = task
-            task.resume()
-
-            self.publishUI(stage: "ws_connect", label: "Conectando Voice v\(gwVer)...", connected: false)
-            self.emitEvent(["type": "status", "state": "connecting", "endpoint": cleanEndpoint])
-            self.receiveNextWSMessage(expectedToken: myToken)
+            self.openVoiceWebSocket(gatewayVersion: gwVer, expectedToken: myToken)
         }
+    }
+
+    private func openVoiceWebSocket(gatewayVersion gwVer: Int, expectedToken myToken: UInt64) {
+        if let oldTask = wsTask {
+            wsTask = nil
+            oldTask.cancel(with: .normalClosure, reason: nil)
+        }
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+
+        guard let url = URL(string: "wss://\(endpoint)/?v=\(gwVer)") else {
+            triggerFallback("bad_ws_url")
+            return
+        }
+
+        activeGatewayVersion = gwVer
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("https://discord.com", forHTTPHeaderField: "Origin")
+        req.setValue(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+            forHTTPHeaderField: "User-Agent"
+        )
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config)
+        urlSession = session
+
+        let task = session.webSocketTask(with: req)
+        task.maximumMessageSize = 4 * 1024 * 1024
+        wsTask = task
+        task.resume()
+
+        let statusLabel = wsRetryAttempt > 0
+            ? "Reintentando Voice v\(gwVer) (\(wsRetryAttempt)/2)..."
+            : "Conectando Voice v\(gwVer)..."
+        publishUI(stage: "ws_connect", label: statusLabel, connected: false)
+        emitEvent(["type": "status", "state": "connecting", "endpoint": endpoint])
+        receiveNextWSMessage(expectedToken: myToken)
     }
 
     func stop(reason: String = "", preserveError: Bool = false) {
@@ -379,6 +399,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         readySent = false
         udpReady = false
         ipDiscoveryDone = false
+        wsRetryAttempt = 0
 
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
@@ -447,13 +468,31 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         task.receive { [weak self] result in
             guard let self else { return }
             self.stateQueue.async {
-                guard self.sessionToken == expectedToken, self.isActive else { return }
+                guard self.sessionToken == expectedToken, self.isActive, self.wsTask === task else { return }
                 switch result {
                 case .failure(let err):
                     let code = task.closeCode.rawValue
+                    let httpStatus = (task.response as? HTTPURLResponse)?.statusCode ?? 0
                     let reasonTxt = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                    let detail = "ws_code_\(code)_\(reasonTxt.isEmpty ? err.localizedDescription : reasonTxt)"
+                    let httpTag = httpStatus > 0 ? "http\(httpStatus)_" : ""
+                    let detail = "ws_code_\(code)_\(httpTag)\(reasonTxt.isEmpty ? err.localizedDescription : reasonTxt)"
                     if !self.readySent {
+                        // Auto-retry transient cold-start or v9 rejection with v8 before falling back to WebKit
+                        if self.wsRetryAttempt < 2, !self.endpoint.isEmpty {
+                            self.wsRetryAttempt += 1
+                            let nextVer = 8
+                            let delaySec: Double = (self.wsRetryAttempt == 1) ? 0.22 : 0.48
+                            self.publishUI(
+                                stage: "ws_retry",
+                                label: "Reintentando Voice v\(nextVer) (\(self.wsRetryAttempt)/2)...",
+                                connected: false
+                            )
+                            self.stateQueue.asyncAfter(deadline: .now() + delaySec) { [weak self] in
+                                guard let self, self.sessionToken == expectedToken, self.isActive, !self.readySent else { return }
+                                self.openVoiceWebSocket(gatewayVersion: nextVer, expectedToken: expectedToken)
+                            }
+                            return
+                        }
                         self.triggerFallback(detail)
                     } else {
                         self.publishUI(stage: "closed", label: "Desconectado (\(code))", connected: false, error: detail)
@@ -468,7 +507,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                     @unknown default:
                         break
                     }
-                    if self.sessionToken == expectedToken && self.isActive {
+                    if self.sessionToken == expectedToken && self.isActive && self.wsTask === task {
                         self.receiveNextWSMessage(expectedToken: expectedToken)
                     }
                 }

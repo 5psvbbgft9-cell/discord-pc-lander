@@ -339,6 +339,8 @@ final class DiscordPreferences: ObservableObject {
         static let streamProofMode = "v96.streamProofMode"
         static let hideKeyboardWhileRecording = "v96.hideKeyboardWhileRecording"
         static let respectHorizontalSafeArea = "v102.respectHorizontalSafeArea"
+        static let pcAspectFit16x9 = "v1211.pcAspectFit16x9"
+        static let btVoiceIsolationEnabled = "v1211.btVoiceIsolationEnabled"
         static let remoteVoiceBoostPercent = "v1011.remoteVoiceBoostPercent"
         static let migratedV90Equibop = "v90.migratedEquibopDefaults"
         static let migratedV93CleanPill = "v93.migratedCleanPill"
@@ -650,6 +652,22 @@ final class DiscordPreferences: ObservableObject {
         didSet {
             defaults.set(respectHorizontalSafeArea, forKey: Keys.respectHorizontalSafeArea)
             NotificationCenter.default.post(name: .discordSafeAreaPrefDidChange, object: nil)
+        }
+    }
+
+    @Published var pcAspectFit16x9: Bool {
+        didSet {
+            defaults.set(pcAspectFit16x9, forKey: Keys.pcAspectFit16x9)
+            NotificationCenter.default.post(name: .discordSafeAreaPrefDidChange, object: nil)
+        }
+    }
+
+    @Published var btVoiceIsolationEnabled: Bool {
+        didSet {
+            defaults.set(btVoiceIsolationEnabled, forKey: Keys.btVoiceIsolationEnabled)
+            if DiscordVoiceModule.shared.nativeMicActive {
+                DiscordVoiceModule.shared.restartNativeMicForVoiceIsolationToggle()
+            }
         }
     }
 
@@ -974,6 +992,8 @@ final class DiscordPreferences: ObservableObject {
         self.orientationMode = OrientationMode(rawValue: savedOrientation) ?? .auto
 
         self.respectHorizontalSafeArea = defaults.object(forKey: Keys.respectHorizontalSafeArea) as? Bool ?? false
+        self.pcAspectFit16x9 = defaults.object(forKey: Keys.pcAspectFit16x9) as? Bool ?? true
+        self.btVoiceIsolationEnabled = defaults.object(forKey: Keys.btVoiceIsolationEnabled) as? Bool ?? true
         self.fullDesktopNativeShim = defaults.object(forKey: Keys.fullDesktopNativeShim) as? Bool ?? true
         if needsV9Migration {
             // v10.11: Equicord OFF by default (saves ~160 MB WebContent RAM everywhere — stops restarts outside & inside VC!).
@@ -1278,6 +1298,8 @@ final class DiscordPreferences: ObservableObject {
         customZoomHeight = 0.65
         lockZoomAspect = false
         respectHorizontalSafeArea = false
+        pcAspectFit16x9 = true
+        btVoiceIsolationEnabled = true
         orientationMode = .auto
         fullDesktopNativeShim = true
         equicordEnabled = false

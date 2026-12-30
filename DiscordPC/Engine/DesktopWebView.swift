@@ -166,7 +166,7 @@ final class DesktopWebController: ObservableObject {
         let safeTarget = max(320.0, min(widthPixels, 5120.0))
         let screenW: Double
         if let container = containerView, container.bounds.width > 50 {
-            screenW = Double(container.bounds.width)
+            screenW = Double(container.effectiveStageWidth())
         } else {
             let bounds = UIScreen.main.bounds
             screenW = Double(max(bounds.width, 320))
@@ -250,7 +250,7 @@ final class DesktopWebController: ObservableObject {
             webView.isOpaque = !enabled
             webView.backgroundColor = enabled ? .clear : discordDark
             webView.scrollView.backgroundColor = enabled ? .clear : discordDark
-            containerView?.backgroundColor = enabled ? .clear : discordDark
+            containerView?.refreshPillarboxAppearance()
         }
         let js = DesktopIdentityScripts.updateDiscordThemeJS(
             enabled: enabled,
@@ -571,6 +571,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     private var lastAppliedSize: CGSize = .zero
     private var lastAppliedSafeArea: UIEdgeInsets = .zero
     private var lastAppliedRespectSafeArea: Bool = true
+    private var lastAppliedPCAspect16x9: Bool = false
     private var lastAppliedZoom: Double = -1
     private var lastAppliedZoomHeight: Double = -1
     private var lastAppliedNativeScaleX: CGFloat = 1.0
@@ -579,6 +580,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     private var lastAppliedBH: Double = -1
     private var isPreviewingZoom: Bool = false
     private var keyboardScrollLockPending: Bool = false
+    private let pillarboxBarA = UIView()
+    private let pillarboxBarB = UIView()
+    private var lastPillarboxed: Bool = false
     private(set) var lowMemorySafeMode: Bool = false
     private static var keyboardWindowsHidden: Bool = false
 
@@ -603,6 +607,13 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         webView.autoresizingMask = []
         webView.scrollView.delegate = self
         addSubview(webView)
+
+        for bar in [pillarboxBarA, pillarboxBarB] {
+            bar.backgroundColor = .black
+            bar.isUserInteractionEnabled = false
+            bar.isHidden = true
+            addSubview(bar)
+        }
         installKeyboardAntiCropObservers()
     }
 
@@ -942,7 +953,38 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
-    private func effectiveSafeAreaInsets() -> UIEdgeInsets {
+    private func stageGeometry(viewWidth: CGFloat, viewHeight: CGFloat, isLandscape: Bool) -> (width: CGFloat, height: CGFloat, pillarboxed: Bool) {
+        guard DiscordPreferences.shared.pcAspectFit16x9, isLandscape, viewWidth > viewHeight, viewHeight > 50 else {
+            return (viewWidth, viewHeight, false)
+        }
+        let targetAspect: CGFloat = 16.0 / 9.0
+        let screenAspect = viewWidth / viewHeight
+        if screenAspect > targetAspect + 0.015 {
+            // Ultrawide iPhone landscape (~19.5:9) -> exact 16:9 PC monitor centered with pure black left/right bars!
+            let stH = viewHeight
+            let stW = max(180.0, floor(viewHeight * targetAspect))
+            return (stW, stH, true)
+        } else if screenAspect < targetAspect - 0.015 {
+            // Narrower landscape (e.g. 4:3 iPad) -> exact 16:9 PC monitor centered with pure black top/bottom bars!
+            let stW = viewWidth
+            let stH = max(180.0, floor(viewWidth / targetAspect))
+            return (stW, stH, true)
+        }
+        return (viewWidth, viewHeight, false)
+    }
+
+    func effectiveStageWidth() -> CGFloat {
+        let vw = bounds.width
+        let vh = bounds.height
+        guard vw > 50, vh > 50 else { return max(vw, 320) }
+        return stageGeometry(viewWidth: vw, viewHeight: vh, isLandscape: currentIsLandscape()).width
+    }
+
+    private func effectiveSafeAreaInsets(pillarboxed: Bool = false) -> UIEdgeInsets {
+        if pillarboxed {
+            // Pure black 16:9 pillarbox bars already clear Dynamic Island / notch / rounded corners completely.
+            return .zero
+        }
         // ContentView already respects the top safe area above DesktopWebView;
         // forcing top = 0 here prevents double top-padding or vertical titlebar drift.
         let containerSafe = safeAreaInsets
@@ -959,6 +1001,43 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         )
     }
 
+    func refreshPillarboxAppearance() {
+        let bgEnabled = DiscordPreferences.shared.bgDisplayMode != .off
+        let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
+        let targetBg: UIColor = bgEnabled ? .clear : (lastPillarboxed ? .black : discordDark)
+        if backgroundColor != targetBg {
+            backgroundColor = targetBg
+        }
+    }
+
+    private func layoutPillarboxBars(viewWidth: CGFloat, viewHeight: CGFloat, stageWidth: CGFloat, stageHeight: CGFloat, pillarboxed: Bool) {
+        lastPillarboxed = pillarboxed
+        refreshPillarboxAppearance()
+        guard pillarboxed else {
+            if !pillarboxBarA.isHidden { pillarboxBarA.isHidden = true }
+            if !pillarboxBarB.isHidden { pillarboxBarB.isHidden = true }
+            return
+        }
+        let sideMargin = max(0, (viewWidth - stageWidth) * 0.5)
+        let vertMargin = max(0, (viewHeight - stageHeight) * 0.5)
+        if sideMargin >= 0.5 {
+            pillarboxBarA.frame = CGRect(x: 0, y: 0, width: ceil(sideMargin), height: viewHeight)
+            pillarboxBarB.frame = CGRect(x: floor(viewWidth - sideMargin), y: 0, width: ceil(sideMargin) + 1, height: viewHeight)
+            pillarboxBarA.isHidden = false
+            pillarboxBarB.isHidden = false
+        } else if vertMargin >= 0.5 {
+            pillarboxBarA.frame = CGRect(x: 0, y: 0, width: viewWidth, height: ceil(vertMargin))
+            pillarboxBarB.frame = CGRect(x: 0, y: floor(viewHeight - vertMargin), width: viewWidth, height: ceil(vertMargin) + 1)
+            pillarboxBarA.isHidden = false
+            pillarboxBarB.isHidden = false
+        } else {
+            pillarboxBarA.isHidden = true
+            pillarboxBarB.isHidden = true
+        }
+        bringSubviewToFront(pillarboxBarA)
+        bringSubviewToFront(pillarboxBarB)
+    }
+
     func applyLayoutAndZoom(force: Bool) {
         if !force && isPreviewingZoom { return }
         if force { isPreviewingZoom = false }
@@ -967,9 +1046,22 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         guard viewWidth > 50, viewHeight > 50 else { return }
 
         let isLandscape = currentIsLandscape()
+        let stage = stageGeometry(viewWidth: viewWidth, viewHeight: viewHeight, isLandscape: isLandscape)
+        let stageWidth = stage.width
+        let stageHeight = stage.height
+        let pcAspectPref = DiscordPreferences.shared.pcAspectFit16x9
+
+        layoutPillarboxBars(
+            viewWidth: viewWidth,
+            viewHeight: viewHeight,
+            stageWidth: stageWidth,
+            stageHeight: stageHeight,
+            pillarboxed: stage.pillarboxed
+        )
+
         let result = DiscordRustBridge.shared.computeZoom(
-            viewWidth: Double(viewWidth),
-            viewHeight: Double(viewHeight),
+            viewWidth: Double(stageWidth),
+            viewHeight: Double(stageHeight),
             isLandscape: isLandscape,
             scaleMode: scaleMode.rustModeCode,
             customZoom: customZoom
@@ -985,18 +1077,20 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             targetHZoom = targetWZoom
         }
 
-        let effectiveSafe = effectiveSafeAreaInsets()
+        let effectiveSafe = effectiveSafeAreaInsets(pillarboxed: stage.pillarboxed)
         let respectSafe = DiscordPreferences.shared.respectHorizontalSafeArea
         let widthChanged = abs(viewWidth - lastAppliedSize.width) > 1.5
         let heightChanged = abs(viewHeight - lastAppliedSize.height) > 1.5
         let safeChanged = effectiveSafe != lastAppliedSafeArea || respectSafe != lastAppliedRespectSafeArea
+        let pcAspectChanged = pcAspectPref != lastAppliedPCAspect16x9
         let zoomChanged = abs(targetWZoom - lastAppliedZoom) > 0.002 || abs(targetHZoom - lastAppliedZoomHeight) > 0.002
 
-        guard force || widthChanged || heightChanged || safeChanged || zoomChanged else { return }
+        guard force || widthChanged || heightChanged || safeChanged || pcAspectChanged || zoomChanged else { return }
 
         lastAppliedSize = bounds.size
         lastAppliedSafeArea = effectiveSafe
         lastAppliedRespectSafeArea = respectSafe
+        lastAppliedPCAspect16x9 = pcAspectPref
         lastAppliedZoom = targetWZoom
         lastAppliedZoomHeight = targetHZoom
 
@@ -1020,8 +1114,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let maxPhysHeight: Double
         let maxPhysArea: Double
 
-        let screenLongPt = max(Double(viewWidth), Double(viewHeight))
-        let screenShortPt = min(Double(viewWidth), Double(viewHeight))
+        let screenLongPt = max(Double(stageWidth), Double(stageHeight))
+        let screenShortPt = min(Double(stageWidth), Double(stageHeight))
         let screenAreaPt2 = screenLongPt * screenShortPt
 
         // v12.3 RAM-AWARE PURE-NATIVE + HYBRID GPU SURFACE:
@@ -1062,8 +1156,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             maxPhysArea = 580_000.0 * memFactor
         }
 
-        var virtualW = max(Double(viewWidth) / targetWZoom, minDimPt)
-        var virtualH = max(Double(viewHeight) / targetHZoom, minDimPt)
+        var virtualW = max(Double(stageWidth) / targetWZoom, minDimPt)
+        var virtualH = max(Double(stageHeight) / targetHZoom, minDimPt)
         let isUniformZoom = abs(targetWZoom - targetHZoom) < 0.002
 
         if isUniformZoom {
@@ -1106,21 +1200,21 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             bh = max(minDimPt, round(virtualH))
         } else {
             // v10.35 EXACT SUB-PIXEL CONSTANT PHYSICAL SURFACE (ZERO TOP/BOTTOM CLIPPING):
-            // Keep WKWebView backing bounds fixed to the screen aspect surface (zero VRAM realloc spike)
-            // while passing exact cssScaleX = bw/virtualW and cssScaleY = bh/virtualH so virtualW*cssScaleX*scaleX == viewWidth
-            // and virtualH*cssScaleY*scaleY == viewHeight with ZERO top-bar clipping or axis drift!
+            // Keep WKWebView backing bounds fixed to the stage aspect surface (zero VRAM realloc spike)
+            // while passing exact cssScaleX = bw/virtualW and cssScaleY = bh/virtualH so virtualW*cssScaleX*scaleX == stageWidth
+            // and virtualH*cssScaleY*scaleY == stageHeight with ZERO top-bar clipping or axis drift!
             let fixedFactor: Double = (ramGB <= 4.5) ? 0.80 : ((ramGB <= 6.5) ? 0.94 : 1.0)
             let effectivePhysArea = max(180_000.0, maxPhysArea * fixedFactor)
-            let screenAspect = max(0.25, min(4.0, Double(viewWidth) / max(Double(viewHeight), 1.0)))
-            var physW = sqrt(effectivePhysArea * screenAspect)
-            var physH = physW / screenAspect
+            let stageAspect = max(0.25, min(4.0, Double(stageWidth) / max(Double(stageHeight), 1.0)))
+            var physW = sqrt(effectivePhysArea * stageAspect)
+            var physH = physW / stageAspect
             if physW > effectiveMaxPhysW {
                 physW = effectiveMaxPhysW
-                physH = physW / screenAspect
+                physH = physW / stageAspect
             }
             if physH > effectiveMaxPhysH {
                 physH = effectiveMaxPhysH
-                physW = physH * screenAspect
+                physW = physH * stageAspect
             }
             bw = max(minDimPt, round(physW))
             bh = max(minDimPt, round(physH))
@@ -1130,8 +1224,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             cssScaleY = (ky < 0.995) ? max(0.08, ky) : 1.0
         }
 
-        let scaleX = CGFloat(Double(viewWidth) / bw)
-        let scaleY = CGFloat(Double(viewHeight) / bh)
+        let scaleX = CGFloat(Double(stageWidth) / bw)
+        let scaleY = CGFloat(Double(stageHeight) / bh)
         let allowScroll = (targetWZoom > 1.005 || targetHZoom > 1.005)
 
         if abs(webView.pageZoom - 1.0) > 0.001 {
@@ -1144,6 +1238,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             || abs(scaleY - lastAppliedNativeScaleY) > 0.002
             || widthChanged
             || heightChanged
+            || pcAspectChanged
             || lastAppliedBW < 0
 
         if nativeBoundsChanged {
@@ -1166,7 +1261,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             webView.scrollView.contentOffset = .zero
         }
 
-        if force || zoomChanged || widthChanged || heightChanged {
+        if force || zoomChanged || widthChanged || heightChanged || pcAspectChanged {
             if zoomChanged && virtualW >= 2500.0 {
                 webView.evaluateJavaScript("try{if(window.__landerHookBridge&&window.__landerHookBridge.relieveMemory)window.__landerHookBridge.relieveMemory();}catch(_){}", completionHandler: nil)
             }
@@ -1180,7 +1275,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             webView.evaluateJavaScript(zoomCSS, completionHandler: nil)
         }
 
-        if force || safeChanged || zoomChanged || widthChanged || heightChanged {
+        if force || safeChanged || zoomChanged || widthChanged || heightChanged || pcAspectChanged {
             let safeDivX = max(scaleX * CGFloat(cssScaleX), 0.10)
             let safeDivY = max(scaleY * CGFloat(cssScaleY), 0.10)
             let topInset = effectiveSafe.top / safeDivY

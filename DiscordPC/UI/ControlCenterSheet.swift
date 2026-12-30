@@ -201,7 +201,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v12.10 Pro")
+                                Text("v12.11 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -669,6 +669,9 @@ struct ControlCenterSheet: View {
                         }
                     }
                     .padding(.vertical, 2)
+
+                    Toggle("Monitor PC 16:9 (Bordes negros)", isOn: $preferences.pcAspectFit16x9)
+                        .tint(discordBlurple)
 
                     Toggle("Respetar márgenes seguros laterales (notch)", isOn: $preferences.respectHorizontalSafeArea)
                         .tint(discordBlurple)
@@ -1331,10 +1334,13 @@ struct ControlCenterSheet: View {
                         .buttonStyle(.plain)
                     }
                     .padding(.vertical, 2)
+
+                    Toggle("Aislamiento de Voz Apple (BT A2DP)", isOn: $preferences.btVoiceIsolationEnabled)
+                        .tint(discordGreen)
                 } header: {
                     Text("Shakaz 510k & Audio Bluetooth Hi-Fi")
                 } footer: {
-                    Text("Shakaz 510k nativo ARM64 (6 parches de shakaz/discord_voice.node + VideoToolbox/AVFoundation) + enrutamiento A2DP Stereo para escuchar por audífonos Bluetooth usando el micrófono del iPhone.")
+                    Text("Shakaz 510k nativo ARM64 (6 parches de shakaz/discord_voice.node + VideoToolbox/AVFoundation) + Aislamiento de Voz nativo de iOS en micrófono del iPhone con audífonos BT A2DP Stereo (AGC desactivado para >0 dBFS).")
                 }
                 .listRowBackground(discordSurface)
 
@@ -1585,7 +1591,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v12.10 Pro")
+                    Text("Discord PC by lander v12.11 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
