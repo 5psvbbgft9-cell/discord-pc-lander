@@ -665,7 +665,7 @@ final class DiscordPreferences: ObservableObject {
     @Published var btVoiceIsolationEnabled: Bool {
         didSet {
             defaults.set(btVoiceIsolationEnabled, forKey: Keys.btVoiceIsolationEnabled)
-            if DiscordVoiceModule.shared.nativeMicActive {
+            if DiscordVoiceModule.shared.isCallActive {
                 DiscordVoiceModule.shared.restartNativeMicForVoiceIsolationToggle()
             }
         }

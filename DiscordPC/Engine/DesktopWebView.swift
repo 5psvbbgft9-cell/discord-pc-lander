@@ -532,6 +532,27 @@ private final class WeakScriptMessageReplyHandler: NSObject, WKScriptMessageHand
 
 // MARK: - DesktopContainerView
 
+/// WKWebView subclass that blocks iOS keyboard safeAreaInsets/contentInset injection so
+/// opening or closing the keyboard NEVER shifts or clips the bottom of the Discord PC viewport.
+final class LockedViewportWKWebView: WKWebView {
+    override var safeAreaInsets: UIEdgeInsets {
+        .zero
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if !scrollView.isScrollEnabled {
+            if scrollView.contentInset != .zero { scrollView.contentInset = .zero }
+            if scrollView.scrollIndicatorInsets != .zero { scrollView.scrollIndicatorInsets = .zero }
+            if scrollView.verticalScrollIndicatorInsets != .zero { scrollView.verticalScrollIndicatorInsets = .zero }
+            if scrollView.horizontalScrollIndicatorInsets != .zero { scrollView.horizontalScrollIndicatorInsets = .zero }
+            if scrollView.contentOffset != .zero {
+                scrollView.setContentOffset(.zero, animated: false)
+            }
+        }
+    }
+}
+
 final class DesktopContainerView: UIView, UIScrollViewDelegate {
     let webView: WKWebView
 
@@ -580,6 +601,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     private var lastAppliedBH: Double = -1
     private var isPreviewingZoom: Bool = false
     private var keyboardScrollLockPending: Bool = false
+    private var keyboardBurstWorkItems: [DispatchWorkItem] = []
     private let pillarboxBarA = UIView()
     private let pillarboxBarB = UIView()
     private var lastPillarboxed: Bool = false
@@ -619,6 +641,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        for item in keyboardBurstWorkItems { item.cancel() }
+        keyboardBurstWorkItems.removeAll()
         Task { @MainActor in
             DesktopContainerView.restoreKeyboardWindowsIfInactive()
         }
@@ -634,7 +658,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             UIResponder.keyboardWillShowNotification,
             UIResponder.keyboardDidShowNotification,
             UIResponder.keyboardWillChangeFrameNotification,
+            UIResponder.keyboardDidChangeFrameNotification,
             UIResponder.keyboardWillHideNotification,
+            UIResponder.keyboardDidHideNotification,
             UIScreen.capturedDidChangeNotification,
             .discordStreamModeDidChange
         ]
@@ -704,28 +730,41 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
-    func lockScrollForKeyboard() {
+    private func applyZeroScrollInsetsAndOffsetNow() {
         let sv = webView.scrollView
         if sv.contentInset != .zero { sv.contentInset = .zero }
         if sv.scrollIndicatorInsets != .zero { sv.scrollIndicatorInsets = .zero }
         if sv.verticalScrollIndicatorInsets != .zero { sv.verticalScrollIndicatorInsets = .zero }
         if sv.horizontalScrollIndicatorInsets != .zero { sv.horizontalScrollIndicatorInsets = .zero }
+        if !sv.isScrollEnabled && sv.contentOffset != .zero {
+            sv.setContentOffset(.zero, animated: false)
+        }
+    }
 
-        if lastAppliedZoom <= 1.001 {
-            if sv.contentOffset != .zero {
-                sv.setContentOffset(.zero, animated: false)
-            }
-            guard !keyboardScrollLockPending else { return }
-            keyboardScrollLockPending = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.keyboardScrollLockPending = false
-                guard self.lastAppliedZoom <= 1.001 else { return }
-                let scroll = self.webView.scrollView
-                if scroll.contentInset != .zero { scroll.contentInset = .zero }
-                if scroll.scrollIndicatorInsets != .zero { scroll.scrollIndicatorInsets = .zero }
-                if scroll.contentOffset != .zero {
-                    scroll.setContentOffset(.zero, animated: false)
+    func lockScrollForKeyboard() {
+        applyZeroScrollInsetsAndOffsetNow()
+
+        if !webView.scrollView.isScrollEnabled || lastAppliedZoom <= 1.001 {
+            for item in keyboardBurstWorkItems { item.cancel() }
+            keyboardBurstWorkItems.removeAll(keepingCapacity: true)
+
+            let delays: [Double] = [0.0, 0.05, 0.16, 0.32]
+            for delay in delays {
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.applyZeroScrollInsetsAndOffsetNow()
+                    if delay >= 0.15 {
+                        self.webView.evaluateJavaScript(
+                            "if(window.__landerLockViewportScroll)window.__landerLockViewportScroll();",
+                            completionHandler: nil
+                        )
+                    }
+                }
+                keyboardBurstWorkItems.append(item)
+                if delay == 0.0 {
+                    DispatchQueue.main.async(execute: item)
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
                 }
             }
         }
@@ -1498,7 +1537,7 @@ struct DesktopWebView: UIViewRepresentable {
         DiscordUpdaterModule.shared.releaseTransientMemory()
 
         let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = LockedViewportWKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = fullDesktopNativeShim
             ? DesktopIdentityScripts.desktopUserAgent
             : DesktopIdentityScripts.oauthUserAgent

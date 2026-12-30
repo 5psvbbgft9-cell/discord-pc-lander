@@ -90,6 +90,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private var audioEngine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var engineConfigObserver: NSObjectProtocol?
+    private var audioOutputRebuildWorkItem: DispatchWorkItem?
 
     // Event callback & poll queue into WKWebView JS proxy
     var onEvent: (([String: Any]) -> Void)?
@@ -1067,11 +1068,88 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         completion?(latestTxPeakDb)
     }
 
-    // MARK: - CoreAudio RX Output (Rust Per-SSRC Summing Mixer + Mixable AVAudioSession Guard)
+    // MARK: - CoreAudio RX Output (Unified Single-Engine Hosting + Standalone Auto-Rebuild)
+
+    private var _isUnifiedHostActive: Bool = false
+
+    var isUnifiedHostActive: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isUnifiedHostActive
+    }
+
+    /// Creates a real-time safe 48 kHz Float32 Stereo AVAudioSourceNode pulling directly from the
+    /// Rust per-SSRC summing mixer. Used by BOTH the unified BT A2DP engine (in DiscordVoiceModule)
+    /// and the standalone playback-only engine (when WebKit owns mic capture without headphones).
+    func makeRXSourceNode() -> (AVAudioSourceNode, AVAudioFormat)? {
+        guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false) else {
+            return nil
+        }
+        let node = AVAudioSourceNode(format: fmt) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard abl.count >= 2,
+                  let outL = abl[0].mData?.assumingMemoryBound(to: Float.self),
+                  let outR = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
+                return noErr
+            }
+            let frames = Int(frameCount)
+            guard let self, self.isActive else {
+                memset(outL, 0, frames * MemoryLayout<Float>.size)
+                memset(outR, 0, frames * MemoryLayout<Float>.size)
+                return noErr
+            }
+            let st = self.readAudioState()
+            _ = discord_rs_voice_mix_rx_output(outL, outR, frames, st.remoteGain, st.selfDeaf)
+            return noErr
+        }
+        return (node, fmt)
+    }
+
+    /// Called by DiscordVoiceModule when starting/stopping the single unified AVAudioEngine (BT A2DP
+    /// mic + RX playback + Apple VoiceProcessingIO) so two AVAudioEngine instances NEVER collide in CoreAudio.
+    func setUnifiedAudioHostActive(_ active: Bool, resumeStandaloneIfActive: Bool = false) {
+        stateLock.lock()
+        _isUnifiedHostActive = active
+        stateLock.unlock()
+
+        if active {
+            stopAudioOutput()
+        } else if resumeStandaloneIfActive && isActive {
+            scheduleStandaloneAudioOutputRebuild(delaySec: 0.14)
+        }
+    }
+
+    /// Ensures standalone RX playback is running after AVAudioSession route/category changes.
+    func ensureAudioOutputRunning() {
+        guard isActive, !isUnifiedHostActive else { return }
+        scheduleStandaloneAudioOutputRebuild(delaySec: 0.14)
+    }
+
+    private func scheduleStandaloneAudioOutputRebuild(delaySec: Double) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.audioOutputRebuildWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.isActive, !self.isUnifiedHostActive else { return }
+                self.startAudioOutput()
+            }
+            self.audioOutputRebuildWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + delaySec, execute: item)
+        }
+    }
 
     private func startAudioOutput() {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isActive else { return }
+            self.audioOutputRebuildWorkItem?.cancel()
+            self.audioOutputRebuildWorkItem = nil
+
+            if self.isUnifiedHostActive {
+                // Unified BT A2DP engine in DiscordVoiceModule already owns both RX playback and mic capture.
+                self.stopAudioOutput()
+                return
+            }
+
             self.stopAudioOutput()
 
             // Ensure host AVAudioSession is mixable `.playAndRecord` so AVAudioEngine NEVER
@@ -1086,23 +1164,10 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 try? session.setActive(true, options: [])
             }
 
-            guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false) else {
+            guard let (node, fmt) = self.makeRXSourceNode() else {
                 return
             }
             let engine = AVAudioEngine()
-            let node = AVAudioSourceNode(format: fmt) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
-                guard let self else { return noErr }
-                let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
-                guard abl.count >= 2,
-                      let outL = abl[0].mData?.assumingMemoryBound(to: Float.self),
-                      let outR = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
-                    return noErr
-                }
-                let frames = Int(frameCount)
-                let st = self.readAudioState()
-                _ = discord_rs_voice_mix_rx_output(outL, outR, frames, st.remoteGain, st.selfDeaf)
-                return noErr
-            }
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: fmt)
             self.engineConfigObserver = NotificationCenter.default.addObserver(
@@ -1110,32 +1175,39 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 object: engine,
                 queue: .main
             ) { [weak self] _ in
-                guard let self, self.isActive, let eng = self.audioEngine else { return }
-                if !eng.isRunning {
-                    try? eng.start()
-                }
+                guard let self, self.isActive, !self.isUnifiedHostActive else { return }
+                // Rebuild graph cleanly after iOS CoreAudio route/session reconfiguration
+                // (calling eng.start() alone on a stale format silently produces no audio on iOS!).
+                self.scheduleStandaloneAudioOutputRebuild(delaySec: 0.16)
             }
+            engine.prepare()
             do {
                 try engine.start()
                 self.audioEngine = engine
                 self.sourceNode = node
             } catch {
                 self.lastFailureReason = "rx_engine:\(error.localizedDescription)"
+                if self.isActive && !self.isUnifiedHostActive {
+                    self.scheduleStandaloneAudioOutputRebuild(delaySec: 0.35)
+                }
             }
         }
     }
 
     private func stopAudioOutput() {
-        let obs = engineConfigObserver
-        engineConfigObserver = nil
-        let eng = audioEngine
-        audioEngine = nil
-        sourceNode = nil
-        let teardown = {
-            if let obs {
+        let teardown = { [weak self] in
+            guard let self else { return }
+            self.audioOutputRebuildWorkItem?.cancel()
+            self.audioOutputRebuildWorkItem = nil
+            if let obs = self.engineConfigObserver {
                 NotificationCenter.default.removeObserver(obs)
+                self.engineConfigObserver = nil
             }
-            eng?.stop()
+            if let eng = self.audioEngine {
+                eng.stop()
+                self.audioEngine = nil
+            }
+            self.sourceNode = nil
         }
         if Thread.isMainThread {
             teardown()

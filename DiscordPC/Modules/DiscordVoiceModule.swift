@@ -74,7 +74,10 @@ final class DiscordVoiceModule: ObservableObject {
     private var lastRouteReassertAt: CFAbsoluteTime = 0
     private var postStartReassertTask: Task<Void, Never>?
     private var pendingEndCallTask: Task<Void, Never>?
+    private(set) var isHostingUnifiedRXEngine: Bool = false
     private var nativeMicEngine: AVAudioEngine?
+    private var nativeMicRXNode: AVAudioSourceNode?
+    private var nativeMicVoiceProcessingActive: Bool = false
     private var nativeMicConfigObserver: NSObjectProtocol?
     private var nativeMicHealthTask: Task<Void, Never>?
     private var nativeMicRestartTask: Task<Void, Never>?
@@ -868,6 +871,9 @@ final class DiscordVoiceModule: ObservableObject {
         }
 
         refreshActiveRouteName()
+        if !isHostingUnifiedRXEngine && DiscordNativeVoiceEngine.shared.isActive {
+            DiscordNativeVoiceEngine.shared.ensureAudioOutputRunning()
+        }
     }
 
     private func hasExternalAudioRoute(session: AVAudioSession) -> Bool {
@@ -1303,14 +1309,23 @@ final class DiscordVoiceModule: ObservableObject {
     }
 
     func restartNativeMicForVoiceIsolationToggle() {
-        guard nativeMicActive, isCallActive else { return }
+        guard isCallActive else { return }
+        let session = AVAudioSession.sharedInstance()
+        let prefs = DiscordPreferences.shared
+        guard nativeMicActive || shouldUseA2DPSplit(session: session, prefs: prefs) else { return }
+        nativeMicRetryCount = 0
         scheduleNativeMicRestart(delayNs: 120_000_000)
     }
 
     private func beginNativeMicEngine() {
         let prefs = DiscordPreferences.shared
         let session = AVAudioSession.sharedInstance()
-        stopNativeMicCapture(keepCallActive: true)
+        teardownNativeMicEngineOnly(resumeStandaloneRX: false)
+
+        // CRITICAL (v12.12 UNIFIED SINGLE-ENGINE COREAUDIO ARCHITECTURE):
+        // Stop any standalone RX AVAudioEngine FIRST so ONLY ONE AVAudioEngine exists in the process!
+        // Running VoiceProcessingIO in engine #1 alongside RemoteIO in engine #2 kills both on iOS.
+        DiscordNativeVoiceEngine.shared.setUnifiedAudioHostActive(true, resumeStandaloneIfActive: false)
 
         // CRITICAL: Configure & force-cycle AVAudioSession STRICTLY BEFORE creating AVAudioEngine!
         // Never call session.setActive(false) after engine.start() — doing so immediately kills
@@ -1323,13 +1338,25 @@ final class DiscordVoiceModule: ObservableObject {
         )
 
         let engine = AVAudioEngine()
+
+        // STEP 1 (APPLE REQUIRED ORDER): Attach RX playback graph FIRST before enabling VoiceProcessingIO!
+        // Both incoming Discord voices (Rust per-SSRC mixer) and outgoing iPhone mic capture share this
+        // single AVAudioEngine -> zero CoreAudio HAL collision, zero muted playback, zero dropped mic.
+        var attachedRXNode: AVAudioSourceNode? = nil
+        if let (rxNode, rxFmt) = DiscordNativeVoiceEngine.shared.makeRXSourceNode() {
+            engine.attach(rxNode)
+            engine.connect(rxNode, to: engine.mainMixerNode, format: rxFmt)
+            attachedRXNode = rxNode
+        }
+
         let inputNode = engine.inputNode
 
-        // v12.11 APPLE VOICE ISOLATION ON BT A2DP SPLIT MIC:
-        // Enables Apple's hardware VoiceProcessingIO (exact same Control Center Voice Isolation / Noise Suppression
-        // you get without headphones!) while keeping AirPods locked on 48 kHz Stereo A2DP Hi-Fi, AGC OFF (zero >0 dBFS
-        // limiter), and minimum ducking so incoming Discord audio NEVER dips when you speak!
-        if prefs.btVoiceIsolationEnabled && nativeMicRetryCount < 2 {
+        // STEP 2: Enable Apple's native VoiceProcessingIO (enables iOS Control Center "Aislamiento de voz")
+        // on attempt 0 when user has enabled BT Voice Isolation, keeping AGC OFF (zero >0 dBFS limiter),
+        // ducking = .min (others' audio never dips), and AirPods locked on 48 kHz Stereo A2DP!
+        // If iOS rejects VPIO on an unusual BT headset, attempt 1 automatically drops to unified RemoteIO.
+        var vpioEnabled = false
+        if prefs.btVoiceIsolationEnabled && nativeMicRetryCount == 0 {
             do {
                 try inputNode.setVoiceProcessingEnabled(true)
                 inputNode.isVoiceProcessingBypassed = false
@@ -1344,20 +1371,27 @@ final class DiscordVoiceModule: ObservableObject {
                 if btPresentNow {
                     selectPreferredBuiltInMic(on: session)
                 }
+                vpioEnabled = true
             } catch {
-                // Gracefully fall back to standard RemoteIO if iOS rejects VoiceProcessing on an unusual route.
+                vpioEnabled = false
             }
         }
 
+        // STEP 3: Read hardware format AFTER enabling VoiceProcessingIO (VPIO may change input rate/channels).
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.channelCount > 0, hwFormat.sampleRate > 0 else {
-            if nativeMicRetryCount < 3 && isCallActive {
+            if vpioEnabled {
+                try? inputNode.setVoiceProcessingEnabled(false)
+            }
+            if nativeMicRetryCount < 2 && isCallActive {
                 nativeMicRetryCount += 1
                 scheduleNativeMicRestart(delayNs: 180_000_000)
                 return
             }
             nativeMicActive = false
+            isHostingUnifiedRXEngine = false
             nativeMicRetryCount = 0
+            DiscordNativeVoiceEngine.shared.setUnifiedAudioHostActive(false, resumeStandaloneIfActive: true)
             prepareWebKitFallbackAudioSession()
             onNativeMicFailed?()
             return
@@ -1408,26 +1442,29 @@ final class DiscordVoiceModule: ObservableObject {
         do {
             try engine.start()
             nativeMicEngine = engine
+            nativeMicRXNode = attachedRXNode
+            nativeMicVoiceProcessingActive = vpioEnabled
+            isHostingUnifiedRXEngine = (attachedRXNode != nil)
             nativeMicActive = true
             nativeMicPacketsSent = 0
             nativeMicInputLevelDB = -80.0
             refreshActiveRouteName()
             syncRegistryStatus()
 
-            // 1.8s hardware tap health watchdog: retry up to 2 times on transient iOS CoreAudio hiccup
-            // without falling back to HFP SCO; only notify failure if retries also deliver 0 packets.
+            // 1.4s hardware tap health watchdog: if VPIO delivers 0 callbacks on attempt 0,
+            // immediately rebuild as unified RemoteIO on attempt 1 so mic & RX NEVER stay silent!
             nativeMicHealthTask?.cancel()
             nativeMicHealthTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                try? await Task.sleep(nanoseconds: 1_400_000_000)
                 guard !Task.isCancelled, let self, self.nativeMicActive, self.isCallActive else { return }
                 let running = self.nativeMicEngine?.isRunning ?? false
                 if running && counter.value() > 0 {
                     self.nativeMicRetryCount = 0
                 } else if self.nativeMicRetryCount < 2 {
                     self.nativeMicRetryCount += 1
-                    self.scheduleNativeMicRestart(delayNs: 180_000_000)
+                    self.scheduleNativeMicRestart(delayNs: 160_000_000)
                 } else {
-                    self.stopNativeMicCapture(keepCallActive: true)
+                    self.teardownNativeMicEngineOnly(resumeStandaloneRX: true)
                     self.nativeMicRetryCount = 0
                     self.prepareWebKitFallbackAudioSession()
                     self.onNativeMicFailed?()
@@ -1435,19 +1472,26 @@ final class DiscordVoiceModule: ObservableObject {
             }
         } catch {
             inputNode.removeTap(onBus: 0)
+            if vpioEnabled {
+                try? inputNode.setVoiceProcessingEnabled(false)
+            }
             if let obs = nativeMicConfigObserver {
                 NotificationCenter.default.removeObserver(obs)
                 nativeMicConfigObserver = nil
             }
             nativeMicEngine = nil
+            nativeMicRXNode = nil
+            nativeMicVoiceProcessingActive = false
+            isHostingUnifiedRXEngine = false
             nativeMicActive = false
             nativeMicPacketsSent = 0
             nativeMicInputLevelDB = -80.0
             if nativeMicRetryCount < 2 && isCallActive {
                 nativeMicRetryCount += 1
-                scheduleNativeMicRestart(delayNs: 220_000_000)
+                scheduleNativeMicRestart(delayNs: 180_000_000)
             } else {
                 nativeMicRetryCount = 0
+                DiscordNativeVoiceEngine.shared.setUnifiedAudioHostActive(false, resumeStandaloneIfActive: true)
                 prepareWebKitFallbackAudioSession()
                 onNativeMicFailed?()
             }
@@ -1504,7 +1548,7 @@ final class DiscordVoiceModule: ObservableObject {
         }
     }
 
-    private func teardownNativeMicEngineOnly() {
+    private func teardownNativeMicEngineOnly(resumeStandaloneRX: Bool = true) {
         nativeMicHealthTask?.cancel()
         nativeMicHealthTask = nil
         nativeMicRestartTask?.cancel()
@@ -1515,12 +1559,21 @@ final class DiscordVoiceModule: ObservableObject {
         }
         if let engine = nativeMicEngine {
             engine.inputNode.removeTap(onBus: 0)
+            // CRITICAL (iOS 18+ safety): Disable VoiceProcessingIO BEFORE stopping AVAudioEngine
+            // to prevent AURemoteIO teardown glitches / stuck audio HAL state.
+            if nativeMicVoiceProcessingActive {
+                try? engine.inputNode.setVoiceProcessingEnabled(false)
+            }
             engine.stop()
             nativeMicEngine = nil
         }
+        nativeMicRXNode = nil
+        nativeMicVoiceProcessingActive = false
+        isHostingUnifiedRXEngine = false
         nativeMicActive = false
         nativeMicPacketsSent = 0
         nativeMicInputLevelDB = -80.0
+        DiscordNativeVoiceEngine.shared.setUnifiedAudioHostActive(false, resumeStandaloneIfActive: resumeStandaloneRX)
     }
 
     func stopNativeMicCapture(keepCallActive: Bool = false) {
@@ -1528,7 +1581,7 @@ final class DiscordVoiceModule: ObservableObject {
         if !keepCallActive {
             nativeMicRetryCount = 0
         }
-        teardownNativeMicEngineOnly()
+        teardownNativeMicEngineOnly(resumeStandaloneRX: keepCallActive)
         if !keepCallActive {
             refreshActiveRouteName()
         }

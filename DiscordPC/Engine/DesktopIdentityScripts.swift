@@ -5463,13 +5463,14 @@ enum DesktopIdentityScripts {
                     "  --ios-safe-left: 0px;",
                     "  --ios-safe-right: 0px;",
                     "}",
-                    "/* iOS v12.10 Ultra-Fluid 60 FPS GPU Diet + Dual-DC Background Freeze (100% preserves green speaking rings!) */",
-                    "/* ZERO universal '*' descendant selectors so switching servers NEVER stalls WebKit style recalc! */",
+                    "/* iOS v12.12 Ultra-Fluid 60 FPS GPU Diet + Instant Modals/Edit Channel + Dual-DC Background Freeze (100% preserves green speaking rings!) */",
+                    "/* ZERO universal '*' or ':has()' selectors so opening Edit Channel / Settings / switching servers is instant! */",
                     "[class*='backdrop_'], [class*='blur_'], [class*='glass_'], [class*='popout_'], [class*='menu_'] { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; -webkit-filter: none !important; filter: none !important; }",
                     "[class*='scroller_'] { -webkit-overflow-scrolling: touch !important; overscroll-behavior: contain !important; contain: layout style !important; }",
                     "[id^='chat-messages-'] { contain: layout style !important; content-visibility: auto !important; contain-intrinsic-size: auto 72px !important; }",
                     "[class*='membersWrap_'], [class*='tile_'], [class*='participant_'], [class*='member_'], [class*='voiceUser_'] { contain: layout style !important; }",
                     "[class*='messageListItem_'], [class*='channel_'], [class*='listItem_'], [class*='member_'], [class*='voiceUser_'], [class*='interactive_'], [class*='containerDefault_'] { transition: none !important; }",
+                    "[class*='layer_'], [class*='standardSidebarView_'], [class*='modal_'], [class*='modalRoot_'], [class*='popout_'], [class*='menu_'], [class*='backdrop_'] { transition: none !important; animation: none !important; }",
                     "[class*='avatarDecoration_'], [class*='profileEffects_'], [class*='profileEffect_'], [class*='nameplate_'], [class*='effect_'] { display: none !important; animation: none !important; }",
                     "html.lander-dc1-bg #app-mount { visibility: hidden !important; pointer-events: none !important; }",
                     "img { decoding: async; }",
@@ -5913,9 +5914,8 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             }
 
-            // 6. Prevent iOS keyboard focus from scrolling/cropping the virtual PC monitor viewport (zero forced reflow)
-            let keyboardScrollLockTimer = null;
-            let keyboardScrollLockTimer2 = null;
+            // 6. v12.12 ZERO-CLIP KEYBOARD LOCK: prevent iOS keyboard focus/animation from scrolling or cutting the bottom of the PC monitor viewport
+            let keyboardScrollLockTimers = [];
             function lockViewportScrollIfDesktopFit() {
                 try {
                     if (window.__landerAllowScroll) return;
@@ -5934,18 +5934,38 @@ enum DesktopIdentityScripts {
                     }
                 } catch (_) {}
             }
+            window.__landerLockViewportScroll = lockViewportScrollIfDesktopFit;
 
-            document.addEventListener("focusin", () => {
+            function scheduleKeyboardScrollLockBurst() {
                 lockViewportScrollIfDesktopFit();
-                if (keyboardScrollLockTimer) clearTimeout(keyboardScrollLockTimer);
-                if (keyboardScrollLockTimer2) clearTimeout(keyboardScrollLockTimer2);
-                keyboardScrollLockTimer = setTimeout(lockViewportScrollIfDesktopFit, 80);
-                keyboardScrollLockTimer2 = setTimeout(lockViewportScrollIfDesktopFit, 260);
-            }, true);
+                for (let i = 0; i < keyboardScrollLockTimers.length; i++) {
+                    clearTimeout(keyboardScrollLockTimers[i]);
+                }
+                keyboardScrollLockTimers.length = 0;
+                const delays = [32, 90, 180, 320];
+                for (let i = 0; i < delays.length; i++) {
+                    keyboardScrollLockTimers.push(setTimeout(lockViewportScrollIfDesktopFit, delays[i]));
+                }
+            }
+
+            document.addEventListener("focusin", scheduleKeyboardScrollLockBurst, true);
+            document.addEventListener("focusout", scheduleKeyboardScrollLockBurst, true);
+
+            // Prevent Element.scrollIntoView from pushing html/body upward when focusing channel/message inputs
+            try {
+                const origScrollIntoView = Element.prototype.scrollIntoView;
+                if (typeof origScrollIntoView === "function") {
+                    Element.prototype.scrollIntoView = function () {
+                        const res = origScrollIntoView.apply(this, arguments);
+                        lockViewportScrollIfDesktopFit();
+                        return res;
+                    };
+                }
+            } catch (_) {}
 
             window.addEventListener("scroll", lockViewportScrollIfDesktopFit, { passive: true });
             if (window.visualViewport) {
-                window.visualViewport.addEventListener("resize", lockViewportScrollIfDesktopFit);
+                window.visualViewport.addEventListener("resize", scheduleKeyboardScrollLockBurst);
                 window.visualViewport.addEventListener("scroll", lockViewportScrollIfDesktopFit);
             }
 
@@ -6066,9 +6086,10 @@ enum DesktopIdentityScripts {
                         if (typeof origElBCR === "function") {
                             Element.prototype.getBoundingClientRect = function () {
                                 const r = origElBCR.call(this);
+                                if (!window.__landerNeedsRectScale || !r) return r;
                                 const sx = getSX();
                                 const sy = getSY();
-                                if ((sx < 0.999 || sy < 0.999) && r) {
+                                if (sx < 0.999 || sy < 0.999) {
                                     return scaleRect(r, sx, sy);
                                 }
                                 return r;
@@ -6078,9 +6099,10 @@ enum DesktopIdentityScripts {
                             const origRangeBCR = Range.prototype.getBoundingClientRect;
                             Range.prototype.getBoundingClientRect = function () {
                                 const r = origRangeBCR.call(this);
+                                if (!window.__landerNeedsRectScale || !r) return r;
                                 const sx = getSX();
                                 const sy = getSY();
-                                if ((sx < 0.999 || sy < 0.999) && r) {
+                                if (sx < 0.999 || sy < 0.999) {
                                     return scaleRect(r, sx, sy);
                                 }
                                 return r;
@@ -6885,6 +6907,7 @@ enum DesktopIdentityScripts {
         let vwStr = String(format: "%.2f", locale: posix, max(180.0, virtualWidth))
         let vhStr = String(format: "%.2f", locale: posix, max(180.0, virtualHeight))
         let scrollMode = allowScroll ? "auto" : "hidden"
+        let htmlPos = allowScroll ? "static" : "fixed"
         let allowScrollJS = allowScroll ? "true" : "false"
         let useHybridJS = useHybrid ? "true" : "false"
 
@@ -6988,22 +7011,7 @@ enum DesktopIdentityScripts {
                     "  max-width: none !important;",
                     "  max-height: none !important;",
                     "}",
-                    "/* v12.3 Full-viewport Modal/Settings wrappers inside layerContainer_ (overrides physical 100vw/100vh) */",
-                    "#app-mount [class*='layerContainer_'] > [class*='layer_']:has([role='dialog']),",
-                    "#app-mount [class*='layerContainer_'] > [class*='layer_']:has([class*='modal_']),",
-                    "#app-mount [class*='layerContainer_'] > [class*='layer_']:has([class*='modalRoot_']),",
-                    "#app-mount [class*='layerContainer_'] > [class*='layer_']:has([class*='userProfileModalOuter_']),",
-                    "#app-mount [class*='layerContainer_'] > [class*='layer_']:has([class*='standardSidebarView_']) {",
-                    "  top: 0 !important;",
-                    "  left: 0 !important;",
-                    "  right: 0 !important;",
-                    "  bottom: 0 !important;",
-                    "  width: var(--lander-vw, 100%) !important;",
-                    "  height: var(--lander-vh, 100%) !important;",
-                    "  max-width: var(--lander-vw, 100%) !important;",
-                    "  max-height: var(--lander-vh, 100%) !important;",
-                    "}",
-                    "/* v12.3 Settings & Profile Modal sizing (uses virtual viewport, never physical 85vh/90vw!) */",
+                    "/* v12.12 ZERO-:has() Direct Modal & Settings sizing (eliminates WebKit O(N^2) style recalc lag on Edit Channel / Settings!) */",
                     "#app-mount [class*='layerContainer_'] [role='dialog'],",
                     "#app-mount [class*='layerContainer_'] [class*='modalRoot_'],",
                     "#app-mount [class*='userProfileModalOuter_'] {",
@@ -7051,41 +7059,54 @@ enum DesktopIdentityScripts {
                     "}"
                 ].join("\\n");
             } else {
-                root.style.removeProperty("--lander-vw");
-                root.style.removeProperty("--lander-vh");
+                root.style.setProperty("--lander-vw", "\(vwStr)px");
+                root.style.setProperty("--lander-vh", "\(vhStr)px");
                 sheet.textContent = [
+                    ":root {",
+                    "  --lander-vw: \(vwStr)px;",
+                    "  --lander-vh: \(vhStr)px;",
+                    "}",
                     "html {",
-                    "  position: static !important;",
-                    "  width: 100% !important;",
-                    "  height: 100% !important;",
-                    "  min-width: 0 !important;",
-                    "  min-height: 0 !important;",
+                    "  position: \(htmlPos) !important;",
+                    "  top: 0 !important;",
+                    "  left: 0 !important;",
+                    "  width: \(vwStr)px !important;",
+                    "  height: \(vhStr)px !important;",
+                    "  min-width: \(vwStr)px !important;",
+                    "  min-height: \(vhStr)px !important;",
                     "  transform: none !important;",
                     "  zoom: normal !important;",
                     "  overflow: \(scrollMode) !important;",
                     "}",
-                    "/* v12.3 Pure-Native Settings & Profile Popout fit/scroll safety on compact landscape iPhones */",
+                    "body, #app-mount {",
+                    "  width: \(vwStr)px !important;",
+                    "  height: \(vhStr)px !important;",
+                    "  min-width: \(vwStr)px !important;",
+                    "  min-height: \(vhStr)px !important;",
+                    "}",
+                    "/* v12.12 Pure-Native Settings & Profile Popout fit/scroll safety (pixel-locked against iOS keyboard 100dvh shrink!) */",
                     "#app-mount [class*='accountProfilePopoutWrapper_'],",
                     "#app-mount [class*='userPopoutOuter_'],",
                     "#app-mount [class*='layerContainer_'] [role='menu'] {",
-                    "  max-height: calc(100vh - 16px) !important;",
+                    "  max-height: calc(var(--lander-vh, 100%) - 16px) !important;",
                     "  overflow-y: auto !important;",
                     "  -webkit-overflow-scrolling: touch !important;",
                     "}",
                     "#app-mount [class*='layerContainer_'] [role='dialog'],",
                     "#app-mount [class*='layerContainer_'] [class*='modalRoot_'],",
                     "#app-mount [class*='userProfileModalOuter_'] {",
-                    "  max-width: calc(100vw - 16px) !important;",
-                    "  max-height: calc(100vh - 16px) !important;",
+                    "  max-width: calc(var(--lander-vw, 100%) - 16px) !important;",
+                    "  max-height: calc(var(--lander-vh, 100%) - 16px) !important;",
                     "}",
                     "#app-mount [class*='standardSidebarView_'] [class*='sidebarRegionScroller_'],",
                     "#app-mount [class*='standardSidebarView_'] [class*='contentRegionScroller_'] {",
-                    "  max-height: 100vh !important;",
+                    "  max-height: var(--lander-vh, 100%) !important;",
                     "  overflow-y: auto !important;",
                     "  -webkit-overflow-scrolling: touch !important;",
                     "}"
                 ].join("\\n");
             }
+            window.__landerNeedsRectScale = Boolean(useHybrid && (nextScaleX < 0.999 || nextScaleY < 0.999));
             root.style.removeProperty("zoom");
             root.style.setProperty("-webkit-text-size-adjust", "none", "important");
             root.style.setProperty("overflow", "\(scrollMode)", "important");
@@ -7098,11 +7119,17 @@ enum DesktopIdentityScripts {
                 root.style.setProperty("transform", "\(transformExpr)", "important");
                 root.style.setProperty("transform-origin", "0 0", "important");
             } else {
-                root.style.removeProperty("position");
-                root.style.removeProperty("top");
-                root.style.removeProperty("left");
-                root.style.removeProperty("width");
-                root.style.removeProperty("height");
+                if (!\(allowScrollJS)) {
+                    root.style.setProperty("position", "fixed", "important");
+                    root.style.setProperty("top", "0", "important");
+                    root.style.setProperty("left", "0", "important");
+                } else {
+                    root.style.removeProperty("position");
+                    root.style.removeProperty("top");
+                    root.style.removeProperty("left");
+                }
+                root.style.setProperty("width", "\(vwStr)px", "important");
+                root.style.setProperty("height", "\(vhStr)px", "important");
                 root.style.removeProperty("transform");
                 root.style.removeProperty("transform-origin");
             }
@@ -7110,13 +7137,8 @@ enum DesktopIdentityScripts {
                 body.style.removeProperty("zoom");
                 body.style.removeProperty("transform");
                 body.style.removeProperty("transform-origin");
-                if (useHybrid) {
-                    body.style.setProperty("width", "\(vwStr)px", "important");
-                    body.style.setProperty("height", "\(vhStr)px", "important");
-                } else {
-                    body.style.removeProperty("width");
-                    body.style.removeProperty("height");
-                }
+                body.style.setProperty("width", "\(vwStr)px", "important");
+                body.style.setProperty("height", "\(vhStr)px", "important");
                 body.style.setProperty("overflow", "\(scrollMode)", "important");
             }
             if (mount) {
@@ -7126,13 +7148,8 @@ enum DesktopIdentityScripts {
                 mount.style.removeProperty("left");
                 mount.style.removeProperty("transform");
                 mount.style.removeProperty("transform-origin");
-                if (useHybrid) {
-                    mount.style.setProperty("width", "\(vwStr)px", "important");
-                    mount.style.setProperty("height", "\(vhStr)px", "important");
-                } else {
-                    mount.style.removeProperty("width");
-                    mount.style.removeProperty("height");
-                }
+                mount.style.setProperty("width", "\(vwStr)px", "important");
+                mount.style.setProperty("height", "\(vhStr)px", "important");
             }
             if (!\(allowScrollJS)) {
                 try { window.scrollTo(0, 0); } catch (_) {}
