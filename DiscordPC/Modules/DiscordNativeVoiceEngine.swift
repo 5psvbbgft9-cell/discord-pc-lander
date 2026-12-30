@@ -997,9 +997,25 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
 
         var outPkt = [UInt8](repeating: 0, count: 1600)
         var peakDb: Float = -80.0
+        var rmsDb: Float = -80.0
         let floatCount = item.pcm.count / MemoryLayout<Float>.size
         let pktLen: Int = item.pcm.withUnsafeBytes { rawBuf in
             guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return 0 }
+            if floatCount > 0 {
+                var sumSq: Float = 0.0
+                let g = item.gain.isFinite ? item.gain : 1.0
+                var idx = 0
+                while idx < floatCount {
+                    let v = fPtr[idx] * g
+                    sumSq += v * v
+                    idx += 2
+                }
+                let countSampled = max(1, (floatCount + 1) / 2)
+                let rms = sqrtf(sumSq / Float(countSampled))
+                if rms > 0.00001 {
+                    rmsDb = max(-80.0, min(20.0, 20.0 * log10f(rms)))
+                }
+            }
             return outPkt.withUnsafeMutableBytes { outBuf in
                 guard let oPtr = outBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
                 return discord_rs_voice_encode_tx_packet(
@@ -1016,46 +1032,48 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         setLatestTxPeakDb(peakDb)
         guard pktLen > 0 else { return }
 
-        // v12.15 DISCORD-SYNCED VOICE ACTIVITY SENSITIVITY (replaces hardcoded -64 dB always-open gate!):
-        // - MP3 playing: smooth -64 dB + 600 ms hang so quiet intros/fades never chop.
-        // - Manual Discord Input Sensitivity: obeys exact Discord threshold slider (with 4 dB hysteresis).
-        // - Auto Discord Input Sensitivity: tracks dual-window ambient floor + 9.5 dB margin (-52..-26 dB).
+        // v12.16 RMS-CALIBRATED DISCORD VOICE ACTIVITY SENSITIVITY:
+        // Discord Web compares FFT bin magnitude (not raw single-sample time-domain peaks, which are
+        // +14..+22 dB hotter on room noise!). Calibrating `vadLevelDb = rmsDb - 5.0` matches Discord's
+        // -100..0 dB Input Sensitivity slider 1:1 so background noise NEVER opens the gate!
         let vad = readVadState()
-        let openThreshDb: Float
-        let closeThreshDb: Float
+        let vadLevelDb: Float = max(-80.0, rmsDb - 5.0)
+        let isActiveSpeech: Bool
         let hangFrames: Int
         if vad.mp3Playing {
-            openThreshDb = -64.0
-            closeThreshDb = -66.0
+            let openDb: Float = -64.0
+            let closeDb: Float = -66.0
             hangFrames = 30
+            isActiveSpeech = lastSpeakingState ? (peakDb > closeDb) : (peakDb > openDb)
         } else if !vad.vadAuto {
-            openThreshDb = max(-72.0, min(-5.0, vad.vadThresholdDb))
-            closeThreshDb = openThreshDb - 4.0
-            hangFrames = 14
+            let openDb = max(-72.0, min(-5.0, vad.vadThresholdDb))
+            let closeDb = openDb - 4.0
+            hangFrames = 13
+            isActiveSpeech = lastSpeakingState ? (vadLevelDb > closeDb) : (vadLevelDb > openDb)
         } else {
-            if peakDb > -79.5 {
-                if peakDb < autoVadMinA { autoVadMinA = peakDb }
-                if peakDb < autoVadMinB { autoVadMinB = peakDb }
-                if !lastSpeakingState && peakDb < autoVadFloorDb {
-                    autoVadFloorDb = autoVadFloorDb * 0.85 + peakDb * 0.15
+            if vadLevelDb > -79.5 {
+                if vadLevelDb < autoVadMinA { autoVadMinA = vadLevelDb }
+                if vadLevelDb < autoVadMinB { autoVadMinB = vadLevelDb }
+                if !lastSpeakingState && vadLevelDb < autoVadFloorDb {
+                    autoVadFloorDb = autoVadFloorDb * 0.84 + vadLevelDb * 0.16
                 }
             }
             autoVadMinFrames += 1
             if autoVadMinFrames >= 75 {
                 autoVadMinFrames = 0
                 let minRef = min(autoVadMinA, autoVadMinB)
-                if minRef < -10.0 {
-                    let clampedMin = max(-72.0, min(-34.0, minRef))
-                    autoVadFloorDb = autoVadFloorDb * 0.40 + clampedMin * 0.60
+                if minRef < -12.0 {
+                    let clampedMin = max(-76.0, min(-34.0, minRef))
+                    autoVadFloorDb = autoVadFloorDb * 0.35 + clampedMin * 0.65
                 }
                 autoVadMinA = autoVadMinB
                 autoVadMinB = 0.0
             }
-            openThreshDb = max(-52.0, min(-26.0, autoVadFloorDb + 9.5))
-            closeThreshDb = openThreshDb - 4.5
-            hangFrames = 14
+            let openDb = max(-54.0, min(-24.0, autoVadFloorDb + 12.0))
+            let closeDb = openDb - 4.5
+            hangFrames = 13
+            isActiveSpeech = lastSpeakingState ? (vadLevelDb > closeDb) : (vadLevelDb > openDb)
         }
-        let isActiveSpeech = lastSpeakingState ? (peakDb > closeThreshDb) : (peakDb > openThreshDb)
         if isActiveSpeech {
             quietFrameStreak = 0
             if !lastSpeakingState {

@@ -1610,7 +1610,16 @@ enum DesktopIdentityScripts {
                 function handleFluxAudioAction(action) {
                     if (!action || typeof action !== "object") return;
                     const t = action.type;
-                    if (t === "AUDIO_SET_INPUT_VOLUME") {
+                    if (t === "AUDIO_SET_MODE") {
+                        const opts = action.options && typeof action.options === "object" ? action.options : null;
+                        if (opts) {
+                            const autoFlag = (typeof opts.autoThreshold === "boolean") ? opts.autoThreshold : null;
+                            const threshDb = (typeof opts.threshold === "number" && Number.isFinite(opts.threshold)) ? opts.threshold : null;
+                            if (autoFlag !== null || threshDb !== null) {
+                                window.__landerSetDiscordVad(autoFlag, threshDb);
+                            }
+                        }
+                    } else if (t === "AUDIO_SET_INPUT_VOLUME") {
                         const vol = typeof action.volume === "number" ? action.volume : null;
                         if (vol !== null && Number.isFinite(vol) && vol >= 0 && vol <= 200) {
                             window.__landerSetDiscordInputVol(vol / 100.0);
@@ -1681,6 +1690,7 @@ enum DesktopIdentityScripts {
                     if (disp.__landerInputVolSubscribed) return true;
                     disp.__landerInputVolSubscribed = true;
                     try {
+                        disp.subscribe("AUDIO_SET_MODE", handleFluxAudioAction);
                         disp.subscribe("AUDIO_SET_INPUT_VOLUME", handleFluxAudioAction);
                         disp.subscribe("AUDIO_SET_OUTPUT_VOLUME", handleFluxAudioAction);
                         disp.subscribe("AUDIO_TOGGLE_LOCAL_MUTE", handleFluxAudioAction);
@@ -1733,6 +1743,16 @@ enum DesktopIdentityScripts {
                                         if (typeof window.__landerSyncNativeAudioState === "function") {
                                             try { window.__landerSyncNativeAudioState(); } catch (_) {}
                                         }
+                                    }
+                                }
+                            }
+                            if (typeof store.getModeOptions === "function") {
+                                const mOpts = store.getModeOptions();
+                                if (mOpts && typeof mOpts === "object") {
+                                    const va = (typeof mOpts.autoThreshold === "boolean") ? mOpts.autoThreshold : null;
+                                    const vt = (typeof mOpts.threshold === "number" && Number.isFinite(mOpts.threshold)) ? mOpts.threshold : null;
+                                    if (va !== null || vt !== null) {
+                                        window.__landerSetDiscordVad(va, vt);
                                     }
                                 }
                             }
@@ -3032,22 +3052,30 @@ enum DesktopIdentityScripts {
                             for (var fi = 0; fi < arr.length; fi++) {
                                 if (arr[fi] >= 0) arr[fi] = -0.5;
                             }
-                            // 2) For Discord Web's local mic VAD AnalyserNode while Shakaz Native UDP is active,
-                            //    mirror the exact live TX level going over UDP so DC #1's green ring matches DC #2 1:1!
+                            // 2) For Discord Web's local mic VAD AnalyserNode while Native UDP is active:
+                            //    NEVER inject raw time-domain peakDb (which is +20 dB hotter than FFT bins and pegged
+                            //    Discord's Input Level bar to 100% green even on silence!). Only enforce hard mute, or
+                            //    inject calibrated RMS-equivalent FFT bins if WebKit's cloned track stalled silent while
+                            //    real >0 dBFS / MP3 / voice RMS is actively transmitting.
                             if (this.__landerIsDiscordMicAnalyser && window.__landerNativeVoiceStats && window.__landerNativeVoiceStats.ready) {
-                                if (window.__landerVoiceSelfMute) {
+                                if (window.__landerVoiceSelfMute || (window.__landerHookMicHardMuted && !window.__landerHookMp3Playing)) {
                                     for (var mi = 4; mi < arr.length; mi++) arr[mi] = -100;
                                 } else {
                                     var fresh = (Date.now() - (window.__landerLiveTxPeakAt || 0)) < 240;
-                                    var liveDb = fresh ? Number(window.__landerLiveTxPeakDb) : -80;
-                                    if (isFinite(liveDb) && liveDb > -58) {
-                                        var injectDb = Math.min(-0.5, Math.max(-52, liveDb));
+                                    var liveRmsDb = fresh ? Number(window.__landerLiveTxRmsDb) : -80;
+                                    var livePeakDb = fresh ? Number(window.__landerLiveTxPeakDb) : -80;
+                                    var maxExisting = -100;
+                                    var hiCheck = Math.min(arr.length, 32);
+                                    for (var ci = 4; ci < hiCheck; ci++) {
+                                        if (arr[ci] > maxExisting) maxExisting = arr[ci];
+                                    }
+                                    var needFallback = (maxExisting <= -92) || (isFinite(livePeakDb) && livePeakDb > 0.0);
+                                    if (needFallback && isFinite(liveRmsDb) && liveRmsDb > -52) {
+                                        var injectDb = Math.min(-0.5, Math.max(-72, liveRmsDb - 8.0));
                                         var hi = Math.min(arr.length, 24);
                                         for (var bi = 4; bi < hi; bi++) {
                                             if (!(arr[bi] > injectDb && arr[bi] < 0)) arr[bi] = injectDb;
                                         }
-                                    } else if (window.__landerHookMicHardMuted && !window.__landerHookMp3Playing) {
-                                        for (var si = 4; si < arr.length; si++) arr[si] = -100;
                                     }
                                 }
                             }
@@ -3173,7 +3201,22 @@ enum DesktopIdentityScripts {
                     var pumpBatch40ms = function (buf, pk) {
                         if (!window.__landerNativeVoiceStats || !window.__landerNativeVoiceStats.ready) return;
                         var inDb = pk > 0.00001 ? Math.max(-80, Math.min(30.1, 20 * Math.log10(pk))) : -80;
+                        var rmsDb = -80;
+                        try {
+                            var f32 = new Float32Array(buf);
+                            var sq = 0, cnt = 0;
+                            for (var ri = 0; ri < f32.length; ri += 4) {
+                                var sv = f32[ri];
+                                sq += sv * sv;
+                                cnt++;
+                            }
+                            if (cnt > 0) {
+                                var rv = Math.sqrt(sq / cnt);
+                                if (rv > 0.00001) rmsDb = Math.max(-80, Math.min(20, 20 * Math.log10(rv)));
+                            }
+                        } catch (_) {}
                         window.__landerLiveTxPeakDb = inDb;
+                        window.__landerLiveTxRmsDb = rmsDb;
                         window.__landerLiveTxPeakAt = Date.now();
                         if (window.__landerShakazTapStats) {
                             window.__landerShakazTapStats.peakF32 = pk;
@@ -6224,6 +6267,131 @@ enum DesktopIdentityScripts {
             document.addEventListener("focusin", scheduleKeyboardScrollLockBurst, true);
             document.addEventListener("focusout", scheduleKeyboardScrollLockBurst, true);
 
+            // v12.16 Effortless tap-outside keyboard dismissal on iOS (never interferes with scrolling or buttons)
+            try {
+                let kbTapX = 0, kbTapY = 0;
+                const isEditableNode = (n) => {
+                    if (!n || n.nodeType !== 1) return false;
+                    if (n.closest && n.closest("input, textarea, select, [contenteditable='true'], [role='textbox'], [role='combobox'], [role='searchbox']")) {
+                        return true;
+                    }
+                    return false;
+                };
+                document.addEventListener("touchstart", (e) => {
+                    const t = e.touches && e.touches[0];
+                    if (t) { kbTapX = t.clientX; kbTapY = t.clientY; }
+                }, { capture: true, passive: true });
+                document.addEventListener("touchend", (e) => {
+                    try {
+                        const ae = document.activeElement;
+                        if (!ae || !isEditableNode(ae)) return;
+                        const t = e.changedTouches && e.changedTouches[0];
+                        if (t && (Math.abs(t.clientX - kbTapX) > 12 || Math.abs(t.clientY - kbTapY) > 12)) return;
+                        const target = e.target;
+                        if (isEditableNode(target)) return;
+                        if (target && target.closest && target.closest("button, [role='button'], [class*='emoji'], [class*='attachButton'], [class*='submitButton']")) {
+                            return;
+                        }
+                        if (typeof ae.blur === "function") ae.blur();
+                    } catch (_) {}
+                }, { capture: true, passive: true });
+            } catch (_) {}
+
+            // v12.16 Hybrid-Mode 100vh/100vw Modal & Profile Popout un-cropper (zero :has() lag!)
+            // In Hybrid Mode (1080p/2K/3K/4K), physical 100vh is ~480-600px while virtualHeight is 1080-2160px,
+            // causing Discord 2026's Settings modal (height: 85vh) and Profile popout children (max-height: calc(100vh - 120px))
+            // to render tiny/cropped. Expand them to full PC desktop proportions the instant they mount!
+            try {
+                const fixHybridModalOrPopout = (rootNode) => {
+                    try {
+                        const vw = Number(window.__landerVirtualWidth || 0);
+                        const vh = Number(window.__landerVirtualHeight || 0);
+                        const sc = Number(window.__landerCssScale || 1.0);
+                        if (!(vw > 0 && vh > 0 && sc < 0.99)) return;
+                        if (!rootNode || rootNode.nodeType !== 1) return;
+
+                        const dialogs = [];
+                        if (rootNode.matches && rootNode.matches("[role='dialog'], [class*='modalRoot_']")) dialogs.push(rootNode);
+                        if (rootNode.querySelectorAll) {
+                            rootNode.querySelectorAll("[role='dialog'], [class*='modalRoot_']").forEach((d) => dialogs.push(d));
+                        }
+                        for (const dlg of dialogs) {
+                            const cs = getComputedStyle(dlg);
+                            const ch = dlg.clientHeight || parseFloat(cs.height) || 0;
+                            const cw = dlg.clientWidth || parseFloat(cs.width) || 0;
+                            const hasSettingsNav = Boolean(dlg.querySelector("nav, [role='tablist'], [class*='sidebarRegion'], [class*='sidebar_']"));
+                            if (hasSettingsNav && ch > 80 && ch < vh * 0.72) {
+                                const targetH = Math.round(Math.min(860, vh - 56));
+                                const targetW = Math.round(Math.min(1140, vw - 56));
+                                dlg.style.setProperty("height", targetH + "px", "important");
+                                dlg.style.setProperty("max-height", Math.round(vh - 36) + "px", "important");
+                                if (cw < targetW * 0.85) {
+                                    dlg.style.setProperty("width", targetW + "px", "important");
+                                    dlg.style.setProperty("max-width", Math.round(vw - 36) + "px", "important");
+                                }
+                            } else if (ch > 80 && ch < vh * 0.65 && dlg.scrollHeight > ch + 28) {
+                                dlg.style.setProperty("max-height", Math.round(vh - 48) + "px", "important");
+                                if (parseFloat(cs.height) > 0 && parseFloat(cs.height) < vh * 0.65) {
+                                    dlg.style.setProperty("height", Math.round(Math.min(dlg.scrollHeight + 24, vh - 56)) + "px", "important");
+                                }
+                            }
+                        }
+
+                        const pops = [];
+                        if (rootNode.matches && rootNode.matches("[class*='accountProfilePopoutWrapper_'], [class*='userPopoutOuter_'], [class*='userProfileOuter_']")) pops.push(rootNode);
+                        if (rootNode.querySelectorAll) {
+                            rootNode.querySelectorAll("[class*='accountProfilePopoutWrapper_'], [class*='userPopoutOuter_'], [class*='userProfileOuter_']").forEach((pEl) => pops.push(pEl));
+                        }
+                        for (const pop of pops) {
+                            pop.style.setProperty("max-height", Math.round(vh - 24) + "px", "important");
+                            const kids = pop.querySelectorAll("div, section, aside");
+                            const limit = Math.min(kids.length, 40);
+                            for (let ki = 0; ki < limit; ki++) {
+                                const kEl = kids[ki];
+                                const kcs = getComputedStyle(kEl);
+                                const mh = parseFloat(kcs.maxHeight);
+                                if (Number.isFinite(mh) && mh > 120 && mh < vh * 0.65) {
+                                    kEl.style.setProperty("max-height", Math.round(vh - 40) + "px", "important");
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                };
+                window.__landerFixHybridOverlays = () => {
+                    try {
+                        const containers = document.querySelectorAll("#app-mount [class*='layerContainer_']");
+                        containers.forEach((c) => {
+                            for (let i = 0; i < c.children.length; i++) {
+                                fixHybridModalOrPopout(c.children[i]);
+                            }
+                        });
+                    } catch (_) {}
+                };
+                const bindLayerObservers = () => {
+                    try {
+                        const containers = document.querySelectorAll("#app-mount [class*='layerContainer_']");
+                        containers.forEach((c) => {
+                            if (c.__landerHybridObs) return;
+                            c.__landerHybridObs = true;
+                            const obs = new MutationObserver((muts) => {
+                                for (const m of muts) {
+                                    if (!m.addedNodes || !m.addedNodes.length) continue;
+                                    m.addedNodes.forEach((n) => {
+                                        if (n && n.nodeType === 1) {
+                                            requestAnimationFrame(() => fixHybridModalOrPopout(n));
+                                            setTimeout(() => fixHybridModalOrPopout(n), 90);
+                                        }
+                                    });
+                                }
+                            });
+                            obs.observe(c, { childList: true });
+                        });
+                    } catch (_) {}
+                };
+                setTimeout(bindLayerObservers, 1200);
+                setInterval(bindLayerObservers, 4000);
+            } catch (_) {}
+
             // Prevent Element.scrollIntoView from pushing html/body upward when focusing channel/message inputs
             try {
                 const origScrollIntoView = Element.prototype.scrollIntoView;
@@ -7291,14 +7459,26 @@ enum DesktopIdentityScripts {
                     "  max-width: calc(var(--lander-vw, 100%) - 24px) !important;",
                     "  max-height: calc(var(--lander-vh, 100%) - 24px) !important;",
                     "}",
-                    "/* v12.3 Floating Profile Popout & Menu scroll protection */",
+                    "/* v12.16 Floating Profile Popout & Menu scroll protection (defeats physical 100vh child clipping!) */",
                     "#app-mount [class*='accountProfilePopoutWrapper_'],",
                     "#app-mount [class*='userPopoutOuter_'],",
+                    "#app-mount [class*='userProfileOuter_'],",
                     "#app-mount [class*='layerContainer_'] [role='menu'] {",
                     "  max-width: calc(var(--lander-vw, 100%) - 16px) !important;",
-                    "  max-height: calc(var(--lander-vh, 100%) - 16px) !important;",
+                    "  max-height: calc(var(--lander-vh, 100%) - 24px) !important;",
                     "  overflow-y: auto !important;",
                     "  -webkit-overflow-scrolling: touch !important;",
+                    "}",
+                    "#app-mount [class*='accountProfilePopoutWrapper_'] [class*='outer_'],",
+                    "#app-mount [class*='accountProfilePopoutWrapper_'] [class*='inner_'],",
+                    "#app-mount [class*='accountProfilePopoutWrapper_'] [class*='body_'],",
+                    "#app-mount [class*='accountProfilePopoutWrapper_'] [class*='scroller_'],",
+                    "#app-mount [class*='userPopoutOuter_'] [class*='inner_'],",
+                    "#app-mount [class*='userPopoutOuter_'] [class*='body_'],",
+                    "#app-mount [class*='userPopoutOuter_'] [class*='scroller_'],",
+                    "#app-mount [class*='userProfileOuter_'] [class*='inner_'],",
+                    "#app-mount [class*='userProfileOuter_'] [class*='scroller_'] {",
+                    "  max-height: calc(var(--lander-vh, 100%) - 40px) !important;",
                     "}",
                     "#app-mount [class*='standardSidebarView_'] [class*='sidebarRegionScroller_'],",
                     "#app-mount [class*='standardSidebarView_'] [class*='contentRegionScroller_'] {",
@@ -7357,6 +7537,22 @@ enum DesktopIdentityScripts {
                     "  min-width: \(vwStr)px !important;",
                     "  min-height: \(vhStr)px !important;",
                     "}",
+                    "/* v12.16 Lock Discord root shells to pixel --lander-vh so iOS 100dvh NEVER shrinks when keyboard opens! */",
+                    "#app-mount > div,",
+                    "#app-mount [class*='appAsidePanelWrapper_'],",
+                    "#app-mount [class*='notAppAsidePanel_'],",
+                    "#app-mount [class*='notAppAsidePanel_'] > [class*='app_'],",
+                    "#app-mount [class*='layers_'],",
+                    "#app-mount [class*='layers_'] > [class*='layer_'],",
+                    "#app-mount [class*='bg_'],",
+                    "#app-mount [class*='standardSidebarView_'],",
+                    "#app-mount [class*='layerContainer_'],",
+                    "#app-mount [class*='backdrop_'] {",
+                    "  width: \(vwStr)px !important;",
+                    "  height: \(vhStr)px !important;",
+                    "  min-height: \(vhStr)px !important;",
+                    "  max-height: \(vhStr)px !important;",
+                    "}",
                     "/* v12.12 Pure-Native Settings & Profile Popout fit/scroll safety (pixel-locked against iOS keyboard 100dvh shrink!) */",
                     "#app-mount [class*='accountProfilePopoutWrapper_'],",
                     "#app-mount [class*='userPopoutOuter_'],",
@@ -7380,6 +7576,9 @@ enum DesktopIdentityScripts {
                 ].join("\\n");
             }
             window.__landerNeedsRectScale = Boolean(useHybrid && (nextScaleX < 0.999 || nextScaleY < 0.999));
+            if (useHybrid && typeof window.__landerFixHybridOverlays === "function") {
+                setTimeout(() => { try { window.__landerFixHybridOverlays(); } catch (_) {} }, 60);
+            }
             root.style.removeProperty("zoom");
             root.style.setProperty("-webkit-text-size-adjust", "none", "important");
             root.style.setProperty("overflow", "\(scrollMode)", "important");

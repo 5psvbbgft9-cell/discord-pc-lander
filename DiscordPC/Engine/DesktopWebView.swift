@@ -31,6 +31,7 @@ final class DesktopWebController: ObservableObject {
     @Published var popupWebView: WKWebView? = nil
     @Published var isScreenSharing: Bool = false
     @Published var isScreenCaptured: Bool = UIScreen.main.isCaptured
+    @Published var isKeyboardVisible: Bool = false
     private(set) var isDualDCBackground: Bool = false
 
     var isStreamStealthActive: Bool {
@@ -44,6 +45,16 @@ final class DesktopWebController: ObservableObject {
     fileprivate weak var containerView: DesktopContainerView?
     fileprivate var pendingDeepLinkURL: URL?
     private var zoomCommitDebounceTask: Task<Void, Never>?
+
+    func dismissKeyboard() {
+        isKeyboardVisible = false
+        containerView?.webView.evaluateJavaScript(
+            "try{if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();}catch(_){}",
+            completionHandler: nil
+        )
+        containerView?.endEditing(true)
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
 
     func reload() {
         loadError = nil
@@ -542,8 +553,6 @@ private final class LanderNoAccessoryHelper: NSObject {
 /// scroll/zoom observers, and locks zoomScale == 1.0 so opening or closing the keyboard NEVER
 /// changes resolution, shifts, zooms, or clips the Discord PC viewport.
 final class LockedViewportWKWebView: WKWebView {
-    private var didDetachWebKitKeyboardObservers = false
-
     override var safeAreaInsets: UIEdgeInsets {
         .zero
     }
@@ -552,14 +561,12 @@ final class LockedViewportWKWebView: WKWebView {
         super.didMoveToWindow()
         if window != nil {
             stripInputAccessoryViewIfNeeded()
-            detachWebKitKeyboardObserversIfNeeded()
         }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         stripInputAccessoryViewIfNeeded()
-        detachWebKitKeyboardObserversIfNeeded()
         if scrollView.contentInsetAdjustmentBehavior != .never {
             scrollView.contentInsetAdjustmentBehavior = .never
         }
@@ -613,28 +620,6 @@ final class LockedViewportWKWebView: WKWebView {
         object_setClass(contentView, targetClass)
     }
 
-    private func detachWebKitKeyboardObserversIfNeeded() {
-        guard !didDetachWebKitKeyboardObservers else { return }
-        guard let contentView = scrollView.subviews.first(where: {
-            NSStringFromClass(type(of: $0)).hasPrefix("WKContent")
-        }) else {
-            return
-        }
-        didDetachWebKitKeyboardObservers = true
-        let nc = NotificationCenter.default
-        let kbNames: [Notification.Name] = [
-            UIResponder.keyboardWillShowNotification,
-            UIResponder.keyboardDidShowNotification,
-            UIResponder.keyboardWillChangeFrameNotification,
-            UIResponder.keyboardDidChangeFrameNotification,
-            UIResponder.keyboardWillHideNotification,
-            UIResponder.keyboardDidHideNotification
-        ]
-        for name in kbNames {
-            nc.removeObserver(self, name: name, object: nil)
-            nc.removeObserver(contentView, name: name, object: nil)
-        }
-    }
 }
 
 final class DesktopContainerView: UIView, UIScrollViewDelegate {
@@ -820,6 +805,10 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             || kbName == UIResponder.keyboardDidShowNotification {
             keyboardPinReleaseWork?.cancel()
             keyboardPinActive = true
+            if (kbName == UIResponder.keyboardWillShowNotification || kbName == UIResponder.keyboardDidShowNotification),
+               controller?.isKeyboardVisible != true {
+                controller?.isKeyboardVisible = true
+            }
             applyZeroScrollInsetsAndOffsetNow()
             if kbName == UIResponder.keyboardDidShowNotification {
                 lockScrollForKeyboard()
@@ -828,6 +817,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
                     || kbName == UIResponder.keyboardDidHideNotification {
             keyboardPinReleaseWork?.cancel()
             keyboardPinActive = true
+            if controller?.isKeyboardVisible != false {
+                controller?.isKeyboardVisible = false
+            }
             applyZeroScrollInsetsAndOffsetNow()
             if kbName == UIResponder.keyboardDidHideNotification {
                 lockScrollForKeyboard()
@@ -841,7 +833,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
                     }
                 }
                 keyboardPinReleaseWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
             }
         } else if kbName == UIScreen.capturedDidChangeNotification
                     || kbName == .discordStreamModeDidChange {
@@ -1300,22 +1292,22 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             maxVirtualWidth = 3440.0
             maxVirtualHeight = 2200.0
             maxVirtualArea = 5_400_000.0 * memFactor
-            pureMaxWidth = 1520.0
-            pureMaxHeight = 860.0
-            pureMaxArea = 1_150_000.0 * memFactor
-            maxPhysWidth = 1020.0
-            maxPhysHeight = 600.0
-            maxPhysArea = 480_000.0 * memFactor
+            pureMaxWidth = 1640.0
+            pureMaxHeight = 940.0
+            pureMaxArea = 1_420_000.0 * memFactor
+            maxPhysWidth = 1080.0
+            maxPhysHeight = 640.0
+            maxPhysArea = 540_000.0 * memFactor
         } else {
             maxVirtualWidth = 4096.0
             maxVirtualHeight = 2560.0
             maxVirtualArea = 8_500_000.0 * memFactor
-            pureMaxWidth = 1680.0
-            pureMaxHeight = 960.0
-            pureMaxArea = 1_400_000.0 * memFactor
-            maxPhysWidth = 1120.0
-            maxPhysHeight = 660.0
-            maxPhysArea = 580_000.0 * memFactor
+            pureMaxWidth = 1960.0
+            pureMaxHeight = 1120.0
+            pureMaxArea = 2_120_000.0 * memFactor
+            maxPhysWidth = 1240.0
+            maxPhysHeight = 720.0
+            maxPhysArea = 720_000.0 * memFactor
         }
 
         var virtualW = max(Double(stageWidth) / targetWZoom, minDimPt)
