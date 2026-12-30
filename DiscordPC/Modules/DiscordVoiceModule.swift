@@ -884,7 +884,7 @@ final class DiscordVoiceModule: ObservableObject {
                 self.selectPreferredBuiltInMic(on: session)
             }
 
-            if (isMicTestActive || prefs.voiceX10Overdrive) && !wantsA2DPSplit && session.isInputGainSettable {
+            if (self.isMicTestActive || prefs.voiceX10Overdrive) && !wantsA2DPSplit && session.isInputGainSettable {
                 try? session.setInputGain(1.0)
             }
 
@@ -2593,5 +2593,83 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         hpY1 = y1.isFinite ? y1 : 0.0
         hpY2 = y2.isFinite ? y2 : 0.0
         return emitted
+    }
+}
+
+private final class NativeCaptureMicDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let processor: NativeMicTapProcessor
+    private let counter: NativeMicChunkCounter
+    private let telemetryThrottle: MicTapThrottle
+    private let chunkCallback: (@Sendable (String, Double) -> Void)?
+    private let onTelemetry: @Sendable (Int, Float) -> Void
+
+    init(
+        processor: NativeMicTapProcessor,
+        counter: NativeMicChunkCounter,
+        telemetryThrottle: MicTapThrottle,
+        chunkCallback: (@Sendable (String, Double) -> Void)?,
+        onTelemetry: @escaping @Sendable (Int, Float) -> Void
+    ) {
+        self.processor = processor
+        self.counter = counter
+        self.telemetryThrottle = telemetryThrottle
+        self.chunkCallback = chunkCallback
+        self.onTelemetry = onTelemetry
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        guard let cb = chunkCallback else { return }
+        let chunks = processor.processAndAccumulate(sampleBuffer: sampleBuffer)
+        for item in chunks {
+            let count = counter.incrementAndGet()
+            cb(item.base64, item.sampleRate)
+            if telemetryThrottle.shouldEmit() {
+                onTelemetry(count, item.peakDB)
+            }
+        }
+    }
+}
+
+private final class NativeMicChunkCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count: Int = 0
+
+    func incrementAndGet() -> Int {
+        lock.lock()
+        count += 1
+        let val = count
+        lock.unlock()
+        return val
+    }
+
+    func value() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+}
+
+private final class MicTapThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minInterval: CFAbsoluteTime
+    private var lastEmitTime: CFAbsoluteTime = 0
+
+    init(minInterval: CFAbsoluteTime) {
+        self.minInterval = minInterval
+    }
+
+    func shouldEmit() -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        if (now - lastEmitTime) >= minInterval {
+            lastEmitTime = now
+            return true
+        }
+        return false
     }
 }
