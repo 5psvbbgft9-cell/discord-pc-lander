@@ -4193,14 +4193,13 @@ enum DesktopIdentityScripts {
                 if (!constraints || !constraints.audio) {
                     return constraints;
                 }
+                const x10Gain = Number((VOICE_X10_CONFIG && VOICE_X10_CONFIG.gain) || 1.0);
+                const x10Overdrive = Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.overdrive);
                 const shakazBypass = Boolean(
                     VOICE_X10_CONFIG &&
                     VOICE_X10_CONFIG.enabled &&
-                    VOICE_X10_CONFIG.bypassProcessing
+                    (VOICE_X10_CONFIG.bypassProcessing || x10Overdrive || x10Gain > 1.05)
                 );
-                if (!shakazBypass && !KRISP_CONFIG.enabled) {
-                    return constraints;
-                }
                 const rawAudio = typeof constraints.audio === "object" ? Object.assign({}, constraints.audio) : {};
                 if (shakazBypass) {
                     rawAudio.echoCancellation = false;
@@ -4213,9 +4212,13 @@ enum DesktopIdentityScripts {
                     delete rawAudio.channelCount;
                     delete rawAudio.sampleRate;
                     delete rawAudio.sampleSize;
-                } else if (KRISP_CONFIG.enabled) {
+                } else {
+                    // v12.18 SAFARI-IDENTICAL CLEAN MIC:
+                    // Keep Apple WebKit's native VoiceIO noiseSuppression + echoCancellation + autoGainControl
+                    // enabled on normal calls so non-BT audio matches Safari 1:1 (zero raw fan bleed!).
                     rawAudio.noiseSuppression = true;
                     rawAudio.echoCancellation = true;
+                    rawAudio.autoGainControl = true;
                 }
                 return Object.assign({}, constraints, { audio: rawAudio });
             }
@@ -4595,7 +4598,7 @@ enum DesktopIdentityScripts {
                         // Fallback 1: plain uncapped audio without any deviceId/channel constraints
                         try {
                             const fb1 = {};
-                            if (wantsAudio) fb1.audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+                            if (wantsAudio) fb1.audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
                             if (wantsVideo) fb1.video = { facingMode: "user" };
                             if (fb1.audio || fb1.video) {
                                 return markLocalMicStream(await origGetUserMedia(fb1));
@@ -6266,6 +6269,15 @@ enum DesktopIdentityScripts {
 
             document.addEventListener("focusin", scheduleKeyboardScrollLockBurst, true);
             document.addEventListener("focusout", scheduleKeyboardScrollLockBurst, true);
+            if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
+                const onVisualViewportShift = () => {
+                    if (window.__landerAllowScroll) return;
+                    lockViewportScrollIfDesktopFit();
+                    requestAnimationFrame(lockViewportScrollIfDesktopFit);
+                };
+                window.visualViewport.addEventListener("scroll", onVisualViewportShift, { passive: true });
+                window.visualViewport.addEventListener("resize", onVisualViewportShift, { passive: true });
+            }
 
             // v12.16 Effortless tap-outside keyboard dismissal on iOS (never interferes with scrolling or buttons)
             try {

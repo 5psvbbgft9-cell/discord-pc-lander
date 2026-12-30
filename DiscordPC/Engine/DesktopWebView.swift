@@ -578,6 +578,9 @@ final class LockedViewportWKWebView: WKWebView {
         if abs(scrollView.zoomScale - 1.0) > 0.001 {
             scrollView.setZoomScale(1.0, animated: false)
         }
+        if abs(pageZoom - 1.0) > 0.001 {
+            pageZoom = 1.0
+        }
         if !scrollView.isScrollEnabled {
             if scrollView.contentInset != .zero { scrollView.contentInset = .zero }
             if scrollView.scrollIndicatorInsets != .zero { scrollView.scrollIndicatorInsets = .zero }
@@ -585,6 +588,12 @@ final class LockedViewportWKWebView: WKWebView {
             if scrollView.horizontalScrollIndicatorInsets != .zero { scrollView.horizontalScrollIndicatorInsets = .zero }
             if scrollView.contentOffset != .zero {
                 scrollView.setContentOffset(.zero, animated: false)
+            }
+            if let cv = scrollView.subviews.first(where: { NSStringFromClass(type(of: $0)).hasPrefix("WKContent") }),
+               (abs(cv.frame.origin.x) > 0.5 || abs(cv.frame.origin.y) > 0.5) {
+                var f = cv.frame
+                f.origin = .zero
+                cv.frame = f
             }
         }
     }
@@ -674,6 +683,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     private var isPreviewingZoom: Bool = false
     private var keyboardScrollLockPending: Bool = false
     private var keyboardBurstWorkItems: [DispatchWorkItem] = []
+    private var keyboardLockDisplayLink: CADisplayLink?
+    private var keyboardLockUntil: CFTimeInterval = 0
     private let pillarboxBarA = UIView()
     private let pillarboxBarB = UIView()
     private let keyboardDismissButton = UIButton(type: .system)
@@ -725,6 +736,8 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        keyboardLockDisplayLink?.invalidate()
+        keyboardLockDisplayLink = nil
         for item in keyboardBurstWorkItems { item.cancel() }
         keyboardBurstWorkItems.removeAll()
         Task { @MainActor in
@@ -864,10 +877,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
                 }
                 bringSubviewToFront(keyboardDismissButton)
             }
+            startKeyboardFrameLockBurst(duration: 0.65)
             applyZeroScrollInsetsAndOffsetNow()
-            if kbName == UIResponder.keyboardDidShowNotification {
-                lockScrollForKeyboard()
-            }
+            lockScrollForKeyboard()
         } else if kbName == UIResponder.keyboardWillHideNotification
                     || kbName == UIResponder.keyboardDidHideNotification {
             keyboardPinReleaseWork?.cancel()
@@ -875,6 +887,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             if !keyboardDismissButton.isHidden {
                 keyboardDismissButton.isHidden = true
             }
+            startKeyboardFrameLockBurst(duration: 0.60)
             applyZeroScrollInsetsAndOffsetNow()
             if kbName == UIResponder.keyboardDidHideNotification {
                 lockScrollForKeyboard()
@@ -898,17 +911,46 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
+    private func startKeyboardFrameLockBurst(duration: CFTimeInterval) {
+        let now = CACurrentMediaTime()
+        keyboardLockUntil = max(keyboardLockUntil, now + duration)
+        if keyboardLockDisplayLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(handleKeyboardLockDisplayTick))
+            link.add(to: .main, forMode: .common)
+            keyboardLockDisplayLink = link
+        }
+    }
+
+    @objc private func handleKeyboardLockDisplayTick() {
+        applyZeroScrollInsetsAndOffsetNow()
+        if CACurrentMediaTime() >= keyboardLockUntil {
+            keyboardLockDisplayLink?.invalidate()
+            keyboardLockDisplayLink = nil
+        }
+    }
+
     private func applyZeroScrollInsetsAndOffsetNow() {
         let sv = webView.scrollView
         if sv.contentInset != .zero { sv.contentInset = .zero }
         if sv.scrollIndicatorInsets != .zero { sv.scrollIndicatorInsets = .zero }
         if sv.verticalScrollIndicatorInsets != .zero { sv.verticalScrollIndicatorInsets = .zero }
         if sv.horizontalScrollIndicatorInsets != .zero { sv.horizontalScrollIndicatorInsets = .zero }
+        if abs(webView.pageZoom - 1.0) > 0.001 {
+            webView.pageZoom = 1.0
+        }
         if abs(sv.zoomScale - 1.0) > 0.001 {
             sv.setZoomScale(1.0, animated: false)
         }
-        if !sv.isScrollEnabled && sv.contentOffset != .zero {
-            sv.setContentOffset(.zero, animated: false)
+        if !sv.isScrollEnabled {
+            if sv.contentOffset != .zero {
+                sv.setContentOffset(.zero, animated: false)
+            }
+            if let cv = sv.subviews.first(where: { NSStringFromClass(type(of: $0)).hasPrefix("WKContent") }),
+               (abs(cv.frame.origin.x) > 0.5 || abs(cv.frame.origin.y) > 0.5) {
+                var f = cv.frame
+                f.origin = .zero
+                cv.frame = f
+            }
         }
     }
 
@@ -917,16 +959,18 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         guard !webView.scrollView.isScrollEnabled || lastAppliedZoom <= 1.001 else { return }
         for item in keyboardBurstWorkItems { item.cancel() }
         keyboardBurstWorkItems.removeAll(keepingCapacity: true)
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.applyZeroScrollInsetsAndOffsetNow()
-            self.webView.evaluateJavaScript(
-                "if(window.__landerLockViewportScroll)window.__landerLockViewportScroll();",
-                completionHandler: nil
-            )
+        for delay in [0.06, 0.22, 0.45] {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.applyZeroScrollInsetsAndOffsetNow()
+                self.webView.evaluateJavaScript(
+                    "if(window.__landerLockViewportScroll)window.__landerLockViewportScroll();",
+                    completionHandler: nil
+                )
+            }
+            keyboardBurstWorkItems.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
-        keyboardBurstWorkItems.append(item)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -947,13 +991,21 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
     }
 
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        applyZeroScrollInsetsAndOffsetNow()
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        applyZeroScrollInsetsAndOffsetNow()
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        if lastAppliedZoom <= 1.001 {
+        if !scrollView.isScrollEnabled || lastAppliedZoom <= 1.001 {
             if scrollView.contentInset != .zero {
                 scrollView.contentInset = .zero
             }
             if scrollView.contentOffset != .zero {
-                scrollView.contentOffset = .zero
+                scrollView.setContentOffset(.zero, animated: false)
             }
         }
     }

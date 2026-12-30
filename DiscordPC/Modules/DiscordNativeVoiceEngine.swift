@@ -74,10 +74,12 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private var lastSpeakingSentAt: CFAbsoluteTime = 0
     private var lastTxSentAt: CFAbsoluteTime = 0
     private var quietFrameStreak: Int = 0
-    private var autoVadFloorDb: Float = -58.0
+    private var autoVadFloorDb: Float = -48.0
     private var autoVadMinA: Float = 0.0
     private var autoVadMinB: Float = 0.0
     private var autoVadMinFrames: Int = 0
+    private var autoVadWarmupFrames: Int = 0
+    private var autoVadSpeechStreak: Int = 0
 
     // Lock-protected atomic flags shared across WKWebView IPC, UDP, and CoreAudio render thread
     private let stateLock = NSLock()
@@ -349,6 +351,12 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 self.lastSpeakingSentAt = 0
                 self.lastTxSentAt = 0
                 self.quietFrameStreak = 0
+                self.autoVadFloorDb = -48.0
+                self.autoVadMinA = 0.0
+                self.autoVadMinB = 0.0
+                self.autoVadMinFrames = 0
+                self.autoVadWarmupFrames = 0
+                self.autoVadSpeechStreak = 0
             }
             self.setFlags(active: true, ready: false, udp: nil, updateUDP: true)
 
@@ -1062,28 +1070,50 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             hangFrames = 13
             isActiveSpeech = lastSpeakingState ? (vadLevelDb > closeDb) : (vadLevelDb > openDb)
         } else {
+            // v12.18 UNSTICKABLE CONTINUOUS-FLOOR AUTO-VAD:
+            // 1) Fast 240 ms startup room-floor calibration so a running fan on reconnect NEVER locks TX open!
+            // 2) Continuously updates floor every 0.70 s (35 frames) EVEN while speaking=true so steady fan
+            //    noise ALWAYS gets tracked and gated out cleanly!
+            // 3) Requires 2 consecutive frames (40 ms) above threshold to open (ignores stray taps/clicks).
             if vadLevelDb > -79.5 {
                 if vadLevelDb < autoVadMinA { autoVadMinA = vadLevelDb }
                 if vadLevelDb < autoVadMinB { autoVadMinB = vadLevelDb }
-                if !lastSpeakingState && vadLevelDb < autoVadFloorDb {
-                    autoVadFloorDb = autoVadFloorDb * 0.84 + vadLevelDb * 0.16
+                if autoVadWarmupFrames < 12 {
+                    autoVadWarmupFrames += 1
+                    if vadLevelDb < -18.0 {
+                        let clampedSeed = max(-76.0 as Float, min(-24.0 as Float, vadLevelDb))
+                        autoVadFloorDb = (autoVadWarmupFrames == 1)
+                            ? clampedSeed
+                            : (autoVadFloorDb * 0.65 + clampedSeed * 0.35)
+                    }
+                } else if !lastSpeakingState && vadLevelDb < autoVadFloorDb {
+                    autoVadFloorDb = autoVadFloorDb * 0.80 + vadLevelDb * 0.20
                 }
             }
             autoVadMinFrames += 1
-            if autoVadMinFrames >= 75 {
+            if autoVadMinFrames >= 35 {
                 autoVadMinFrames = 0
                 let minRef = min(autoVadMinA, autoVadMinB)
-                if minRef < -12.0 {
-                    let clampedMin = max(-76.0, min(-34.0, minRef))
-                    autoVadFloorDb = autoVadFloorDb * 0.35 + clampedMin * 0.65
+                if minRef < -10.0 {
+                    let clampedMin = max(-76.0 as Float, min(-22.0 as Float, minRef))
+                    autoVadFloorDb = autoVadFloorDb * 0.30 + clampedMin * 0.70
                 }
                 autoVadMinA = autoVadMinB
                 autoVadMinB = 0.0
             }
-            let openDb = max(-54.0, min(-24.0, autoVadFloorDb + 12.0))
+            let openDb = max(-54.0 as Float, min(-16.0 as Float, autoVadFloorDb + 11.5))
             let closeDb = openDb - 4.5
-            hangFrames = 13
-            isActiveSpeech = lastSpeakingState ? (vadLevelDb > closeDb) : (vadLevelDb > openDb)
+            hangFrames = 14
+            if lastSpeakingState {
+                isActiveSpeech = (vadLevelDb > closeDb)
+                if !isActiveSpeech { autoVadSpeechStreak = 0 }
+            } else if vadLevelDb > openDb {
+                autoVadSpeechStreak = min(10, autoVadSpeechStreak + 1)
+                isActiveSpeech = (autoVadSpeechStreak >= 2)
+            } else {
+                autoVadSpeechStreak = 0
+                isActiveSpeech = false
+            }
         }
         if isActiveSpeech {
             quietFrameStreak = 0

@@ -352,6 +352,7 @@ final class DiscordPreferences: ObservableObject {
         static let migratedV109RestoreQuality = "v109.migratedRestoreQuality"
         static let migratedV1011ZeroCrash = "v1011.migratedZeroCrash"
         static let migratedV1012CleanAudio = "v1012.migratedCleanAudio"
+        static let migratedV1218SafariCleanMic = "v1218.migratedSafariCleanMic"
         static let bgDisplayMode = "v1034.bgDisplayMode"
         static let bgMediaKind = "v1034.bgMediaKind"
         static let bgLocalFileName = "v1034.bgLocalFileName"
@@ -970,6 +971,7 @@ final class DiscordPreferences: ObservableObject {
         let needsV109Migration = !defaults.bool(forKey: Keys.migratedV109RestoreQuality)
         let needsV1011Migration = !defaults.bool(forKey: Keys.migratedV1011ZeroCrash)
         let needsV1012Migration = !defaults.bool(forKey: Keys.migratedV1012CleanAudio)
+        let needsV1218SafariMicMigration = !defaults.bool(forKey: Keys.migratedV1218SafariCleanMic)
 
         let savedScale = defaults.string(forKey: Keys.scaleMode) ?? ScaleMode.auto.rawValue
         let parsedScale = ScaleMode(rawValue: savedScale) ?? .auto
@@ -1072,7 +1074,7 @@ final class DiscordPreferences: ObservableObject {
             self.voiceX10Enabled = true
             self.voiceX10Gain = 1.0
             self.voiceX10Stereo = true
-            self.voiceX10BypassProcessing = true
+            self.voiceX10BypassProcessing = false
             self.voiceX10Overdrive = false
             self.hookNativeStealthUI = true
             self.streamProofMode = true
@@ -1082,12 +1084,13 @@ final class DiscordPreferences: ObservableObject {
             defaults.set(true, forKey: Keys.voiceX10Enabled)
             defaults.set(1.0, forKey: Keys.voiceX10Gain)
             defaults.set(true, forKey: Keys.voiceX10Stereo)
-            defaults.set(true, forKey: Keys.voiceX10BypassProcessing)
+            defaults.set(false, forKey: Keys.voiceX10BypassProcessing)
             defaults.set(false, forKey: Keys.voiceX10Overdrive)
             defaults.set(true, forKey: Keys.hookNativeStealthUI)
             defaults.set(true, forKey: Keys.streamProofMode)
             defaults.set(true, forKey: Keys.migratedV94VoiceX10)
             defaults.set(true, forKey: Keys.migratedV97TrueModulesAndBT)
+            defaults.set(true, forKey: Keys.migratedV1218SafariCleanMic)
         } else {
             let savedAudioMode = defaults.string(forKey: Keys.callAudioMode) ?? CallAudioMode.rawMeasurement.rawValue
             self.callAudioMode = CallAudioMode(rawValue: savedAudioMode) ?? .rawMeasurement
@@ -1102,7 +1105,15 @@ final class DiscordPreferences: ObservableObject {
             let savedX10Gain = defaults.object(forKey: Keys.voiceX10Gain) as? Double ?? 1.0
             self.voiceX10Gain = min(max(savedX10Gain, 1.0), 10.0)
             self.voiceX10Stereo = defaults.object(forKey: Keys.voiceX10Stereo) as? Bool ?? true
-            self.voiceX10BypassProcessing = defaults.object(forKey: Keys.voiceX10BypassProcessing) as? Bool ?? true
+            if needsV1218SafariMicMigration {
+                // v12.18 SAFARI-IDENTICAL CLEAN MIC MIGRATION:
+                // Stop stripping WebKit's native noiseSuppression/echoCancellation/AGC by default!
+                self.voiceX10BypassProcessing = false
+                defaults.set(false, forKey: Keys.voiceX10BypassProcessing)
+                defaults.set(true, forKey: Keys.migratedV1218SafariCleanMic)
+            } else {
+                self.voiceX10BypassProcessing = defaults.object(forKey: Keys.voiceX10BypassProcessing) as? Bool ?? false
+            }
             self.voiceX10Overdrive = defaults.object(forKey: Keys.voiceX10Overdrive) as? Bool ?? false
             self.hookNativeStealthUI = defaults.object(forKey: Keys.hookNativeStealthUI) as? Bool ?? true
         }
@@ -1266,7 +1277,7 @@ final class DiscordPreferences: ObservableObject {
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8) else {
-            return "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":false,\"bitrateKbps\":510,\"baseBitratePerChKbps\":192,\"engineProfile\":\"shakaz\",\"moduleName\":\"Shakaz Voice Engine 510k\"}"
+            return "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":false,\"overdrive\":false,\"bitrateKbps\":510,\"baseBitratePerChKbps\":192,\"engineProfile\":\"shakaz\",\"moduleName\":\"Shakaz Voice Engine 510k\"}"
         }
         return json
     }
@@ -1312,7 +1323,7 @@ final class DiscordPreferences: ObservableObject {
         voiceX10Enabled = true
         voiceX10Gain = 1.0
         voiceX10Stereo = true
-        voiceX10BypassProcessing = true
+        voiceX10BypassProcessing = false
         voiceX10Overdrive = false
         hookEnabled = true
         hookVisible = false
