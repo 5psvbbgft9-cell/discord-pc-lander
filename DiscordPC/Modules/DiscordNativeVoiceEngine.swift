@@ -1056,7 +1056,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         // +14..+22 dB hotter on room noise!). Calibrating `vadLevelDb = rmsDb - 5.0` matches Discord's
         // -100..0 dB Input Sensitivity slider 1:1 so background noise NEVER opens the gate!
         let vad = readVadState()
-        let vadLevelDb: Float = max(-80.0, rmsDb - 5.0)
+        // v12.19: Single, smooth, zero-chop gate (no duplicate upstream gates!).
+        let vadLevelDb: Float = max(-80.0, rmsDb - 1.5)
         let isActiveSpeech: Bool
         let hangFrames: Int
         if vad.mp3Playing {
@@ -1066,8 +1067,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             isActiveSpeech = lastSpeakingState ? (peakDb > closeDb) : (peakDb > openDb)
         } else if !vad.vadAuto {
             let openDb = max(-72.0, min(-5.0, vad.vadThresholdDb))
-            let closeDb = openDb - 4.0
-            hangFrames = 13
+            let closeDb = openDb - 6.0
+            hangFrames = 18
             isActiveSpeech = lastSpeakingState ? (vadLevelDb > closeDb) : (vadLevelDb > openDb)
         } else {
             // v12.18 UNSTICKABLE CONTINUOUS-FLOOR AUTO-VAD:
@@ -1101,12 +1102,15 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 autoVadMinA = autoVadMinB
                 autoVadMinB = 0.0
             }
-            let openDb = max(-54.0 as Float, min(-16.0 as Float, autoVadFloorDb + 11.5))
-            let closeDb = openDb - 4.5
-            hangFrames = 14
+            let openDb = max(-56.0 as Float, min(-16.0 as Float, autoVadFloorDb + 10.5))
+            let closeDb = openDb - 6.0
+            hangFrames = 18
             if lastSpeakingState {
                 isActiveSpeech = (vadLevelDb > closeDb)
                 if !isActiveSpeech { autoVadSpeechStreak = 0 }
+            } else if vadLevelDb > (openDb + 4.0) {
+                autoVadSpeechStreak = 2
+                isActiveSpeech = true
             } else if vadLevelDb > openDb {
                 autoVadSpeechStreak = min(10, autoVadSpeechStreak + 1)
                 isActiveSpeech = (autoVadSpeechStreak >= 2)

@@ -768,22 +768,19 @@ final class DiscordVoiceModule: ObservableObject {
         guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
             return
         }
-        let landscape = isCurrentlyLandscape()
+        // v12.19: ALWAYS select the main .bottom voice mic in BOTH Portrait and Landscape (identical to Safari!)
+        // and NEVER force .cardioid or the muffled .front earpiece mic (-15..-20 dB loss + dead highs in Landscape!).
         if let dataSources = builtInMic.dataSources, !dataSources.isEmpty {
-            let frontSource = dataSources.first(where: {
-                $0.orientation == .front || $0.dataSourceName.localizedCaseInsensitiveContains("front")
-            })
             let bottomSource = dataSources.first(where: {
                 $0.orientation == .bottom || $0.dataSourceName.localizedCaseInsensitiveContains("bottom")
             })
-            // v12.17: In Landscape the bottom mic points sideways into the user's hand, while the front mic
-            // points directly at the user's face (+6..+10 dB better voice-to-room ratio with cardioid!).
-            let preferredSource = landscape ? (frontSource ?? bottomSource) : (bottomSource ?? frontSource)
-            if let preferredSource {
-                if DiscordPreferences.shared.btVoiceIsolationEnabled,
-                   let patterns = preferredSource.supportedPolarPatterns,
-                   patterns.contains(.cardioid) {
-                    try? preferredSource.setPreferredPolarPattern(.cardioid)
+            let frontSource = dataSources.first(where: {
+                $0.orientation == .front || $0.dataSourceName.localizedCaseInsensitiveContains("front")
+            })
+            if let preferredSource = bottomSource ?? frontSource {
+                if let patterns = preferredSource.supportedPolarPatterns,
+                   patterns.contains(.omnidirectional) {
+                    try? preferredSource.setPreferredPolarPattern(.omnidirectional)
                 }
                 try? builtInMic.setPreferredDataSource(preferredSource)
             }
@@ -1456,7 +1453,7 @@ final class DiscordVoiceModule: ObservableObject {
         let counter = NativeMicChunkCounter()
         let telemetryThrottle = MicTapThrottle(minInterval: 0.35)
         let processor = NativeMicTapProcessor(
-            targetChunkSamples: 2048,
+            targetChunkSamples: 1024,
             appleIsolationActive: true,
             cleanCalibrationActive: true
         )
@@ -1684,14 +1681,14 @@ final class DiscordVoiceModule: ObservableObject {
             tapFormat = nil
         }
 
-        let bufferFrames: AVAudioFrameCount = 2048
+        let bufferFrames: AVAudioFrameCount = 1024
         let chunkCallback = onNativeMicPCMChunk
         let counter = NativeMicChunkCounter()
         let telemetryThrottle = MicTapThrottle(minInterval: 0.35)
         let isolationWanted = prefs.btVoiceIsolationEnabled
         let appleIsoActive = vpioEnabled || (attachedIsolationUnit != nil)
         let processor = NativeMicTapProcessor(
-            targetChunkSamples: 2048,
+            targetChunkSamples: 1024,
             appleIsolationActive: appleIsoActive,
             cleanCalibrationActive: isolationWanted && !appleIsoActive
         )
@@ -1750,7 +1747,7 @@ final class DiscordVoiceModule: ObservableObject {
             } else if attachedIsolationUnit != nil {
                 nativeMicIsolationLabel = "Apple ML (AUSoundIsolation)"
             } else if isolationWanted {
-                nativeMicIsolationLabel = "Estudio 48 kHz · Anti-Ruido"
+                nativeMicIsolationLabel = "Estudio 48 kHz · Krisp Web"
             } else {
                 nativeMicIsolationLabel = "Raw 48 kHz Sin Filtro"
             }
@@ -1955,7 +1952,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     private var accumulatedSamples: Int = 0
     private var accumulatedPeak: Float = 0.0
 
-    // Pre-conditioning filter state (full native 48 kHz — zero 24 kHz decimation or treble loss!)
+    // Pure full-bandwidth 48 kHz DC-blocker + gentle 60 Hz HPF (ZERO FFT distortion, ZERO treble loss!)
     private var cachedSampleRate: Double = 0.0
     private var dcPrevX: Float = 0.0
     private var dcPrevY: Float = 0.0
@@ -1963,51 +1960,6 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     private var hpA1: Float = 0.0, hpA2: Float = 0.0
     private var hpX1: Float = 0.0, hpX2: Float = 0.0
     private var hpY1: Float = 0.0, hpY2: Float = 0.0
-
-    // Apple Accelerate vDSP 1024-pt 24-Bark-Band 48 kHz Full-Bandwidth Spectral Fan/Noise Suppressor
-    // Preserves 100% natural voice warmth (100-300 Hz) & crisp Safari-grade treble (8-16 kHz)
-    // while continuously tracking steady fan noise and gating pauses to true digital 0.0 (-140 dB).
-    private let fftN = 1024
-    private let fftHalf = 512
-    private let fftMask = 1023
-    private let fftLog2n: vDSP_Length = 10
-    private let fftSetup: FFTSetup?
-    private var specWin: [Float]
-    private var specIn: [Float]
-    private var specOut: [Float]
-    private var specFrame: [Float]
-    private var specReal: [Float]
-    private var specImag: [Float]
-    // 25 bin edges -> 24 perceptually spaced Bark bands across 0..24 kHz @ 48 kHz (46.875 Hz/bin)
-    private let specEdges: [Int] = [0, 2, 4, 6, 8, 11, 14, 18, 23, 29, 36, 45, 56, 70, 87, 108, 134, 166, 206, 255, 310, 370, 430, 480, 513]
-    private let specNumBands = 24
-    private var specNoise: [Float]
-    private var specSE: [Float]
-    private var specBE: [Float]
-    private var specMinA: [Float]
-    private var specMinB: [Float]
-    private var specPSnr: [Float]
-    private var specPG: [Float]
-    private var specBG: [Float]
-    private var specBG2: [Float]
-    private var specBinG: [Float]
-    private var specPos: Int = 0
-    private var specHop: Int = 0
-    private var specFrameCount: Int = 0
-    private var specMinAge: Int = 0
-    private var specVad: Float = 0.0
-    private var specHang: Int = 0
-    private var specOnsetStreak: Int = 0
-
-    // True RMS-calibrated Discord manual Input Sensitivity gate (matches Discord slider 1:1 -> exact 0.0 silence)
-    private var gateEnvSq: Float = 0.0
-    private var gateGain: Float = 0.0
-    private var gateHoldSamples: Int = 0
-    private var gateOpenState: Bool = false
-
-    private let gateLock = NSLock()
-    private var manualGateActive: Bool = false
-    private var manualGateThresholdDb: Float = -50.0
 
     private let signalLock = NSLock()
     private var sawNonZero: Bool = false
@@ -2021,35 +1973,6 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         self.appleIsolationActive = appleIsolationActive
         self.cleanCalibrationActive = cleanCalibrationActive
         self.pcmBytes = [UInt8](repeating: 0, count: max(512, targetChunkSamples) * 2)
-
-        self.fftSetup = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2))
-        var win = [Float](repeating: 0.0, count: 1024)
-        for n in 0..<1024 {
-            let phase = 2.0 * Float.pi * (Float(n) + 0.5) / 1024.0
-            win[n] = sqrtf(0.5 * (1.0 - cosf(phase)))
-        }
-        self.specWin = win
-        self.specIn = [Float](repeating: 0.0, count: 1024)
-        self.specOut = [Float](repeating: 0.0, count: 1024)
-        self.specFrame = [Float](repeating: 0.0, count: 1024)
-        self.specReal = [Float](repeating: 0.0, count: 512)
-        self.specImag = [Float](repeating: 0.0, count: 512)
-        self.specNoise = [Float](repeating: 1e-9, count: 24)
-        self.specSE = [Float](repeating: 0.0, count: 24)
-        self.specBE = [Float](repeating: 0.0, count: 24)
-        self.specMinA = [Float](repeating: 1e9, count: 24)
-        self.specMinB = [Float](repeating: 1e9, count: 24)
-        self.specPSnr = [Float](repeating: 1.0, count: 24)
-        self.specPG = [Float](repeating: 0.0, count: 24)
-        self.specBG = [Float](repeating: 0.0, count: 24)
-        self.specBG2 = [Float](repeating: 0.0, count: 24)
-        self.specBinG = [Float](repeating: 0.0, count: 513)
-    }
-
-    deinit {
-        if let setup = fftSetup {
-            vDSP_destroy_fftsetup(setup)
-        }
     }
 
     func hasSeenNonZeroSignal() -> Bool {
@@ -2058,17 +1981,11 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         return sawNonZero
     }
 
+    /// v12.19: Gate runs in a SINGLE place (DiscordNativeVoiceEngine + Discord Web Krisp AI) to eliminate
+    /// double/triple mid-word chopping. Kept as a no-op for caller compatibility.
     func updateGate(manualActive: Bool, thresholdDb: Float) {
-        gateLock.lock()
-        manualGateActive = manualActive
-        manualGateThresholdDb = max(-75.0, min(-5.0, thresholdDb))
-        gateLock.unlock()
-    }
-
-    private func readGate() -> (active: Bool, thresholdDb: Float) {
-        gateLock.lock()
-        defer { gateLock.unlock() }
-        return (manualGateActive, manualGateThresholdDb)
+        _ = manualActive
+        _ = thresholdDb
     }
 
     private func markNonZeroSignal() {
@@ -2175,273 +2092,21 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         return []
     }
 
-    private func runForwardFFT1024(setup: FFTSetup) {
-        let half = fftHalf
-        let log2n = fftLog2n
-        specReal.withUnsafeMutableBufferPointer { rBuf in
-            specImag.withUnsafeMutableBufferPointer { iBuf in
-                guard let rp = rBuf.baseAddress, let ip = iBuf.baseAddress else { return }
-                var split = DSPSplitComplex(realp: rp, imagp: ip)
-                specFrame.withUnsafeBufferPointer { fBuf in
-                    guard let fp = fBuf.baseAddress else { return }
-                    fp.withMemoryRebound(to: DSPComplex.self, capacity: half) { cPtr in
-                        vDSP_ctoz(cPtr, 2, &split, 1, vDSP_Length(half))
-                    }
-                }
-                vDSP_fft_zrip(setup, &split, 1, log2n, FFTDirection(kFFTDirection_Forward))
-            }
-        }
-    }
-
-    private func runInverseFFT1024(setup: FFTSetup) {
-        let half = fftHalf
-        let log2n = fftLog2n
-        specReal.withUnsafeMutableBufferPointer { rBuf in
-            specImag.withUnsafeMutableBufferPointer { iBuf in
-                guard let rp = rBuf.baseAddress, let ip = iBuf.baseAddress else { return }
-                var split = DSPSplitComplex(realp: rp, imagp: ip)
-                vDSP_fft_zrip(setup, &split, 1, log2n, FFTDirection(kFFTDirection_Inverse))
-                specFrame.withUnsafeMutableBufferPointer { fBuf in
-                    guard let fp = fBuf.baseAddress else { return }
-                    fp.withMemoryRebound(to: DSPComplex.self, capacity: half) { cPtr in
-                        vDSP_ztoc(&split, 1, cPtr, 2, vDSP_Length(half))
-                    }
-                }
-            }
-        }
-    }
-
-    private func runSpectralVoiceIsolationFrame() {
-        guard let setup = fftSetup else { return }
-        let N = fftN
-        let half = fftHalf
-        let mask = fftMask
-        let pos = specPos
-
-        var sqSum: Float = 0.0
-        for n in 0..<N {
-            let s = specIn[(pos + n) & mask]
-            sqSum += s * s
-            specFrame[n] = s * specWin[n]
-        }
-        let frameRms = sqrtf(sqSum / Float(N))
-
-        runForwardFFT1024(setup: setup)
-
-        let inv4N2: Float = 1.0 / Float(4 * N * N)
-        let nB = specNumBands
-        for b in 0..<nB {
-            let k0 = specEdges[b]
-            let k1 = specEdges[b + 1]
-            var sum: Float = 0.0
-            for k in k0..<k1 {
-                if k == 0 {
-                    let r0 = specReal[0]
-                    sum += r0 * r0
-                } else if k == half {
-                    let rN = specImag[0]
-                    sum += rN * rN
-                } else {
-                    let rk = specReal[k]
-                    let ik = specImag[k]
-                    sum += rk * rk + ik * ik
-                }
-            }
-            let eb0 = (sum / Float(max(1, k1 - k0))) * inv4N2
-            specBE[b] = eb0
-            specSE[b] = (specFrameCount == 0) ? eb0 : (specSE[b] * 0.72 + eb0 * 0.28)
-        }
-
-        // Detect harmonic vocal peaks (formants) vs flat broadband fan/wind spectrum
-        var sharpCnt = 0
-        for bs in 1..<18 {
-            let nbMin = min(specSE[bs - 1], specSE[bs + 1])
-            if specSE[bs] > nbMin * 5.2 + 1e-9 {
-                sharpCnt += 1
-            }
-        }
-        let isTonal = (sharpCnt >= 2)
-        specFrameCount += 1
-
-        let rmsMin: Float = 0.0020
-
-        // Unconditional fast noise-floor seeding on startup (~160 ms) even with a loud fan running!
-        if specFrameCount <= 15 {
-            for b0 in 0..<nB {
-                let e0 = specSE[b0]
-                if frameRms < 0.22 {
-                    let seedN = e0 * 1.25
-                    specNoise[b0] = (specFrameCount == 1) ? seedN : (specNoise[b0] * 0.65 + seedN * 0.35)
-                }
-                if e0 < specMinA[b0] { specMinA[b0] = e0 }
-                if e0 < specMinB[b0] { specMinB[b0] = e0 }
-            }
-        } else {
-            // Continuous sliding-window minimum statistics (~533 ms per half-window)
-            // ALWAYS updates even if VAD was open, so a steady fan can NEVER lock the gate open!
-            specMinAge += 1
-            if specMinAge >= 50 {
-                specMinAge = 0
-                for bm in 0..<nB {
-                    let mRef = min(specMinA[bm], specMinB[bm])
-                    if mRef < 1e8 {
-                        let targetN = mRef * 1.50
-                        specNoise[bm] = specNoise[bm] * 0.30 + targetN * 0.70
-                    }
-                    specMinA[bm] = specMinB[bm]
-                    specMinB[bm] = 1e9
-                }
-            }
-            for b1 in 0..<nB {
-                let e1 = specSE[b1]
-                if e1 < specMinA[b1] { specMinA[b1] = e1 }
-                if e1 < specMinB[b1] { specMinB[b1] = e1 }
-            }
-        }
-
-        // Vocal-band SNR check (bands 1..18 cover ~94 Hz .. 11.9 kHz)
-        var vPow: Float = 0.0
-        var nPow: Float = 0.0
-        var vHit = 0
-        for bv in 1...18 {
-            let ebv = specSE[bv]
-            let nbv = specNoise[bv] + 1e-12
-            vPow += ebv
-            nPow += nbv
-            if ebv > nbv * 3.8 {
-                vHit += 1
-            }
-        }
-        let vSnr = vPow / (nPow + 1e-12)
-        let thr: Float = 3.6
-        var vadRaw: Float = 0.0
-        if frameRms > rmsMin {
-            vadRaw = (vSnr - thr) / (thr * 1.05)
-            if vHit >= 3 && vSnr > 2.5 && vadRaw < 0.85 {
-                vadRaw = 0.85
-            }
-            if isTonal && vSnr > 2.2 && vadRaw < 0.90 {
-                vadRaw = 0.90
-            }
-            if vadRaw < 0.0 { vadRaw = 0.0 } else if vadRaw > 1.0 { vadRaw = 1.0 }
-        }
-
-        if vadRaw > 0.28 {
-            specOnsetStreak = min(10, specOnsetStreak + 1)
-            if specOnsetStreak >= 2 || specVad > 0.32 {
-                specVad += (vadRaw - specVad) * 0.88
-                specHang = 24 // ~256 ms natural word-tail hangover
-            }
-        } else {
-            specOnsetStreak = 0
-            if specHang > 0 {
-                specHang -= 1
-                let hv = specVad * 0.93
-                specVad = max(0.32, hv)
-            } else {
-                specVad += (vadRaw - specVad) * 0.38
-            }
-        }
-
-        // True digital silence gate (0.0 -> -140 dB) in pauses, smooth unity 1.0 during speech!
-        var silGain: Float = 1.0
-        if specVad < 0.30 {
-            let u = max(0.0 as Float, specVad / 0.30)
-            silGain = u * u * u
-            if silGain < 0.0005 { silGain = 0.0 }
-        }
-
-        // Transparent Ephraim-Malah Wiener suppression (gentle during speech -> zero metallic voice!)
-        let beta: Float = 1.55
-        let gActMin: Float = 0.16
-
-        for b2 in 0..<nB {
-            let eb = specBE[b2]
-            let se = specSE[b2]
-            let nb = specNoise[b2] + 1e-12
-            let postS = se / nb
-            if specFrameCount > 15 {
-                if se < nb {
-                    specNoise[b2] = nb * 0.78 + se * 0.22
-                } else if specVad < 0.22 && postS < 2.6 && !isTonal {
-                    specNoise[b2] = nb * 0.88 + se * 0.12
-                }
-                let mCap = min(specMinA[b2], specMinB[b2]) * 2.0
-                if mCap < 1e7 && specNoise[b2] > mCap {
-                    specNoise[b2] = specNoise[b2] * 0.84 + mCap * 0.16
-                }
-            }
-
-            let post2 = eb / (specNoise[b2] + 1e-12)
-            var xi = 0.88 * (specPG[b2] * specPG[b2] * specPSnr[b2]) + 0.12 * max(0.0, post2 - 1.0)
-            if xi < 1e-6 { xi = 1e-6 }
-            specPSnr[b2] = min(120.0, post2)
-
-            // Preserve natural chest bass (100-300 Hz) & crisp vocal air (8-16 kHz) when speaking
-            let bBeta: Float = (b2 >= 1 && b2 <= 19) ? (beta * 0.75) : (beta * 1.15)
-            let xiEff = xi / bBeta
-            var gTgt = sqrtf(xiEff / (xiEff + 1.0))
-
-            if specVad > 0.34 && b2 >= 1 && b2 <= 19 && post2 > 1.65 {
-                let prot = min(1.0 as Float, (post2 - 1.15) / 1.7)
-                if prot > gTgt { gTgt = prot }
-            }
-            if gTgt < gActMin { gTgt = gActMin }
-            gTgt *= silGain
-            if gTgt > 1.0 { gTgt = 1.0 }
-
-            let sm: Float = (gTgt > specPG[b2]) ? 0.86 : 0.34
-            let gSm = specPG[b2] + (gTgt - specPG[b2]) * sm
-            specPG[b2] = gSm
-            specBG[b2] = gSm
-        }
-
-        // Cross-band smoothing removes musical-noise artifacts completely
-        specBG2[0] = specBG[0] * 0.80 + specBG[1] * 0.20
-        for b3 in 1..<(nB - 1) {
-            specBG2[b3] = specBG[b3 - 1] * 0.18 + specBG[b3] * 0.64 + specBG[b3 + 1] * 0.18
-        }
-        specBG2[nB - 1] = specBG[nB - 2] * 0.20 + specBG[nB - 1] * 0.80
-
-        for b4 in 0..<nB {
-            let gCur = specBG2[b4]
-            let kA = specEdges[b4]
-            let kB = specEdges[b4 + 1]
-            for kk in kA..<kB {
-                specBinG[kk] = gCur
-            }
-        }
-
-        specReal[0] *= specBinG[0]
-        specImag[0] *= specBinG[half]
-        for k2 in 1..<half {
-            let gk = specBinG[k2]
-            specReal[k2] *= gk
-            specImag[k2] *= gk
-        }
-
-        runInverseFFT1024(setup: setup)
-
-        let inv2N: Float = 1.0 / Float(2 * N)
-        for n2 in 0..<N {
-            specOut[(pos + n2) & mask] += (specFrame[n2] * inv2N) * specWin[n2]
-        }
-    }
-
     @inline(__always)
     private func processMonoFrames(
         frameCount: Int,
         hwSr: Double,
         sampleAt: (Int) -> Float
     ) -> [EncodedChunk] {
-        // v12.18: Keep FULL native 48 kHz (NO 2x boxcar decimation!) so vocal treble 8-20 kHz matches Safari 1:1.
+        // v12.19 PURE SAFARI-GRADE 48 kHz CAPTURE:
+        // Zero homemade FFT muffling, zero duplicate gates, clean fixed linear preamp (+10.1 dB on raw
+        // .bottom mic -> brings voice directly into Safari's -14..-8 dB sweet spot for Discord Web Krisp AI!).
         let outSr = hwSr
 
         if abs(hwSr - cachedSampleRate) > 1.0 {
             cachedSampleRate = hwSr
             let srFloat = Float(hwSr)
-            // Gentle 75 Hz HPF cuts sub-bass fan/AC thump while preserving 100-300 Hz natural chest warmth
-            let fc: Float = cleanCalibrationActive ? 75.0 : 55.0
+            let fc: Float = 60.0
             let w0 = 2.0 * Float.pi * fc / srFloat
             let cw = cosf(w0)
             let sw = sinf(w0)
@@ -2462,18 +2127,10 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         var x1 = hpX1, x2 = hpX2, y1 = hpY1, y2 = hpY2
         let b0 = hpB0, b1 = hpB1, b2 = hpB2, a1 = hpA1, a2 = hpA2
 
-        let useSpectral = cleanCalibrationActive && !appleIsolationActive && (fftSetup != nil)
-        let gateCfg = readGate()
-        let outSrF = Float(outSr)
-        let gateHangMax = Int(0.24 * outSrF)
-        let gateEnvAtk: Float = 1.0 - expf(-1.0 / (0.010 * outSrF))
-        let gateEnvRel: Float = 1.0 - expf(-1.0 / (0.055 * outSrF))
-        var gEnvSq: Float = gateEnvSq
-        var gGain: Float = gateGain
-        var gHold: Int = gateHoldSamples
-        var gOpen: Bool = gateOpenState
-        let limiterKnee: Float = 0.94
-        let limiterHeadroom: Float = 0.055
+        // Fixed transparent preamp (NEVER dynamic AGC pumping room noise in pauses!)
+        let preampGain: Float = appleIsolationActive ? 1.6 : 3.2
+        let limiterKnee: Float = 0.88
+        let limiterHeadroom: Float = 0.10
 
         var emitted: [EncodedChunk] = []
         let target = targetChunkSamples
@@ -2486,7 +2143,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
                 batchNonZero = true
             }
 
-            // 1. DC-blocker + gentle 75 Hz Butterworth HPF (full 48 kHz)
+            // 1. DC-blocker + gentle 60 Hz Butterworth HPF (100% of 80 Hz..20 kHz voice untouched!)
             let dcOut = x - dcX + 0.996 * dcY
             dcX = x
             dcY = dcOut
@@ -2495,60 +2152,17 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             x2 = x1; x1 = dcOut
             y2 = y1; y1 = hpOut
 
-            // 2. Full-band 48 kHz 1024-pt 24-Bark-band Spectral Fan Suppressor (unity 1.0x voice, 0.0 silence!)
-            var processed: Float
-            if useSpectral {
-                let p = specPos
-                specIn[p] = hpOut
-                processed = specOut[p]
-                specOut[p] = 0.0
-                specPos = (p + 1) & fftMask
-                specHop += 1
-                if specHop >= fftHalf {
-                    specHop = 0
-                    runSpectralVoiceIsolationFrame()
-                }
-            } else {
-                processed = hpOut
-            }
+            // 2. Clean fixed linear preamp
+            let gained = hpOut * preampGain
 
-            // 3. True RMS-calibrated Discord Manual Input Sensitivity Gate -> exact 0.0 (-140 dB) below slider
-            if gateCfg.active {
-                let pSq = processed * processed
-                gEnvSq += (pSq > gEnvSq ? gateEnvAtk : gateEnvRel) * (pSq - gEnvSq)
-                let curDb: Float = gEnvSq > 1e-9 ? (10.0 * log10f(gEnvSq) - 4.0) : -95.0
-                let openThr = gateCfg.thresholdDb
-                let closeThr = openThr - 4.5
-                if gOpen {
-                    if curDb >= closeThr {
-                        gHold = gateHangMax
-                    } else if gHold > 0 {
-                        gHold -= 1
-                    } else {
-                        gOpen = false
-                    }
-                } else if curDb >= openThr {
-                    gOpen = true
-                    gHold = gateHangMax
-                }
-                let tgtG: Float = gOpen ? 1.0 : 0.0
-                let gStep: Float = gOpen ? 0.025 : 0.0022
-                gGain += (tgtG - gGain) * gStep
-                if gGain < 0.0005 && !gOpen { gGain = 0.0 }
-                processed *= gGain
-            } else {
-                gGain = 1.0
-                gOpen = true
-            }
-
-            // 4. Transparent peak guard
-            let absVal = abs(processed)
+            // 3. Transparent soft peak guard (only engages above 0.88 -> max 0.98)
+            let absVal = abs(gained)
             let limited: Float
             if absVal <= limiterKnee {
-                limited = processed
+                limited = gained
             } else {
                 let shaped = limiterKnee + limiterHeadroom * tanhf((absVal - limiterKnee) / limiterHeadroom)
-                limited = processed >= 0.0 ? shaped : -shaped
+                limited = gained >= 0.0 ? shaped : -shaped
             }
 
             let clamped = max(-1.0 as Float, min(1.0 as Float, limited))
@@ -2582,10 +2196,6 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         if batchNonZero {
             markNonZeroSignal()
         }
-        gateEnvSq = (gEnvSq.isFinite && gEnvSq >= 0.0) ? gEnvSq : 0.0
-        gateGain = gGain.isFinite ? gGain : 1.0
-        gateHoldSamples = gHold
-        gateOpenState = gOpen
         dcPrevX = dcX.isFinite ? dcX : 0.0
         dcPrevY = dcY.isFinite ? dcY : 0.0
         hpX1 = x1.isFinite ? x1 : 0.0

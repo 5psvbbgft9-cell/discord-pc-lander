@@ -2519,6 +2519,7 @@ enum DesktopIdentityScripts {
                         applyX10ToPipeline(pipe);
                     }
                     try {
+                        if (typeof window.__landerRefreshNativeTxTap === "function") { try { window.__landerRefreshNativeTxTap(); } catch (_) {} }
                         if (window.__landerHookBridge && typeof window.__landerHookBridge.syncX10 === "function") {
                             window.__landerHookBridge.syncX10(VOICE_X10_CONFIG);
                         }
@@ -2981,16 +2982,49 @@ enum DesktopIdentityScripts {
                 //    `ctx.destination` behind a ±1e-7 WaveShaperNode -> 1e-4 Gain (-220 dBFS ceiling!) so +80..+200 dB
                 //    LoudMax NEVER bleeds distorted self-audio into headphones when Autoescuchar is OFF!
                 var txDestToBus = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+                var trackIdToTxBus = typeof Map !== "undefined" ? new Map() : null;
+                var discordPostKrispBus = null;
                 var latestHookOrGenericBus = null;
                 var latestX10Bus = null;
                 var latestRawNativeMicBus = null;
                 var zeroBleedCurve = new Float32Array([-1e-7, 1e-7]);
+
+                function registerDestTracks(dest, entry) {
+                    if (!trackIdToTxBus || !dest || !dest.stream || typeof dest.stream.getAudioTracks !== "function") return;
+                    try {
+                        var trs = dest.stream.getAudioTracks();
+                        for (var i = 0; i < trs.length; i++) {
+                            if (trs[i] && trs[i].id) {
+                                trackIdToTxBus.set(trs[i].id, entry);
+                            }
+                        }
+                    } catch (_) {}
+                }
+
+                if (typeof MediaStreamTrack !== "undefined" && MediaStreamTrack.prototype && typeof MediaStreamTrack.prototype.clone === "function" && !MediaStreamTrack.prototype.__landerTxCloneWrapped) {
+                    MediaStreamTrack.prototype.__landerTxCloneWrapped = true;
+                    var origTrackClone = MediaStreamTrack.prototype.clone;
+                    MediaStreamTrack.prototype.clone = function () {
+                        var cloned = origTrackClone.apply(this, arguments);
+                        try {
+                            if (trackIdToTxBus && this && this.id && cloned && cloned.id && trackIdToTxBus.has(this.id)) {
+                                trackIdToTxBus.set(cloned.id, trackIdToTxBus.get(this.id));
+                            }
+                        } catch (_) {}
+                        return cloned;
+                    };
+                }
 
                 if (typeof AudioNode !== "undefined" && AudioNode.prototype && !AudioNode.prototype.__landerTxBusSniff) {
                     AudioNode.prototype.__landerTxBusSniff = true;
                     var origConnect = AudioNode.prototype.connect;
                     AudioNode.prototype.connect = function (dest) {
                         try {
+                            // Propagate AudioWorklet branch tag so Discord Web's real Krisp AudioWorklet -> MediaStreamAudioDestinationNode
+                            // is automatically identified without ever confusing Hook's master dest or our own native TX tap!
+                            if (dest && this && !this.__landerIsNativeTxTap && ((typeof AudioWorkletNode !== "undefined" && this instanceof AudioWorkletNode) || this.__landerIsWorkletBranch)) {
+                                dest.__landerIsWorkletBranch = true;
+                            }
                             // Zero-bleed guard for tiny pull-anchor GainNodes (e.g. anchor = 1e-8) going to ctx.destination
                             if (dest && this.context && dest === this.context.destination && !this.__landerZeroBleedIsolated && typeof GainNode !== "undefined" && this instanceof GainNode && this.gain && this.gain.value > 0 && this.gain.value <= 1e-5) {
                                 var ctxZB = this.context;
@@ -3011,10 +3045,20 @@ enum DesktopIdentityScripts {
                                     latestRawNativeMicBus = entry;
                                 } else if (!dest.__landerIgnoreTxSniff) {
                                     if (txDestToBus) txDestToBus.set(dest, entry);
+                                    registerDestTracks(dest, entry);
                                     if (dest.__landerX10TxDest) {
                                         latestX10Bus = entry;
                                     } else {
                                         latestHookOrGenericBus = entry;
+                                        var isHookDest = Boolean(dest.__landerIsHookMasterDest || (window.BienNodes && window.BienNodes.dest === dest));
+                                        var isWorkletSrc = Boolean(!this.__landerIsNativeTxTap && (this.__landerIsWorkletBranch || (typeof AudioWorkletNode !== "undefined" && this instanceof AudioWorkletNode)));
+                                        if (!isHookDest && isWorkletSrc) {
+                                            entry.isPostKrisp = true;
+                                            discordPostKrispBus = entry;
+                                            Promise.resolve().then(function () {
+                                                try { ensureFallbackNativeTxTap(); } catch (_) {}
+                                            });
+                                        }
                                     }
                                     var curBus = window.__landerMasterTxBus;
                                     var hookOwnsLive = Boolean(curBus && curBus.hookOwned === true && curBus.ctx && curBus.ctx.state !== "closed");
@@ -3083,7 +3127,59 @@ enum DesktopIdentityScripts {
                     };
                 }
 
+                function isLivePostKrispBus(cand) {
+                    if (!cand || !cand.ctx || !cand.bus || !cand.dest || cand.ctx.state === "closed") return false;
+                    if (cand.dest.__landerIsHookMasterDest || cand.dest.__landerNativeMicRawDest || cand.dest.__landerX10TxDest) return false;
+                    if (window.BienNodes && window.BienNodes.dest === cand.dest) return false;
+                    try {
+                        var trs = cand.dest.stream && cand.dest.stream.getAudioTracks ? cand.dest.stream.getAudioTracks() : [];
+                        if (trs.length > 0 && !trs.some(function (t) { return t && t.readyState === "live"; })) {
+                            return false;
+                        }
+                    } catch (_) {}
+                    return true;
+                }
+
+                window.__landerNotifyOutboundAudioTrack = function (tk) {
+                    if (!tk || tk.kind !== "audio") return;
+                    try {
+                        var bnDest = window.BienNodes && window.BienNodes.dest;
+                        if (bnDest && bnDest.stream && typeof bnDest.stream.getAudioTracks === "function") {
+                            var bnTracks = bnDest.stream.getAudioTracks();
+                            for (var bi = 0; bi < bnTracks.length; bi++) {
+                                if (bnTracks[bi] === tk || (bnTracks[bi] && bnTracks[bi].id === tk.id)) {
+                                    // Discord Web sent BienNodes directly (Krisp OFF in Discord Settings) -> stop preferring stale post-Krisp bus
+                                    if (discordPostKrispBus) {
+                                        discordPostKrispBus = null;
+                                        ensureFallbackNativeTxTap();
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        if (trackIdToTxBus && tk.id && trackIdToTxBus.has(tk.id)) {
+                            var cand = trackIdToTxBus.get(tk.id);
+                            if (isLivePostKrispBus(cand)) {
+                                cand.isPostKrisp = true;
+                                discordPostKrispBus = cand;
+                                ensureFallbackNativeTxTap();
+                            }
+                        }
+                    } catch (_) {}
+                };
+
                 function resolveAuthoritativeTxBus() {
+                    // Priority 0 (v12.19): REAL Discord Web Krisp Neural Network output bus!
+                    // Used automatically during normal voice chat so Discord's own Krisp AI deletes fans & background voices
+                    // with ZERO voice muffling. Automatically bypassed whenever Hook MP3, Hook FX/LoudMax, or Voice x10
+                    // Overdrive is active so music and >0 dBFS audio are NEVER attenuated by Krisp!
+                    try {
+                        var x10Active = Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && (Number(VOICE_X10_CONFIG.gain || 1.0) > 1.05 || VOICE_X10_CONFIG.overdrive));
+                        var bypassKrisp = Boolean(window.__landerHookMp3Playing || window.__landerHookHasActiveFX || x10Active);
+                        if (!bypassKrisp && isLivePostKrispBus(discordPostKrispBus)) {
+                            return discordPostKrispBus;
+                        }
+                    } catch (_) {}
                     // Priority 1: Hook's exact active master.dest -> master.bus (works on ALL Lander Guard Hook versions!)
                     try {
                         var bn = window.BienNodes;
@@ -3178,6 +3274,7 @@ enum DesktopIdentityScripts {
                     try { fallbackTapState.sink.disconnect(); } catch (_) {}
                     fallbackTapState = null;
                 }
+                window.__landerRefreshNativeTxTap = function () { try { ensureFallbackNativeTxTap(); } catch (_) {} };
                 function ensureFallbackNativeTxTap() {
                     var ref = resolveAuthoritativeTxBus();
                     if (!ref || !ref.ctx || !ref.bus || ref.ctx.state === "closed") return;
@@ -3299,6 +3396,9 @@ enum DesktopIdentityScripts {
                         return;
                     }
 
+                    if (ctx.state === "suspended") {
+                        try { ctx.resume().catch(function () {}); } catch (_) {}
+                    }
                     var mountWorkletNode = function () {
                         try {
                             if (ctx.state === "closed") return;
@@ -3306,6 +3406,7 @@ enum DesktopIdentityScripts {
                                 numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
                                 channelCount: 2, channelCountMode: "explicit", channelInterpretation: "speakers"
                             });
+                            tap.__landerIsNativeTxTap = true;
                             var sink = ctx.createGain();
                             sink.gain.value = 1e-8;
                             tap.port.onmessage = function (ev) {
@@ -4026,6 +4127,9 @@ enum DesktopIdentityScripts {
                             try {
                                 const a0 = args[0];
                                 const tk = (a0 && a0.kind) ? a0 : null;
+                                if (tk && tk.kind === "audio" && typeof window.__landerNotifyOutboundAudioTrack === "function") {
+                                    window.__landerNotifyOutboundAudioTrack(tk);
+                                }
                                 if (tk && tk.kind === "video" && tk.__landerIsScreenShare && this.__landerScheduleScreenShareBitrate) {
                                     this.__landerScheduleScreenShareBitrate();
                                 }
@@ -4038,6 +4142,18 @@ enum DesktopIdentityScripts {
                             }
                         }
                         return res;
+                    };
+                }
+                if (typeof RTCRtpSender !== "undefined" && RTCRtpSender.prototype && typeof RTCRtpSender.prototype.replaceTrack === "function" && !RTCRtpSender.prototype.__landerKrispSniffWrapped) {
+                    RTCRtpSender.prototype.__landerKrispSniffWrapped = true;
+                    const origSenderReplaceTrack = RTCRtpSender.prototype.replaceTrack;
+                    RTCRtpSender.prototype.replaceTrack = function (tk) {
+                        try {
+                            if (tk && tk.kind === "audio" && typeof window.__landerNotifyOutboundAudioTrack === "function") {
+                                window.__landerNotifyOutboundAudioTrack(tk);
+                            }
+                        } catch (_) {}
+                        return origSenderReplaceTrack.apply(this, arguments);
                     };
                 }
                 // v10.19 CROWDED-VC FIX: Patch Opus 510kbps stereo + DTX-OFF ONLY on UPLINK (setLocalDescription)!
@@ -4389,10 +4505,10 @@ enum DesktopIdentityScripts {
                         src.buffer = buf;
                         src.connect(nativeMicBusHolder.bus);
 
-                        if (!Number.isFinite(nativeMicNextPlayTime) || nativeMicNextPlayTime < now + 0.010) {
-                            nativeMicNextPlayTime = now + 0.032;
-                        } else if (nativeMicNextPlayTime > now + 0.260) {
-                            nativeMicNextPlayTime = now + 0.055;
+                        if (!Number.isFinite(nativeMicNextPlayTime) || nativeMicNextPlayTime < now + 0.004) {
+                            nativeMicNextPlayTime = now + 0.048;
+                        } else if (nativeMicNextPlayTime > now + 0.220) {
+                            nativeMicNextPlayTime = now + 0.065;
                         }
                         const startAt = nativeMicNextPlayTime;
                         nativeMicNextPlayTime = startAt + buf.duration;

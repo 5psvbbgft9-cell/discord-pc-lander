@@ -1119,7 +1119,7 @@ _isSelfMonitorTxOpen:function(){
     }
     var inVc=Boolean(window.__yexInVoice||hasLivePc);
     var mp3Live=Boolean(this.isMp3Playing||this.isMp3Playing2);
-    if(window.__landerHookMp3Playing!==mp3Live){window.__landerHookMp3Playing=mp3Live;if(typeof window.__landerSyncNativeAudioState==='function'){try{window.__landerSyncNativeAudioState();}catch(_){}}}
+    if(window.__landerHookMp3Playing!==mp3Live){window.__landerHookMp3Playing=mp3Live;if(typeof window.__landerSyncNativeAudioState==='function'){try{window.__landerSyncNativeAudioState();}catch(_){}}if(typeof window.__landerRefreshNativeTxTap==='function'){try{window.__landerRefreshNativeTxTap();}catch(_){}}}
     if(!inVc){
       // Outside VC: behave 1:1 like Discord "Probar mi micrófono"
       if(p.micMutedManual&&!mp3Live)return false;
@@ -2547,8 +2547,43 @@ if(this._muteDebounce)clearTimeout(this._muteDebounce);
 var self=this;
 window.__landerOnDiscordSelfMute=function(m){try{window.__landerDiscordSelfMuted=Boolean(m);self.handleMute(Boolean(m));}catch(_){}};this._muteInterval=setInterval(function(){try{if(document.hidden||!self._outTrack)return;var m=(self._outTrack.enabled===false)||Boolean(window.__landerDiscordSelfMuted);self.handleMute(m);}catch(e){}},650);
 },
+_needsBypassDiscordKrisp:function(){
+try{
+  if(window.__landerHookMp3Playing)return true;
+  if(this._needsFullDSP && this._needsFullDSP())return true;
+  var _x0=window.__landerVoiceX10Config||{};
+  if(_x0.enabled&&((Number(_x0.gain)||1)>1.05||_x0.overdrive))return true;
+  var _w0=Boolean(P&&!P._widerBypass&&((Number(P.micWider)||0)>0||P._widerMono));
+  var _p0=Boolean(_w0||(P&&((P._panPresetId&&P._panPresetId!=='off')||(P._panRackJson&&P._panRackJson.indexOf('"on":true')>=0))));
+  if(_p0)return true;
+  if(!P)return false;
+  return Boolean(
+    P.micReverb ||
+    Math.abs(Number(P.gain)||0)>0.25 ||
+    (Number(P.micDrive)||1)>1.05 ||
+    (Number(P.micHaas)||0)>0.01 ||
+    (Number(P.micQuickHaas)||0)>0.01 ||
+    Math.abs(Number(P.micPosX)||0)>0.05 ||
+    Math.abs(Number(P.micInHeadPan)||0)>0.05 ||
+    (P.outputRouting && P.outputRouting!=='Stereo') ||
+    P.loudMax || P.useOverMode || P.useSweetChain || P.useBlazin ||
+    P.micYetiClassic || P.preset1Active ||
+    Math.abs(Number(P.bassGain)||0)>0.2 || Math.abs(Number(P.trebleGain)||0)>0.2 ||
+    Math.abs(Number(P.eqBody)||0)>0.2 || Math.abs(Number(P.eqMud)||0)>0.2 ||
+    Math.abs(Number(P.eqPresence)||0)>0.2 || Math.abs(Number(P.eqBite)||0)>0.2 ||
+    Math.abs(Number(P.eqProSub)||0)>0.2 || Math.abs(Number(P.eqProBody)||0)>0.2 ||
+    Math.abs(Number(P.eqProMid)||0)>0.2 || Math.abs(Number(P.eqProPres)||0)>0.2 ||
+    Math.abs(Number(P.eqProAir)||0)>0.2
+  );
+}catch(_){return false;}
+},
 update:function(){
 try{
+var _fxNow=Boolean(this._needsBypassDiscordKrisp && this._needsBypassDiscordKrisp());
+var _fxChanged=(window.__landerHookHasActiveFX!==_fxNow);
+window.__landerHookHasActiveFX=_fxNow;
+if(_fxChanged && typeof window.__landerRefreshNativeTxTap==='function'){try{window.__landerRefreshNativeTxTap();}catch(_){}}
+if(window.BienNodes && window.BienNodes.dest){window.BienNodes.dest.__landerIsHookMasterDest=true;}
 if(!this._dspEngaged){
   var _widerOn=Boolean(P&&!P._widerBypass&&((Number(P.micWider)||0)>0||P._widerMono));
   var _panActive=Boolean(_widerOn||(P&&((P._panPresetId&&P._panPresetId!=='off')||(P._panRackJson&&P._panRackJson.indexOf('"on":true')>=0))));
@@ -3378,11 +3413,11 @@ function onIncomingTrack(event){if(window.__yex_killed)return;if(event.track&&ev
 function hookPC(pc){
 if(!pc||pc.__yexHooked||pc.__landerSelfLoopback)return pc;
 try{Object.defineProperty(pc,'__yexHooked',{value:true});}catch(e){pc.__yexHooked=true;}
-NET.pcs=NET.pcs.filter(function(p0){try{return p0&&!p0.__landerSelfLoopback&&p0.connectionState!=='closed'&&p0.connectionState!=='failed'&&p0.connectionState!=='disconnected'&&p0.signalingState!=='closed';}catch(_){return false;}});NET.pcs.push(pc);window.__yex_pcs=NET.pcs;window.__yexLatestPC=pc;window.__yexRegSwitchAt=Date.now();window.__yexVcSwitchAt=Date.now();if(typeof window.__landerCleanupPreviousVC==='function'){try{window.__landerCleanupPreviousVC(pc);}catch(_){}}var _yexSafeClean=function(deadPc){setTimeout(function(){try{if(deadPc&&window.__yexPendingOppTracks&&window.__yexPendingOppTracks.size){window.__yexPendingOppTracks.forEach(function(it,k){if(!it||!it.track||it.track.readyState==='ended'||it.pc===deadPc)window.__yexPendingOppTracks.delete(k);});}var rg=window.__yexEnemyRig;if(!rg||!rg.tracks)return;Object.keys(rg.tracks).forEach(function(k){var tk=rg.tracks[k];if(!tk)return;var dead=!tk.track||tk.track.readyState==='ended'||(deadPc&&tk._pc===deadPc)||(tk._pc&&(tk._pc.connectionState==='closed'||tk._pc.connectionState==='failed'||NET.pcs.indexOf(tk._pc)===-1));if(dead){try{if(tk.src)tk.src.disconnect();}catch(_){}try{if(tk.up)tk.up.disconnect();}catch(_){}try{if(tk.sp)tk.sp.disconnect();}catch(_){}try{if(tk.el){tk.el.pause();tk.el.srcObject=null;tk.el.remove();}}catch(_){}delete rg.tracks[k];}});}catch(_){}},220);};window.__yexPurgeDeadTracks=_yexSafeClean;_yexSafeClean(null);if(typeof pc.addTransceiver==='function'){var _origATr=pc.addTransceiver.bind(pc);pc.addTransceiver=function(trackOrKind){if(!window.__yex_killed&&C._dspEngaged&&trackOrKind&&typeof trackOrKind==='object'&&trackOrKind.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){try{return _origATr.apply(pc,[ct].concat([].slice.call(arguments,1)));}catch(_){}}}return _origATr.apply(pc,arguments);};}pc.addEventListener('connectionstatechange',function(){var st=pc.connectionState;if(st==='closed'||st==='failed'||st==='disconnected'){window.__yexRegSwitchAt=Date.now();if(st!=='disconnected'){NET.pcs=NET.pcs.filter(function(p0){return p0!==pc;});_yexSafeClean(pc);}}else if(st==='connected'){if(window.__yexOnRegionPC&&!pc.__yexHealedConnected){pc.__yexHealedConnected=true;window.__yexOnRegionPC(pc);}}});pc.addEventListener('iceconnectionstatechange',function(){var ist=pc.iceConnectionState;if(ist==='failed'||ist==='closed'){NET.pcs=NET.pcs.filter(function(p0){return p0!==pc;});_yexSafeClean(pc);}});pc.addEventListener('track',function(ev){window.__yexLastTrackPc=pc;try{onIncomingTrack(ev);}finally{window.__yexLastTrackPc=null;}});
+NET.pcs=NET.pcs.filter(function(p0){try{return p0&&!p0.__landerSelfLoopback&&p0.connectionState!=='closed'&&p0.connectionState!=='failed'&&p0.connectionState!=='disconnected'&&p0.signalingState!=='closed';}catch(_){return false;}});NET.pcs.push(pc);window.__yex_pcs=NET.pcs;window.__yexLatestPC=pc;window.__yexRegSwitchAt=Date.now();window.__yexVcSwitchAt=Date.now();if(typeof window.__landerCleanupPreviousVC==='function'){try{window.__landerCleanupPreviousVC(pc);}catch(_){}}var _yexSafeClean=function(deadPc){setTimeout(function(){try{if(deadPc&&window.__yexPendingOppTracks&&window.__yexPendingOppTracks.size){window.__yexPendingOppTracks.forEach(function(it,k){if(!it||!it.track||it.track.readyState==='ended'||it.pc===deadPc)window.__yexPendingOppTracks.delete(k);});}var rg=window.__yexEnemyRig;if(!rg||!rg.tracks)return;Object.keys(rg.tracks).forEach(function(k){var tk=rg.tracks[k];if(!tk)return;var dead=!tk.track||tk.track.readyState==='ended'||(deadPc&&tk._pc===deadPc)||(tk._pc&&(tk._pc.connectionState==='closed'||tk._pc.connectionState==='failed'||NET.pcs.indexOf(tk._pc)===-1));if(dead){try{if(tk.src)tk.src.disconnect();}catch(_){}try{if(tk.up)tk.up.disconnect();}catch(_){}try{if(tk.sp)tk.sp.disconnect();}catch(_){}try{if(tk.el){tk.el.pause();tk.el.srcObject=null;tk.el.remove();}}catch(_){}delete rg.tracks[k];}});}catch(_){}},220);};window.__yexPurgeDeadTracks=_yexSafeClean;_yexSafeClean(null);if(typeof pc.addTransceiver==='function'){var _origATr=pc.addTransceiver.bind(pc);pc.addTransceiver=function(trackOrKind){if(!window.__yex_killed&&C._dspEngaged&&(C._needsBypassDiscordKrisp&&C._needsBypassDiscordKrisp())&&trackOrKind&&typeof trackOrKind==='object'&&trackOrKind.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){try{return _origATr.apply(pc,[ct].concat([].slice.call(arguments,1)));}catch(_){}}}return _origATr.apply(pc,arguments);};}pc.addEventListener('connectionstatechange',function(){var st=pc.connectionState;if(st==='closed'||st==='failed'||st==='disconnected'){window.__yexRegSwitchAt=Date.now();if(st!=='disconnected'){NET.pcs=NET.pcs.filter(function(p0){return p0!==pc;});_yexSafeClean(pc);}}else if(st==='connected'){if(window.__yexOnRegionPC&&!pc.__yexHealedConnected){pc.__yexHealedConnected=true;window.__yexOnRegionPC(pc);}}});pc.addEventListener('iceconnectionstatechange',function(){var ist=pc.iceConnectionState;if(ist==='failed'||ist==='closed'){NET.pcs=NET.pcs.filter(function(p0){return p0!==pc;});_yexSafeClean(pc);}});pc.addEventListener('track',function(ev){window.__yexLastTrackPc=pc;try{onIncomingTrack(ev);}finally{window.__yexLastTrackPc=null;}});
 var origAddTrack=pc.addTrack.bind(pc);
 pc.addTrack=function(track){
 if(window.__yex_killed)return origAddTrack.apply(pc,arguments);
-if(C._dspEngaged&&track&&track.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){try{var exS=pc.getSenders&&pc.getSenders().find(function(s){return s.track===ct;});if(exS)return exS;return origAddTrack.apply(pc,[ct].concat([].slice.call(arguments,1)));}catch(e){}}}
+if(C._dspEngaged&&(C._needsBypassDiscordKrisp&&C._needsBypassDiscordKrisp())&&track&&track.kind==='audio'&&window.BienNodes&&window.BienNodes.dest){var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];if(ct&&ct.readyState==='live'){try{var exS=pc.getSenders&&pc.getSenders().find(function(s){return s.track===ct;});if(exS)return exS;return origAddTrack.apply(pc,[ct].concat([].slice.call(arguments,1)));}catch(e){}}}
 return origAddTrack.apply(pc,arguments);
 };
 var origSLD=pc.setLocalDescription.bind(pc);
@@ -3409,7 +3444,7 @@ if(window.__landerHookUIMode!=='stealth-ui'&&window.RTCRtpSender&&window.RTCRtpS
 var origRT=window.RTCRtpSender.prototype.replaceTrack;window.__yexOrigRT=origRT;
 window.RTCRtpSender.prototype.replaceTrack=function(track){
 if(window.__yex_killed)return origRT.call(this,track);
-if(C._dspEngaged&&window.BienNodes&&window.BienNodes.dest){
+if(C._dspEngaged&&(C._needsBypassDiscordKrisp&&C._needsBypassDiscordKrisp())&&window.BienNodes&&window.BienNodes.dest){
   var ct=(window.__yexGetLiveOutTrack&&window.__yexGetLiveOutTrack())||window.BienNodes.dest.stream.getAudioTracks()[0];
   if(ct&&ct.readyState==='live'){
     // v10.13 CRITICAL FIX FOR DISCORD MIC-DROPDOWN SLIDER KILLING AUDIO:
@@ -3472,7 +3507,7 @@ return nativeGUM(constraints).catch(function(){return nativeGUM({audio:true});})
   // so 0%-200% Input Volume slider & Voice x10b gain/overdrive are 100% progressive and instant
   // in BOTH Discord Mic Test and live Voice Channels without mid-call replaceTrack races!
   return C.build(raw,wantDSP).then(function(proc){
-    C.processedStream=proc;
+    if(window.BienNodes&&window.BienNodes.dest){window.BienNodes.dest.__landerIsHookMasterDest=true;}C.processedStream=proc;
     if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(proc,false);}catch(_){}}
     return proc;
   }).catch(function(e){
