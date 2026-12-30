@@ -128,15 +128,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="DiscordPC-Lander.ipa v12.8 Pro — Reloj RTP 20ms Cero Cortes + Blindaje Total Mute Mic + Aro Verde DC #1 a +30 dB: 1) Nuevo reloj DispatchSourceTimer exacto de 20.00ms con buffer FIFO anti-jitter en DiscordNativeVoiceEngine + batching 40ms sin bloqueo IPC en lander_hook.js y DesktopWebView.swift para eliminar cortes en MP3 y voz; 2) Corregida la fuga de micrófono de fondo con 'Mute Mic' y 'Mutear mi voz al sonar' (reacquireRawMic ya no salta fMicMuteGain/micOnlyMute, mute instantáneo 0.0 en Fast-Bus sin rebuild Full-DSP y sniffer blindado contra fbRecDest/mic crudo); 3) Nuevo destVadGuard (-1.1 dBFS solo hacia el VAD local de Discord Web, manteniendo Shakaz UDP 100% sin recorte hasta +30.1 dBFS) para que el aro verde de voz en DC #1 prenda siempre con voz y MP3; tamaño: ${IPA_SIZE}."
+          RELEASE_NOTES="DiscordPC-Lander.ipa v12.14 Pro — Teclado 100% Firme + Aislamiento de Voz Nativo Apple (BT A2DP Stereo) + Fix Hook Dual-DC + Optimización Fluidez: 1) Teclado bloqueado al 100% sin salto de resolución, sin barra gris < > ✓, sin franja inferior ni lag (WKContentView sin inputAccessoryView, observadores internos de teclado removidos, zoomScale=1.0 fijo y applyLayoutAndZoom congelado durante teclado); 2) Aislamiento de Voz 100% nativo de Apple en audífonos BT A2DP Stereo sin plugins externos (AVCaptureSession Control Center + motor neuronal integrado AUSoundIsolation de iOS + ganancia natural 1.0x sin inflar ruido de fondo); 3) Al cambiar entre DC #1 y DC #2 el Hook respeta si estaba minimizado sin abrirse solo ni dar tirón; 4) Optimización general: polling del medidor pausado al minimizar, MutationObserver del Hook sin escaneo global de DOM y menos re-renders en SwiftUI; tamaño: ${IPA_SIZE}."
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v12.8 Pro — RTP 20ms Fluido + Fix Mute Mic + Aro Verde DC #1" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release edit latest --title "Discord PC by lander v12.14 Pro — Teclado Firme + Voz Apple BT A2DP + Fix Hook Dual-DC + Fluidez" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
             gh release create latest build/DiscordPC-Lander.ipa \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v12.8 Pro — RTP 20ms Fluido + Fix Mute Mic + Aro Verde DC #1" \
+              --title "Discord PC by lander v12.14 Pro — Teclado Firme + Voz Apple BT A2DP + Fix Hook Dual-DC + Fluidez" \
               --notes "$RELEASE_NOTES"
           fi
 

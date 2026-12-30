@@ -11,10 +11,11 @@ import WebKit
 /// - `didReceiveMemoryWarningNotification` guard pauses meter polling & trims caches
 /// - Non-overlapping 220 ms (~4.5 Hz) meter sync paused whenever hidden, backgrounded, or streaming
 struct StealthHookWebView: UIViewRepresentable {
-    @ObservedObject var controller: DesktopWebController
+    let controller: DesktopWebController
     let rectBox: StealthRectBox
     let hookScale: Double
     let isVisible: Bool
+    let openNonce: Int
 
     func makeCoordinator() -> Coordinator {
         Coordinator(controller: controller, rectBox: rectBox)
@@ -85,6 +86,7 @@ struct StealthHookWebView: UIViewRepresentable {
 
         context.coordinator.hookWebView = webView
         context.coordinator.isVisibleState = isVisible
+        context.coordinator.lastHandledOpenNonce = openNonce
         context.coordinator.installMemoryObserver()
 
         // Use discord.com baseURL so localStorage shares yex_params_v1 & saved themes directly
@@ -94,7 +96,7 @@ struct StealthHookWebView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.hookWebView = uiView
-        context.coordinator.setVisible(isVisible, in: uiView)
+        context.coordinator.setVisible(isVisible, openNonce: openNonce, in: uiView)
         if abs(context.coordinator.lastAppliedHookScale - hookScale) > 0.001 {
             context.coordinator.lastAppliedHookScale = hookScale
             let js = String(format: "if(typeof window.__landerSetHookScale==='function')window.__landerSetHookScale(%.3f);", hookScale)
@@ -148,6 +150,8 @@ struct StealthHookWebView: UIViewRepresentable {
         private var lastCrashAt: CFAbsoluteTime = 0
         var isVisibleState: Bool = false
         var lastAppliedHookScale: Double = -1.0
+        var lastHandledOpenNonce: Int = -1
+        private var isHookMinimized: Bool = false
 
         init(controller: DesktopWebController, rectBox: StealthRectBox) {
             self.controller = controller
@@ -233,13 +237,17 @@ struct StealthHookWebView: UIViewRepresentable {
             }
         }
 
-        func setVisible(_ visible: Bool, in webView: WKWebView) {
+        func setVisible(_ visible: Bool, openNonce: Int, in webView: WKWebView) {
             let changed = (isVisibleState != visible)
+            let explicitOpen = visible && (openNonce != lastHandledOpenNonce)
+            if visible {
+                lastHandledOpenNonce = openNonce
+            }
             isVisibleState = visible
             if webView.isHidden == visible {
                 webView.isHidden = !visible
             }
-            guard changed else { return }
+            guard changed || explicitOpen else { return }
 
             if !visible {
                 rectBox.globalRects = []
@@ -248,9 +256,14 @@ struct StealthHookWebView: UIViewRepresentable {
                 return
             }
 
-            // Re-opened warm Hook UI instantly without reloading JS!
+            // v12.14: Preserve minimized pill (.ym-min) when returning from DC #2 -> DC #1!
+            // Only remove .ym-min and run full engine param sync when the user explicitly opens Hook.
             let currentHookScale = DiscordPreferences.shared.hookScale
             lastAppliedHookScale = currentHookScale
+            let expandFlag = explicitOpen ? "true" : "false"
+            if explicitOpen {
+                isHookMinimized = false
+            }
             let revealJS = String(format: """
             (() => {
                 try {
@@ -260,7 +273,10 @@ struct StealthHookWebView: UIViewRepresentable {
                     }
                     const root = document.getElementById('yex-root');
                     if (root) {
-                        root.classList.remove('ym-min');
+                        if (%@) {
+                            root.classList.remove('ym-min');
+                            try { localStorage.setItem('yex_min_col', '0'); } catch (_) {}
+                        }
                         root.style.display = 'flex';
                         root.style.visibility = 'visible';
                         root.style.opacity = '1';
@@ -268,23 +284,20 @@ struct StealthHookWebView: UIViewRepresentable {
                     if (typeof window.__landerSetHookScale === 'function') {
                         window.__landerSetHookScale(%.3f);
                     }
-                    if (typeof window.__landerMountRealMeterV123 === 'function') {
-                        window.__landerMountRealMeterV123();
-                    }
                     if (typeof window.__landerResetStealthRectCache === 'function') {
                         window.__landerResetStealthRectCache();
                     }
                     if (typeof window.__landerReportStealthRects === 'function') {
                         window.__landerReportStealthRects(true);
-                        setTimeout(() => window.__landerReportStealthRects(true), 80);
-                        setTimeout(() => window.__landerReportStealthRects(true), 280);
                     }
                 } catch (_) {}
             })();
-            """, currentHookScale)
+            """, expandFlag, currentHookScale)
             remapStoredRects()
             webView.evaluateJavaScript(revealJS, completionHandler: nil)
-            syncEngineParamsIntoStealth()
+            if explicitOpen {
+                syncEngineParamsIntoStealth()
+            }
             startMeterSync()
         }
 
@@ -768,19 +781,31 @@ struct StealthHookWebView: UIViewRepresentable {
 
                     if (!root.__landerLegacyObs) {
                         root.__landerLegacyObs = true;
-                        let obsTimer = null;
+                        const reportMinState = () => {
+                            try {
+                                const minNow = root.classList.contains("ym-min");
+                                if (root.__landerLastMinSent !== minNow) {
+                                    root.__landerLastMinSent = minNow;
+                                    const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.stealthHookBridge;
+                                    if (h) h.postMessage({ action: "minimizedState", minimized: minNow });
+                                }
+                            } catch (_) {}
+                        };
+                        reportMinState();
+                        setTimeout(() => {
+                            hideLegacyMeterAndButtons();
+                            const cur = document.getElementById("lander-real-meter");
+                            if (cur) placeMeterAfterHeader(root, cur);
+                            ensureMinClearOfTopPills(root);
+                            reportMinState();
+                        }, 550);
+                        // v12.14: Observe ONLY #yex-root class changes (NEVER subtree+style, which re-scanned
+                        // the entire Hook DOM with querySelectorAll on every meter bar width frame!).
                         const obs = new MutationObserver(() => {
                             ensureMinClearOfTopPills(root);
-                            if (obsTimer) return;
-                            obsTimer = setTimeout(() => {
-                                obsTimer = null;
-                                hideLegacyMeterAndButtons();
-                                const cur = document.getElementById("lander-real-meter");
-                                if (cur) placeMeterAfterHeader(root, cur);
-                                ensureMinClearOfTopPills(root);
-                            }, 120);
+                            reportMinState();
                         });
-                        obs.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+                        obs.observe(root, { attributes: true, attributeFilter: ["class"] });
                     }
                 }
 
@@ -963,9 +988,11 @@ struct StealthHookWebView: UIViewRepresentable {
                 var lastPayload = ""
                 var lastRealKey = ""
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    let sleepNs: UInt64 = (self?.isHookMinimized == true) ? 700_000_000 : 300_000_000
+                    try? await Task.sleep(nanoseconds: sleepNs)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
                     if !self.isVisibleState
+                        || self.isHookMinimized
                         || hookWV.isHidden
                         || !DiscordPreferences.shared.hookVisible
                         || self.controller.isDualDCBackground
@@ -1051,6 +1078,10 @@ struct StealthHookWebView: UIViewRepresentable {
                 let action = payload["action"] as? String
                 if action == "closeStealthUI" {
                     DiscordPreferences.shared.hookVisible = false
+                    return
+                }
+                if action == "minimizedState" {
+                    isHookMinimized = (payload["minimized"] as? Bool) ?? false
                     return
                 }
                 if action == "pickNativeAudio" {

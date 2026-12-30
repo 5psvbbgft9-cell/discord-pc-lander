@@ -272,7 +272,7 @@ struct CleanMultiWebView: UIViewRepresentable {
         config.userContentController = userContent
 
         let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = LockedViewportWKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = CleanMultiWebController.cleanSafariDesktopUA
         webView.isOpaque = true
         webView.backgroundColor = discordDark

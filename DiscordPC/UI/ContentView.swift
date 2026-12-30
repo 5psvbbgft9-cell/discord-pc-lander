@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var webViewRevision: Int = 0
     @State private var hookUIRevision: Int = 0
     @State private var hasMountedHook: Bool = false
+    @State private var hookExplicitOpenNonce: Int = 0
     @State private var showControls: Bool = false
     @State private var showQuickZoomBar: Bool = false
     @State private var pillOffset: CGSize = .zero
@@ -257,7 +258,8 @@ struct ContentView: View {
                         controller: controller,
                         rectBox: stealthHookRectBox,
                         hookScale: preferences.hookScale,
-                        isVisible: isHookOverlayVisible
+                        isVisible: isHookOverlayVisible,
+                        openNonce: hookExplicitOpenNonce
                     )
                     .id("stealth-hook-\(hookUIRevision)")
                 }
@@ -335,6 +337,7 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .discordHookVisibilityDidChange)) { _ in
             if preferences.hookVisible {
                 hasMountedHook = true
+                hookExplicitOpenNonce += 1
             } else {
                 stealthHookRectBox.globalRects = []
             }
@@ -1095,7 +1098,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v12.13 Pro")
+                    Text("Discord PC · v12.14 Pro")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }

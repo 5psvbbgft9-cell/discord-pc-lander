@@ -6165,10 +6165,7 @@ enum DesktopIdentityScripts {
                     clearTimeout(keyboardScrollLockTimers[i]);
                 }
                 keyboardScrollLockTimers.length = 0;
-                const delays = [32, 90, 180, 320];
-                for (let i = 0; i < delays.length; i++) {
-                    keyboardScrollLockTimers.push(setTimeout(lockViewportScrollIfDesktopFit, delays[i]));
-                }
+                keyboardScrollLockTimers.push(setTimeout(lockViewportScrollIfDesktopFit, 120));
             }
 
             document.addEventListener("focusin", scheduleKeyboardScrollLockBurst, true);

@@ -201,7 +201,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v12.13 Pro")
+                                Text("v12.14 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -1340,7 +1340,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Shakaz 510k & Audio Bluetooth Hi-Fi")
                 } footer: {
-                    Text("Shakaz 510k nativo ARM64 (6 parches de shakaz/discord_voice.node + VideoToolbox/AVFoundation) + Aislamiento de Voz limpio nativo (micrófono direccional cardioide de Apple + supresor de ruido de fondo) en el micrófono del iPhone con audífonos BT A2DP Stereo, sin cortar tu audio ni el de los demás (>0 dBFS intacto).")
+                    Text("Shakaz 510k nativo ARM64 + Aislamiento de Voz 100% nativo de Apple (Control Center AVCaptureSession + motor neuronal integrado AUSoundIsolation de iOS, ganancia natural 1.0x sin inflar ruido) en el micrófono del iPhone manteniendo tus audífonos en BT A2DP Stereo Hi-Fi.")
                 }
                 .listRowBackground(discordSurface)
 
@@ -1591,7 +1591,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v12.13 Pro")
+                    Text("Discord PC by lander v12.14 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

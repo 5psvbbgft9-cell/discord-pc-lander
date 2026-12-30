@@ -1,5 +1,7 @@
+import AudioToolbox
 import AVFoundation
 import Combine
+import CoreMedia
 import Foundation
 import UIKit
 
@@ -77,12 +79,23 @@ final class DiscordVoiceModule: ObservableObject {
     private(set) var isHostingUnifiedRXEngine: Bool = false
     private var nativeMicEngine: AVAudioEngine?
     private var nativeMicRXNode: AVAudioSourceNode?
+    private var nativeMicSoundIsolationUnit: AVAudioUnit?
+    private var nativeMicTapMixer: AVAudioMixerNode?
+    private var nativeMicCaptureSession: AVCaptureSession?
+    private var nativeMicCaptureOutput: AVCaptureAudioDataOutput?
+    private var nativeMicCaptureDelegate: NativeCaptureMicDelegate?
+    private let nativeMicCaptureQueue = DispatchQueue(label: "com.lander.discordpc.mic.capture", qos: .userInteractive)
     private var nativeMicVoiceProcessingActive: Bool = false
     private var nativeMicConfigObserver: NSObjectProtocol?
     private var nativeMicHealthTask: Task<Void, Never>?
     private var nativeMicRestartTask: Task<Void, Never>?
     private var resumeNativeMicAfterInterruption: Bool = false
     private var nativeMicRetryCount: Int = 0
+    private var nativeMicStartGeneration: UInt64 = 0
+    /// 0 = Apple Control Center Voice Isolation via AVCaptureSession (lowest latency, 100% A2DP Stereo)
+    /// 1 = Apple built-in Neural Engine AUSoundIsolation (kAudioUnitSubType_AUSoundIsolation, 100% A2DP Stereo)
+    /// 2 = Direct RemoteIO fallback (unity gain + mild noise gate)
+    private var nativeMicIsolationStage: Int = 0
     /// Callback delivering compact Base64 Int16 mono PCM frames (48 kHz / hardware rate) to WKWebView AudioBridge.
     var onNativeMicPCMChunk: (@Sendable (String, Double) -> Void)?
     var onNativeMicFailed: (@MainActor () -> Void)?
@@ -1290,6 +1303,7 @@ final class DiscordVoiceModule: ObservableObject {
         activeMode = prefs.callAudioMode
         activeSpeakerPreferred = prefs.speakerRoutePreferred
         resumeNativeMicAfterInterruption = false
+        nativeMicIsolationStage = 0
 
         let session = AVAudioSession.sharedInstance()
         switch session.recordPermission {
@@ -1320,23 +1334,231 @@ final class DiscordVoiceModule: ObservableObject {
         let prefs = DiscordPreferences.shared
         guard nativeMicActive || shouldUseA2DPSplit(session: session, prefs: prefs) else { return }
         nativeMicRetryCount = 0
+        nativeMicIsolationStage = 0
         scheduleNativeMicRestart(delayNs: 120_000_000)
     }
 
     private func beginNativeMicEngine() {
         let prefs = DiscordPreferences.shared
         let session = AVAudioSession.sharedInstance()
+
         teardownNativeMicEngineOnly(resumeStandaloneRX: false)
+        let generation = nativeMicStartGeneration
+        let btPresentNow = hasBluetoothAvailable(session: session)
+        let wantIsolation = prefs.btVoiceIsolationEnabled
+
+        // v12.14 100% APPLE-NATIVE VOICE ISOLATION ON BLUETOOTH STEREO A2DP (ZERO EXTERNAL PLUGINS):
+        // Stage 0: AVCaptureSession + AVCaptureAudioDataOutput (respects iOS Control Center "Voice Isolation"
+        //          natively WITHOUT VoiceProcessingIO, keeping Bluetooth locked to 48 kHz Stereo A2DP!)
+        // Stage 1: Apple built-in Neural Engine AUSoundIsolation (kAudioUnitSubType_AUSoundIsolation / 'vois')
+        //          inserted ONLY on the mic input branch inside AVAudioEngine (never touches A2DP output!).
+        // Stage 2: Clean unity-gain RemoteIO fallback (never silent, never boosts background noise by +6 dB).
+        if wantIsolation && nativeMicIsolationStage == 0 {
+            beginAppleControlCenterCaptureMic(btPresentNow: btPresentNow, generation: generation)
+            return
+        }
+
+        if wantIsolation && nativeMicIsolationStage == 1 {
+            beginAppleSoundIsolationEngine(btPresentNow: btPresentNow, generation: generation)
+            return
+        }
+
+        beginDirectUnifiedAudioEngine(
+            btPresentNow: btPresentNow,
+            generation: generation,
+            appleIsolationUnit: nil,
+            useFallbackExpander: wantIsolation
+        )
+    }
+
+    /// Stage 0: Captures the iPhone built-in microphone via AVCaptureSession + AVCaptureAudioDataOutput
+    /// with `automaticallyConfiguresApplicationAudioSession = false` so AVAudioSession stays locked in
+    /// 48 kHz Stereo Bluetooth A2DP while Apple's Control Center Voice Isolation processes the mic directly.
+    private func beginAppleControlCenterCaptureMic(btPresentNow: Bool, generation: UInt64) {
+        let prefs = DiscordPreferences.shared
+        let session = AVAudioSession.sharedInstance()
+
+        // Configure AVAudioSession FIRST before starting AVCaptureSession or standalone RX playback.
+        applyCallSession(
+            mode: prefs.callAudioMode,
+            speakerPreferred: prefs.speakerRoutePreferred,
+            allowForceCycle: btPresentNow
+        )
+        if btPresentNow {
+            selectPreferredBuiltInMic(on: session)
+        }
+
+        // Let DiscordNativeVoiceEngine run its pure playback-only RX engine to Bluetooth A2DP Stereo
+        // (zero VPIO, zero inputNode conflict with AVCaptureSession!).
+        DiscordNativeVoiceEngine.shared.setUnifiedAudioHostActive(false, resumeStandaloneIfActive: true)
+
+        guard let micDevice = AVCaptureDevice.default(for: .audio),
+              let micInput = try? AVCaptureDeviceInput(device: micDevice) else {
+            nativeMicIsolationStage = 1
+            beginNativeMicEngine()
+            return
+        }
+
+        let capSession = AVCaptureSession()
+        capSession.automaticallyConfiguresApplicationAudioSession = false
+        capSession.usesApplicationAudioSession = true
+
+        let audioOutput = AVCaptureAudioDataOutput()
+        capSession.beginConfiguration()
+        guard capSession.canAddInput(micInput), capSession.canAddOutput(audioOutput) else {
+            capSession.commitConfiguration()
+            nativeMicIsolationStage = 1
+            beginNativeMicEngine()
+            return
+        }
+        capSession.addInput(micInput)
+        capSession.addOutput(audioOutput)
+        capSession.commitConfiguration()
+
+        let chunkCallback = onNativeMicPCMChunk
+        let counter = NativeMicChunkCounter()
+        let telemetryThrottle = MicTapThrottle(minInterval: 0.35)
+        let processor = NativeMicTapProcessor(
+            targetChunkSamples: 2048,
+            appleIsolationActive: true,
+            fallbackExpander: false
+        )
+        let delegate = NativeCaptureMicDelegate(
+            processor: processor,
+            counter: counter,
+            telemetryThrottle: telemetryThrottle,
+            chunkCallback: chunkCallback
+        ) { [weak self] pktCount, peakDB in
+            Task { @MainActor [weak self] in
+                guard let self, self.nativeMicActive, self.nativeMicStartGeneration == generation else { return }
+                self.nativeMicPacketsSent = pktCount
+                self.nativeMicInputLevelDB = peakDB
+            }
+        }
+        audioOutput.setSampleBufferDelegate(delegate, queue: nativeMicCaptureQueue)
+
+        nativeMicCaptureSession = capSession
+        nativeMicCaptureOutput = audioOutput
+        nativeMicCaptureDelegate = delegate
+        nativeMicVoiceProcessingActive = false
+        isHostingUnifiedRXEngine = false
+        nativeMicActive = true
+        nativeMicPacketsSent = 0
+        nativeMicInputLevelDB = -80.0
+        refreshActiveRouteName()
+        syncRegistryStatus()
+
+        nativeMicCaptureQueue.async {
+            capSession.startRunning()
+        }
+
+        // Verify after 0.75s whether iOS actually engaged Control Center Voice Isolation on this A2DP route.
+        // If Control Center Voice Isolation is active AND frames are flowing, keep this ultra-low-latency path!
+        // Otherwise seamlessly promote to Stage 1 (Apple's built-in Neural Engine AUSoundIsolation Audio Unit).
+        nativeMicHealthTask?.cancel()
+        nativeMicHealthTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            guard !Task.isCancelled, let self,
+                  self.nativeMicActive,
+                  self.isCallActive,
+                  self.nativeMicStartGeneration == generation else { return }
+
+            let framesReceived = counter.value()
+            let ccMode = AVCaptureDevice.activeMicrophoneMode
+            let routeStuckHFP = self.isStuckOnHFP(session: AVAudioSession.sharedInstance())
+            if framesReceived > 0 && ccMode == .voiceIsolation && !routeStuckHFP {
+                self.nativeMicRetryCount = 0
+                self.refreshActiveRouteName()
+                self.syncRegistryStatus()
+            } else {
+                // Control Center did not engage Voice Isolation under A2DP `.default` (or 0 frames):
+                // switch seamlessly to Stage 1: Apple's built-in AUSoundIsolation ('vois') Audio Unit!
+                self.nativeMicIsolationStage = 1
+                self.beginNativeMicEngine()
+            }
+        }
+    }
+
+    /// Stage 1: Instantiates Apple's built-in Neural Engine Sound Isolation Audio Unit
+    /// (`kAudioUnitSubType_AUSoundIsolation`, iOS 16+ AudioToolbox — zero external plugins)
+    /// and attaches it ONLY on the microphone input branch inside the unified AVAudioEngine.
+    private func beginAppleSoundIsolationEngine(btPresentNow: Bool, generation: UInt64) {
+        // 'vois' (0x766F6973) == kAudioUnitSubType_AUSoundIsolation (Apple built-in iOS 16+ Neural Engine Voice Isolation)
+        let desc = AudioComponentDescription(
+            componentType: kAudioUnitType_Effect,
+            componentSubType: OSType(0x766F6973),
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+
+        AVAudioUnit.instantiate(with: desc, options: []) { [weak self] unit, error in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.isCallActive,
+                      self.nativeMicStartGeneration == generation else { return }
+
+                guard let isolationUnit = unit, error == nil else {
+                    self.nativeMicIsolationStage = 2
+                    self.beginDirectUnifiedAudioEngine(
+                        btPresentNow: btPresentNow,
+                        generation: generation,
+                        appleIsolationUnit: nil,
+                        useFallbackExpander: DiscordPreferences.shared.btVoiceIsolationEnabled
+                    )
+                    return
+                }
+
+                Self.configureAppleSoundIsolationUnit(isolationUnit)
+                self.beginDirectUnifiedAudioEngine(
+                    btPresentNow: btPresentNow,
+                    generation: generation,
+                    appleIsolationUnit: isolationUnit,
+                    useFallbackExpander: false
+                )
+            }
+        }
+    }
+
+    private static func configureAppleSoundIsolationUnit(_ unit: AVAudioUnit) {
+        // Parameter ID 0 = WetDryMixPercent (100.0 = full voice isolation)
+        // Parameter ID 1 = SoundToIsolate (Voice is the default model; also inspect parameterTree valueStrings)
+        let wetDryID: AudioUnitParameterID = 0
+        AudioUnitSetParameter(unit.audioUnit, wetDryID, kAudioUnitScope_Global, 0, 100.0, 0)
+
+        if let tree = unit.auAudioUnit.parameterTree {
+            for param in tree.allParameters {
+                let idLower = param.identifier.lowercased()
+                let nameLower = param.displayName.lowercased()
+                if param.address == AUParameterAddress(wetDryID) || idLower.contains("wet") || nameLower.contains("mix") {
+                    param.value = min(max(100.0, param.minValue), param.maxValue)
+                } else if let strings = param.valueStrings, !strings.isEmpty {
+                    // Prefer standard low-latency Voice model over HighQuality/offline if both exist
+                    if let idx = strings.firstIndex(where: { s in
+                        let l = s.lowercased()
+                        return l.contains("voice") && !l.contains("high")
+                    }) ?? strings.firstIndex(where: { $0.lowercased().contains("voice") }) {
+                        param.value = AUValue(idx)
+                    }
+                }
+            }
+        }
+    }
+
+    private func beginDirectUnifiedAudioEngine(
+        btPresentNow: Bool,
+        generation: UInt64,
+        appleIsolationUnit: AVAudioUnit?,
+        useFallbackExpander: Bool
+    ) {
+        let prefs = DiscordPreferences.shared
+        let session = AVAudioSession.sharedInstance()
 
         // CRITICAL (v12.12 UNIFIED SINGLE-ENGINE COREAUDIO ARCHITECTURE):
         // Stop any standalone RX AVAudioEngine FIRST so ONLY ONE AVAudioEngine exists in the process!
-        // Running VoiceProcessingIO in engine #1 alongside RemoteIO in engine #2 kills both on iOS.
         DiscordNativeVoiceEngine.shared.setUnifiedAudioHostActive(true, resumeStandaloneIfActive: false)
 
-        // CRITICAL: Configure & force-cycle AVAudioSession STRICTLY BEFORE creating AVAudioEngine!
-        // Never call session.setActive(false) after engine.start() — doing so immediately kills
-        // AVAudioEngine's hardware IO unit and silences the mic tap!
-        let btPresentNow = hasBluetoothAvailable(session: session)
+        // CRITICAL: Configure AVAudioSession STRICTLY BEFORE creating AVAudioEngine!
         applyCallSession(
             mode: prefs.callAudioMode,
             speakerPreferred: prefs.speakerRoutePreferred,
@@ -1345,9 +1567,7 @@ final class DiscordVoiceModule: ObservableObject {
 
         let engine = AVAudioEngine()
 
-        // STEP 1 (APPLE REQUIRED ORDER): Attach RX playback graph FIRST before enabling VoiceProcessingIO!
-        // Both incoming Discord voices (Rust per-SSRC mixer) and outgoing iPhone mic capture share this
-        // single AVAudioEngine -> zero CoreAudio HAL collision, zero muted playback, zero dropped mic.
+        // STEP 1: Attach RX playback graph FIRST -> 48 kHz Stereo Bluetooth A2DP output (ZERO VPIO!).
         var attachedRXNode: AVAudioSourceNode? = nil
         if let (rxNode, rxFmt) = DiscordNativeVoiceEngine.shared.makeRXSourceNode() {
             engine.attach(rxNode)
@@ -1356,22 +1576,13 @@ final class DiscordVoiceModule: ObservableObject {
         }
 
         let inputNode = engine.inputNode
-
-        // STEP 2 (v12.13): VoiceProcessingIO is NEVER enabled. iOS CoreAudio's VPIO cannot render to
-        // BluetoothA2DPOutput: it silently zeroes BOTH the mic and the engine output (nobody hears you,
-        // you hear nobody). Clean voice isolation is done natively instead: Apple hardware cardioid
-        // mic beamforming + a studio noise-floor expander inside NativeMicTapProcessor.
         let vpioEnabled = false
         if btPresentNow {
             selectPreferredBuiltInMic(on: session)
         }
 
-        // STEP 3: Read hardware format AFTER enabling VoiceProcessingIO (VPIO may change input rate/channels).
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.channelCount > 0, hwFormat.sampleRate > 0 else {
-            if vpioEnabled {
-                try? inputNode.setVoiceProcessingEnabled(false)
-            }
             if nativeMicRetryCount < 2 && isCallActive {
                 nativeMicRetryCount += 1
                 scheduleNativeMicRestart(delayNs: 180_000_000)
@@ -1386,27 +1597,52 @@ final class DiscordVoiceModule: ObservableObject {
             return
         }
 
-        // v10.7 ZERO-LAG HD VOICE BRIDGE:
-        // Capture 2048 hardware frames (~42.6 ms @ 48 kHz) and decimate/batch cleanly to 24 kHz mono
-        // 2048-sample chunks (~85.3 ms = ONLY ~11.7 IPC calls/sec — 4x fewer XPC calls & 50% smaller payload!).
+        // STEP 2: If Apple's built-in AUSoundIsolation unit is available, route:
+        // inputNode -> AUSoundIsolation -> micTapMixer (volume = 0.0, zero local echo!) -> mainMixerNode
+        // and tap micTapMixer! RX playback remains 100% untouched on 48 kHz Stereo Bluetooth A2DP!
+        let tapTargetNode: AVAudioNode
+        let tapFormat: AVAudioFormat?
+        var attachedIsolationUnit: AVAudioUnit? = nil
+        var attachedTapMixer: AVAudioMixerNode? = nil
+
+        if let isoUnit = appleIsolationUnit {
+            let tapMixer = AVAudioMixerNode()
+            tapMixer.outputVolume = 0.0
+            engine.attach(isoUnit)
+            engine.attach(tapMixer)
+            engine.connect(inputNode, to: isoUnit, format: hwFormat)
+            engine.connect(isoUnit, to: tapMixer, format: hwFormat)
+            engine.connect(tapMixer, to: engine.mainMixerNode, format: hwFormat)
+            attachedIsolationUnit = isoUnit
+            attachedTapMixer = tapMixer
+            tapTargetNode = tapMixer
+            tapFormat = hwFormat
+        } else {
+            tapTargetNode = inputNode
+            tapFormat = nil
+        }
+
         let bufferFrames: AVAudioFrameCount = 2048
         let chunkCallback = onNativeMicPCMChunk
         let counter = NativeMicChunkCounter()
-        let telemetryThrottle = MicTapThrottle(minInterval: 0.30)
-        let processor = NativeMicTapProcessor(targetChunkSamples: 2048, isolation: prefs.btVoiceIsolationEnabled)
+        let telemetryThrottle = MicTapThrottle(minInterval: 0.35)
+        let processor = NativeMicTapProcessor(
+            targetChunkSamples: 2048,
+            appleIsolationActive: (attachedIsolationUnit != nil),
+            fallbackExpander: useFallbackExpander && (attachedIsolationUnit == nil)
+        )
 
-        // Install CoreAudio render-thread tap inside a `nonisolated static` helper to prevent
-        // Xcode 16 / Swift 6 `@MainActor` closure isolation crashes on CoreAudio's IO thread!
         Self.installNativeMicTap(
-            on: inputNode,
+            on: tapTargetNode,
             bufferFrames: bufferFrames,
+            format: tapFormat,
             processor: processor,
             counter: counter,
             telemetryThrottle: telemetryThrottle,
             chunkCallback: chunkCallback
         ) { [weak self] pktCount, peakDB in
             Task { @MainActor [weak self] in
-                guard let self, self.nativeMicActive else { return }
+                guard let self, self.nativeMicActive, self.nativeMicStartGeneration == generation else { return }
                 self.nativeMicPacketsSent = pktCount
                 self.nativeMicInputLevelDB = peakDB
             }
@@ -1432,6 +1668,8 @@ final class DiscordVoiceModule: ObservableObject {
             try engine.start()
             nativeMicEngine = engine
             nativeMicRXNode = attachedRXNode
+            nativeMicSoundIsolationUnit = attachedIsolationUnit
+            nativeMicTapMixer = attachedTapMixer
             nativeMicVoiceProcessingActive = vpioEnabled
             isHostingUnifiedRXEngine = (attachedRXNode != nil)
             nativeMicActive = true
@@ -1440,15 +1678,20 @@ final class DiscordVoiceModule: ObservableObject {
             refreshActiveRouteName()
             syncRegistryStatus()
 
-            // 1.4s hardware tap health watchdog: if VPIO delivers 0 callbacks on attempt 0,
-            // immediately rebuild as unified RemoteIO on attempt 1 so mic & RX NEVER stay silent!
             nativeMicHealthTask?.cancel()
             nativeMicHealthTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_400_000_000)
-                guard !Task.isCancelled, let self, self.nativeMicActive, self.isCallActive else { return }
+                guard !Task.isCancelled, let self,
+                      self.nativeMicActive,
+                      self.isCallActive,
+                      self.nativeMicStartGeneration == generation else { return }
                 let running = self.nativeMicEngine?.isRunning ?? false
                 if running && counter.value() > 0 {
                     self.nativeMicRetryCount = 0
+                } else if attachedIsolationUnit != nil {
+                    // AUSoundIsolation delivered 0 frames on this device/format -> clean fallback to Stage 2
+                    self.nativeMicIsolationStage = 2
+                    self.scheduleNativeMicRestart(delayNs: 140_000_000)
                 } else if self.nativeMicRetryCount < 2 {
                     self.nativeMicRetryCount += 1
                     self.scheduleNativeMicRestart(delayNs: 160_000_000)
@@ -1460,22 +1703,25 @@ final class DiscordVoiceModule: ObservableObject {
                 }
             }
         } catch {
-            inputNode.removeTap(onBus: 0)
-            if vpioEnabled {
-                try? inputNode.setVoiceProcessingEnabled(false)
-            }
+            tapTargetNode.removeTap(onBus: 0)
             if let obs = nativeMicConfigObserver {
                 NotificationCenter.default.removeObserver(obs)
                 nativeMicConfigObserver = nil
             }
             nativeMicEngine = nil
             nativeMicRXNode = nil
+            nativeMicSoundIsolationUnit = nil
+            nativeMicTapMixer = nil
             nativeMicVoiceProcessingActive = false
             isHostingUnifiedRXEngine = false
             nativeMicActive = false
             nativeMicPacketsSent = 0
             nativeMicInputLevelDB = -80.0
-            if nativeMicRetryCount < 2 && isCallActive {
+
+            if attachedIsolationUnit != nil && isCallActive {
+                nativeMicIsolationStage = 2
+                scheduleNativeMicRestart(delayNs: 140_000_000)
+            } else if nativeMicRetryCount < 2 && isCallActive {
                 nativeMicRetryCount += 1
                 scheduleNativeMicRestart(delayNs: 180_000_000)
             } else {
@@ -1505,17 +1751,16 @@ final class DiscordVoiceModule: ObservableObject {
     }
 
     private nonisolated static func installNativeMicTap(
-        on inputNode: AVAudioInputNode,
+        on node: AVAudioNode,
         bufferFrames: AVAudioFrameCount,
+        format: AVAudioFormat?,
         processor: NativeMicTapProcessor,
         counter: NativeMicChunkCounter,
         telemetryThrottle: MicTapThrottle,
         chunkCallback: (@Sendable (String, Double) -> Void)?,
         onTelemetry: @escaping @Sendable (Int, Float) -> Void
     ) {
-        // Pass format: nil so CoreAudio always uses the hardware inputNode format cleanly
-        // without throwing format-mismatch exceptions across Bluetooth/sample-rate transitions.
-        inputNode.installTap(onBus: 0, bufferSize: bufferFrames, format: nil) { buffer, _ in
+        node.installTap(onBus: 0, bufferSize: bufferFrames, format: format) { buffer, _ in
             guard let cb = chunkCallback else { return }
             let chunks = processor.processAndAccumulate(buffer: buffer)
             for item in chunks {
@@ -1538,18 +1783,36 @@ final class DiscordVoiceModule: ObservableObject {
     }
 
     private func teardownNativeMicEngineOnly(resumeStandaloneRX: Bool = true) {
+        nativeMicStartGeneration &+= 1
         nativeMicHealthTask?.cancel()
         nativeMicHealthTask = nil
         nativeMicRestartTask?.cancel()
         nativeMicRestartTask = nil
+
+        if let out = nativeMicCaptureOutput {
+            out.setSampleBufferDelegate(nil, queue: nil)
+            nativeMicCaptureOutput = nil
+        }
+        nativeMicCaptureDelegate = nil
+        if let cap = nativeMicCaptureSession {
+            nativeMicCaptureSession = nil
+            nativeMicCaptureQueue.async {
+                if cap.isRunning {
+                    cap.stopRunning()
+                }
+            }
+        }
+
         if let obs = nativeMicConfigObserver {
             NotificationCenter.default.removeObserver(obs)
             nativeMicConfigObserver = nil
         }
         if let engine = nativeMicEngine {
-            engine.inputNode.removeTap(onBus: 0)
-            // CRITICAL (iOS 18+ safety): Disable VoiceProcessingIO BEFORE stopping AVAudioEngine
-            // to prevent AURemoteIO teardown glitches / stuck audio HAL state.
+            if let tapMixer = nativeMicTapMixer {
+                tapMixer.removeTap(onBus: 0)
+            } else {
+                engine.inputNode.removeTap(onBus: 0)
+            }
             if nativeMicVoiceProcessingActive {
                 try? engine.inputNode.setVoiceProcessingEnabled(false)
             }
@@ -1557,6 +1820,8 @@ final class DiscordVoiceModule: ObservableObject {
             nativeMicEngine = nil
         }
         nativeMicRXNode = nil
+        nativeMicSoundIsolationUnit = nil
+        nativeMicTapMixer = nil
         nativeMicVoiceProcessingActive = false
         isHostingUnifiedRXEngine = false
         nativeMicActive = false
@@ -1579,8 +1844,9 @@ final class DiscordVoiceModule: ObservableObject {
 }
 
 /// Real-time safe, zero-heap-thrash voice conditioning & 24 kHz mono batching processor for iPhone's
-/// built-in microphone captured in AVAudioSession `.default` mode alongside 48 kHz Stereo Bluetooth A2DP.
-/// Accumulates 2048 samples (~85 ms @ 24 kHz -> ~11.7 IPC calls/sec) for ultra-low CPU & zero UI lag.
+/// built-in microphone captured alongside 48 kHz Stereo Bluetooth A2DP.
+/// v12.14: Unity 1.0x natural gain when Apple Voice Isolation (Control Center or AUSoundIsolation) is
+/// active — matches the exact clean level of the iPhone mic without headphones (no +5/+6 dB noise boost!).
 private final class NativeMicTapProcessor: @unchecked Sendable {
     struct EncodedChunk {
         let base64: String
@@ -1588,19 +1854,14 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         let peakDB: Float
     }
 
-    // High-pass / DC-blocker state: y[n] = x[n] - x[n-1] + 0.995 * y[n-1]
     private var dcPrevX: Float = 0.0
     private var dcPrevY: Float = 0.0
-
-    // 80 Hz 1st-order high-pass rumble filter state
     private var hpPrevX: Float = 0.0
     private var hpPrevY: Float = 0.0
 
-    // Gentle voice presence lift (~1.8 kHz high-shelf) 1-pole low-pass state
-    private var presenceLP: Float = 0.0
-
-    // v12.13 studio noise-floor expander (voice isolation): adaptive floor tracker + hysteresis gate
-    private let isolation: Bool
+    // Fallback noise-floor expander (ONLY used if neither Control Center nor AUSoundIsolation is active)
+    private let appleIsolationActive: Bool
+    private let fallbackExpander: Bool
     private var nfEnv: Float = 0.0
     private var nfFloor: Float = 0.003
     private var nfGain: Float = 1.0
@@ -1614,23 +1875,19 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     private var nfGainRel: Float = 0.00014
     private var nfHoldMax: Int = 8640
 
-    // 2:1 anti-alias pair state when hardware rate >= 40 kHz -> 24 kHz output
     private var decimatePending: Bool = false
     private var decimateCarry: Float = 0.0
-
-    // Sample-rate dependent filter coefficients (updated only when hardware SR changes)
     private var cachedSampleRate: Double = 0.0
     private var hpAlpha: Float = 0.989636
-    private var lpAlpha: Float = 0.210
 
-    // Reusable little-endian Int16 PCM accumulator (emits exactly targetChunkSamples per IPC call)
     private let targetChunkSamples: Int
     private var pcmBytes: [UInt8]
     private var accumulatedSamples: Int = 0
     private var accumulatedPeak: Float = 0.0
 
-    init(targetChunkSamples: Int = 2048, isolation: Bool = false) {
-        self.isolation = isolation
+    init(targetChunkSamples: Int = 2048, appleIsolationActive: Bool = false, fallbackExpander: Bool = false) {
+        self.appleIsolationActive = appleIsolationActive
+        self.fallbackExpander = fallbackExpander
         let cap = max(512, targetChunkSamples)
         self.targetChunkSamples = cap
         self.pcmBytes = [UInt8](repeating: 0, count: cap * 2)
@@ -1640,16 +1897,98 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         guard let floatData = buffer.floatChannelData else { return [] }
         let frameCount = Int(buffer.frameLength)
         guard frameCount > 0 else { return [] }
-
         let hwSr = buffer.format.sampleRate > 8_000.0 ? buffer.format.sampleRate : 48_000.0
+        let chCount = max(1, Int(buffer.format.channelCount))
+        let ch0 = floatData[0]
+        let ch1 = chCount > 1 ? floatData[1] : ch0
+        return processMonoFrames(frameCount: frameCount, hwSr: hwSr) { i in
+            chCount == 1 ? ch0[i] : (ch0[i] + ch1[i]) * 0.5
+        }
+    }
+
+    func processAndAccumulate(sampleBuffer: CMSampleBuffer) -> [EncodedChunk] {
+        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
+            return []
+        }
+        let asbd = asbdPtr.pointee
+        let frameCount = Int(CMSampleBufferGetNumSamples(sampleBuffer))
+        guard frameCount > 0 else { return [] }
+        let hwSr = asbd.mSampleRate > 8_000.0 ? asbd.mSampleRate : 48_000.0
+        let chCount = max(1, Int(asbd.mChannelsPerFrame))
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let bits = Int(asbd.mBitsPerChannel)
+
+        let maxBuffers = isNonInterleaved ? max(1, chCount) : 1
+        let ablPtr = AudioBufferList.allocate(maximumBuffers: maxBuffers)
+        defer { free(ablPtr.unsafeMutablePointer) }
+
+        var blockBuffer: CMBlockBuffer?
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr.unsafeMutablePointer,
+            bufferListSize: AudioBufferList.sizeInBytes(maximumBuffers: maxBuffers),
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr, ablPtr.count >= 1 else { return [] }
+
+        if isFloat && bits == 32 {
+            if isNonInterleaved {
+                guard let ch0 = ablPtr[0].mData?.assumingMemoryBound(to: Float.self) else { return [] }
+                let ch1 = (ablPtr.count > 1 ? ablPtr[1].mData?.assumingMemoryBound(to: Float.self) : nil) ?? ch0
+                let useTwo = (chCount > 1 && ablPtr.count > 1)
+                return processMonoFrames(frameCount: frameCount, hwSr: hwSr) { i in
+                    useTwo ? (ch0[i] + ch1[i]) * 0.5 : ch0[i]
+                }
+            } else {
+                guard let interleaved = ablPtr[0].mData?.assumingMemoryBound(to: Float.self) else { return [] }
+                return processMonoFrames(frameCount: frameCount, hwSr: hwSr) { i in
+                    if chCount == 1 { return interleaved[i] }
+                    let base = i * chCount
+                    return (interleaved[base] + interleaved[base + 1]) * 0.5
+                }
+            }
+        } else if !isFloat && bits == 16 {
+            let inv32768: Float = 1.0 / 32768.0
+            if isNonInterleaved {
+                guard let ch0 = ablPtr[0].mData?.assumingMemoryBound(to: Int16.self) else { return [] }
+                let ch1 = (ablPtr.count > 1 ? ablPtr[1].mData?.assumingMemoryBound(to: Int16.self) : nil) ?? ch0
+                let useTwo = (chCount > 1 && ablPtr.count > 1)
+                return processMonoFrames(frameCount: frameCount, hwSr: hwSr) { i in
+                    let s0 = Float(ch0[i]) * inv32768
+                    if !useTwo { return s0 }
+                    return (s0 + Float(ch1[i]) * inv32768) * 0.5
+                }
+            } else {
+                guard let interleaved = ablPtr[0].mData?.assumingMemoryBound(to: Int16.self) else { return [] }
+                return processMonoFrames(frameCount: frameCount, hwSr: hwSr) { i in
+                    if chCount == 1 { return Float(interleaved[i]) * inv32768 }
+                    let base = i * chCount
+                    return (Float(interleaved[base]) + Float(interleaved[base + 1])) * (0.5 * inv32768)
+                }
+            }
+        }
+        return []
+    }
+
+    @inline(__always)
+    private func processMonoFrames(
+        frameCount: Int,
+        hwSr: Double,
+        sampleAt: (Int) -> Float
+    ) -> [EncodedChunk] {
         let shouldDecimate2x = hwSr >= 40_000.0
         let outSr = shouldDecimate2x ? (hwSr * 0.5) : hwSr
 
         if abs(hwSr - cachedSampleRate) > 1.0 {
             cachedSampleRate = hwSr
             let srFloat = Float(hwSr)
-            hpAlpha = 1.0 / (1.0 + (2.0 * Float.pi * 80.0) / srFloat)
-            lpAlpha = 1.0 - expf((-2.0 * Float.pi * 1_800.0) / srFloat)
+            hpAlpha = 1.0 / (1.0 + (2.0 * Float.pi * 75.0) / srFloat)
             nfEnvAtk = 1.0 - expf(-1.0 / (0.003 * srFloat))
             nfEnvRel = 1.0 - expf(-1.0 / (0.050 * srFloat))
             nfFloorDown = 1.0 - expf(-1.0 / (0.060 * srFloat))
@@ -1663,25 +2002,16 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             accumulatedPeak = 0.0
         }
 
-        let chCount = max(1, Int(buffer.format.channelCount))
-        let ch0 = floatData[0]
-        let ch1 = chCount > 1 ? floatData[1] : ch0
-
         var dcX = dcPrevX
         var dcY = dcPrevY
         var hpX = hpPrevX
         var hpY = hpPrevY
-        var lp = presenceLP
         let hpA = hpAlpha
-        let lpA = lpAlpha
 
-        // Shakaz ARM64 raw capture baseline: clean +6.5 dB headroom lift with transparent ceiling
-        // (mirrors shakaz/discord_voice.node Patch #1 limiter bypass + Patch #5/#6 float32 boost)
-        // With voice isolation ON the room-noise amplification is removed: lower makeup gain + softer
-        // presence shelf (the old +6.2 dB / +1.8 kHz lift boosted hiss by ~8 dB).
-        let iso = isolation
-        let baseGain: Float = iso ? 1.75 : 2.05
-        let presenceBoost: Float = iso ? 0.10 : 0.26
+        // v12.14 NATURAL UNITY GAIN: matches the exact volume of iPhone's built-in mic without
+        // headphones (no artificial +5/+6 dB makeup gain or treble shelf boosting background hiss).
+        let baseGain: Float = (appleIsolationActive || fallbackExpander) ? 1.0 : 1.05
+        let useExpander = fallbackExpander && !appleIsolationActive
         var env = nfEnv
         var floorV = nfFloor
         var gGain = nfGain
@@ -1689,30 +2019,29 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         var hold = nfHoldSamples
         let envAtk = nfEnvAtk, envRel = nfEnvRel, floorDown = nfFloorDown, floorUp = nfFloorUp
         let gainAtk = nfGainAtk, gainRel = nfGainRel, holdMax = nfHoldMax
-        let limiterKnee: Float = 0.90
-        let limiterHeadroom: Float = 0.095 // Transparent high-headroom ceiling at 0.995 (less premature BT compression)
 
+        let limiterKnee: Float = 0.94
+        let limiterHeadroom: Float = 0.055
         var emitted: [EncodedChunk] = []
         let target = targetChunkSamples
 
         for i in 0..<frameCount {
-            let rawIn: Float = chCount == 1 ? ch0[i] : (ch0[i] + ch1[i]) * 0.5
+            let rawIn = sampleAt(i)
             let x: Float = rawIn.isFinite ? rawIn : 0.0
 
-            // 1. DC-blocker: y[n] = x[n] - x[n-1] + 0.995 * y[n-1]
+            // 1. DC-blocker
             let dcOut = x - dcX + 0.995 * dcY
             dcX = x
             dcY = dcOut
 
-            // 2. 80 Hz high-pass filter to clear handling/breath rumble
+            // 2. 75 Hz gentle rumble filter
             let hpOut = hpA * (hpY + dcOut - hpX)
             hpX = dcOut
             hpY = hpOut
 
-            // 2b. Studio noise-floor expander (only when Voice Isolation is on): tracks the room floor and
-            // smoothly closes (-15 dB) between words while speech passes at unity (zero artifacts >0 dBFS).
-            var gated = hpOut
-            if iso {
+            // 3. Fallback expander ONLY when Apple ML Voice Isolation isn't active
+            var signal = hpOut
+            if useExpander {
                 let a = abs(hpOut)
                 env += (a > env ? envAtk : envRel) * (a - env)
                 if env < floorV {
@@ -1720,31 +2049,27 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
                 } else {
                     floorV += floorUp * (env - floorV)
                 }
-                if floorV < 0.0004 { floorV = 0.0004 } else if floorV > 0.012 { floorV = 0.012 }
-                if env > floorV * 2.8 {
+                if floorV < 0.0004 { floorV = 0.0004 } else if floorV > 0.015 { floorV = 0.015 }
+                if env > floorV * 3.0 {
                     gOpen = true
                     hold = holdMax
-                } else if gOpen && env < floorV * 1.8 {
+                } else if gOpen && env < floorV * 1.9 {
                     if hold > 0 { hold -= 1 } else { gOpen = false }
                 }
-                let targetG: Float = gOpen ? 1.0 : 0.18
+                let targetG: Float = gOpen ? 1.0 : 0.08
                 gGain += (targetG > gGain ? gainAtk : gainRel) * (targetG - gGain)
-                gated = hpOut * gGain
+                signal = hpOut * gGain
             }
 
-            // 3. Clean voice presence lift (+1.8 dB clarity shelf above ~1.8 kHz)
-            lp += lpA * (gated - lp)
-            let present = gated + presenceBoost * (gated - lp)
-
-            // 4. 1.85x baseline boost + smooth soft-knee tanh peak limiter
-            let boosted = present * baseGain
-            let absVal = abs(boosted)
+            // 4. Unity natural level + transparent peak guard
+            let scaled = signal * baseGain
+            let absVal = abs(scaled)
             let limited: Float
             if absVal <= limiterKnee {
-                limited = boosted
+                limited = scaled
             } else {
                 let shaped = limiterKnee + limiterHeadroom * tanhf((absVal - limiterKnee) / limiterHeadroom)
-                limited = boosted >= 0.0 ? shaped : -shaped
+                limited = scaled >= 0.0 ? shaped : -shaped
             }
 
             let outSample: Float
@@ -1794,7 +2119,6 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         dcPrevY = dcY.isFinite ? dcY : 0.0
         hpPrevX = hpX.isFinite ? hpX : 0.0
         hpPrevY = hpY.isFinite ? hpY : 0.0
-        presenceLP = lp.isFinite ? lp : 0.0
         nfEnv = env.isFinite ? env : 0.0
         nfFloor = floorV.isFinite ? floorV : 0.003
         nfGain = gGain.isFinite ? gGain : 1.0
@@ -1802,6 +2126,44 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         nfHoldSamples = hold
 
         return emitted
+    }
+}
+
+private final class NativeCaptureMicDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let processor: NativeMicTapProcessor
+    private let counter: NativeMicChunkCounter
+    private let telemetryThrottle: MicTapThrottle
+    private let chunkCallback: (@Sendable (String, Double) -> Void)?
+    private let onTelemetry: @Sendable (Int, Float) -> Void
+
+    init(
+        processor: NativeMicTapProcessor,
+        counter: NativeMicChunkCounter,
+        telemetryThrottle: MicTapThrottle,
+        chunkCallback: (@Sendable (String, Double) -> Void)?,
+        onTelemetry: @escaping @Sendable (Int, Float) -> Void
+    ) {
+        self.processor = processor
+        self.counter = counter
+        self.telemetryThrottle = telemetryThrottle
+        self.chunkCallback = chunkCallback
+        self.onTelemetry = onTelemetry
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        guard let cb = chunkCallback else { return }
+        let chunks = processor.processAndAccumulate(sampleBuffer: sampleBuffer)
+        for item in chunks {
+            let count = counter.incrementAndGet()
+            cb(item.base64, item.sampleRate)
+            if telemetryThrottle.shouldEmit() {
+                onTelemetry(count, item.peakDB)
+            }
+        }
     }
 }
 
@@ -1843,5 +2205,4 @@ private final class MicTapThrottle: @unchecked Sendable {
         }
         return false
     }
-
 }

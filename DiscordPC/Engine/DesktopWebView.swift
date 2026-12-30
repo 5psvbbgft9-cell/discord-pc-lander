@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import ObjectiveC
 import SafariServices
 import SwiftUI
 import UIKit
@@ -532,15 +533,44 @@ private final class WeakScriptMessageReplyHandler: NSObject, WKScriptMessageHand
 
 // MARK: - DesktopContainerView
 
-/// WKWebView subclass that blocks iOS keyboard safeAreaInsets/contentInset injection so
-/// opening or closing the keyboard NEVER shifts or clips the bottom of the Discord PC viewport.
+private final class LanderNoAccessoryHelper: NSObject {
+    @objc var inputAccessoryView: UIView? { nil }
+}
+
+/// WKWebView subclass that blocks iOS keyboard safeAreaInsets/contentInset injection,
+/// removes WebKit's default < > ✓ inputAccessoryView bar, strips WebKit's internal keyboard
+/// scroll/zoom observers, and locks zoomScale == 1.0 so opening or closing the keyboard NEVER
+/// changes resolution, shifts, zooms, or clips the Discord PC viewport.
 final class LockedViewportWKWebView: WKWebView {
+    private var didDetachWebKitKeyboardObservers = false
+
     override var safeAreaInsets: UIEdgeInsets {
         .zero
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            stripInputAccessoryViewIfNeeded()
+            detachWebKitKeyboardObserversIfNeeded()
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        stripInputAccessoryViewIfNeeded()
+        detachWebKitKeyboardObserversIfNeeded()
+        if scrollView.contentInsetAdjustmentBehavior != .never {
+            scrollView.contentInsetAdjustmentBehavior = .never
+        }
+        if scrollView.automaticallyAdjustsScrollIndicatorInsets {
+            scrollView.automaticallyAdjustsScrollIndicatorInsets = false
+        }
+        if scrollView.minimumZoomScale != 1.0 { scrollView.minimumZoomScale = 1.0 }
+        if scrollView.maximumZoomScale != 1.0 { scrollView.maximumZoomScale = 1.0 }
+        if abs(scrollView.zoomScale - 1.0) > 0.001 {
+            scrollView.setZoomScale(1.0, animated: false)
+        }
         if !scrollView.isScrollEnabled {
             if scrollView.contentInset != .zero { scrollView.contentInset = .zero }
             if scrollView.scrollIndicatorInsets != .zero { scrollView.scrollIndicatorInsets = .zero }
@@ -549,6 +579,60 @@ final class LockedViewportWKWebView: WKWebView {
             if scrollView.contentOffset != .zero {
                 scrollView.setContentOffset(.zero, animated: false)
             }
+        }
+    }
+
+    private func stripInputAccessoryViewIfNeeded() {
+        guard let contentView = scrollView.subviews.first(where: {
+            NSStringFromClass(type(of: $0)).hasPrefix("WKContent")
+        }) else {
+            return
+        }
+        let currentName = NSStringFromClass(type(of: contentView))
+        let suffix = "_LanderNoInputBar"
+        if currentName.hasSuffix(suffix) {
+            return
+        }
+        let subclassName = currentName + suffix
+        let targetClass: AnyClass
+        if let existing = NSClassFromString(subclassName) {
+            targetClass = existing
+        } else {
+            guard let allocated = objc_allocateClassPair(type(of: contentView), subclassName, 0) else {
+                return
+            }
+            let getter = #selector(getter: LanderNoAccessoryHelper.inputAccessoryView)
+            if let method = class_getInstanceMethod(LanderNoAccessoryHelper.self, getter) {
+                let imp = method_getImplementation(method)
+                let types = method_getTypeEncoding(method)
+                class_addMethod(allocated, #selector(getter: UIResponder.inputAccessoryView), imp, types)
+            }
+            objc_registerClassPair(allocated)
+            targetClass = allocated
+        }
+        object_setClass(contentView, targetClass)
+    }
+
+    private func detachWebKitKeyboardObserversIfNeeded() {
+        guard !didDetachWebKitKeyboardObservers else { return }
+        guard let contentView = scrollView.subviews.first(where: {
+            NSStringFromClass(type(of: $0)).hasPrefix("WKContent")
+        }) else {
+            return
+        }
+        didDetachWebKitKeyboardObservers = true
+        let nc = NotificationCenter.default
+        let kbNames: [Notification.Name] = [
+            UIResponder.keyboardWillShowNotification,
+            UIResponder.keyboardDidShowNotification,
+            UIResponder.keyboardWillChangeFrameNotification,
+            UIResponder.keyboardDidChangeFrameNotification,
+            UIResponder.keyboardWillHideNotification,
+            UIResponder.keyboardDidHideNotification
+        ]
+        for name in kbNames {
+            nc.removeObserver(self, name: name, object: nil)
+            nc.removeObserver(contentView, name: name, object: nil)
         }
     }
 }
@@ -630,6 +714,13 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         // and NEVER shrinks or crops when the iOS keyboard opens.
         webView.translatesAutoresizingMaskIntoConstraints = true
         webView.autoresizingMask = []
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.automaticallyAdjustsScrollIndicatorInsets = false
+        webView.scrollView.bounces = false
+        webView.scrollView.bouncesZoom = false
+        webView.scrollView.minimumZoomScale = 1.0
+        webView.scrollView.maximumZoomScale = 1.0
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
         webView.scrollView.delegate = self
         addSubview(webView)
 
@@ -720,7 +811,6 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         if Self.keyboardWindowsHidden {
             Self.setSystemKeyboardWindowsHidden(false)
         }
-        lockScrollForKeyboard()
     }
 
     @objc private func handleKeyboardNotification(_ notification: Notification) {
@@ -730,20 +820,31 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             || kbName == UIResponder.keyboardDidShowNotification {
             keyboardPinReleaseWork?.cancel()
             keyboardPinActive = true
+            applyZeroScrollInsetsAndOffsetNow()
+            if kbName == UIResponder.keyboardDidShowNotification {
+                lockScrollForKeyboard()
+            }
         } else if kbName == UIResponder.keyboardWillHideNotification
                     || kbName == UIResponder.keyboardDidHideNotification {
             keyboardPinReleaseWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                self?.keyboardPinActive = false
+            keyboardPinActive = true
+            applyZeroScrollInsetsAndOffsetNow()
+            if kbName == UIResponder.keyboardDidHideNotification {
+                lockScrollForKeyboard()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.keyboardPinActive = false
+                    self.applyZeroScrollInsetsAndOffsetNow()
+                    if abs(self.bounds.width - self.lastAppliedSize.width) > 1.5
+                        || abs(self.bounds.height - self.lastAppliedSize.height) > 1.5 {
+                        self.applyLayoutAndZoom(force: false)
+                    }
+                }
+                keyboardPinReleaseWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
             }
-            keyboardPinReleaseWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
-        }
-        lockScrollForKeyboard()
-        if notification.name == UIResponder.keyboardWillShowNotification
-            || notification.name == UIResponder.keyboardDidShowNotification
-            || notification.name == UIScreen.capturedDidChangeNotification
-            || notification.name == .discordStreamModeDidChange {
+        } else if kbName == UIScreen.capturedDidChangeNotification
+                    || kbName == .discordStreamModeDidChange {
             applyKeyboardStealthState()
         }
     }
@@ -754,6 +855,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         if sv.scrollIndicatorInsets != .zero { sv.scrollIndicatorInsets = .zero }
         if sv.verticalScrollIndicatorInsets != .zero { sv.verticalScrollIndicatorInsets = .zero }
         if sv.horizontalScrollIndicatorInsets != .zero { sv.horizontalScrollIndicatorInsets = .zero }
+        if abs(sv.zoomScale - 1.0) > 0.001 {
+            sv.setZoomScale(1.0, animated: false)
+        }
         if !sv.isScrollEnabled && sv.contentOffset != .zero {
             sv.setContentOffset(.zero, animated: false)
         }
@@ -761,31 +865,19 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
     func lockScrollForKeyboard() {
         applyZeroScrollInsetsAndOffsetNow()
-
-        if !webView.scrollView.isScrollEnabled || lastAppliedZoom <= 1.001 {
-            for item in keyboardBurstWorkItems { item.cancel() }
-            keyboardBurstWorkItems.removeAll(keepingCapacity: true)
-
-            let delays: [Double] = [0.0, 0.05, 0.16, 0.32]
-            for delay in delays {
-                let item = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.applyZeroScrollInsetsAndOffsetNow()
-                    if delay >= 0.15 {
-                        self.webView.evaluateJavaScript(
-                            "if(window.__landerLockViewportScroll)window.__landerLockViewportScroll();",
-                            completionHandler: nil
-                        )
-                    }
-                }
-                keyboardBurstWorkItems.append(item)
-                if delay == 0.0 {
-                    DispatchQueue.main.async(execute: item)
-                } else {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
-                }
-            }
+        guard !webView.scrollView.isScrollEnabled || lastAppliedZoom <= 1.001 else { return }
+        for item in keyboardBurstWorkItems { item.cancel() }
+        keyboardBurstWorkItems.removeAll(keepingCapacity: true)
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.applyZeroScrollInsetsAndOffsetNow()
+            self.webView.evaluateJavaScript(
+                "if(window.__landerLockViewportScroll)window.__landerLockViewportScroll();",
+                completionHandler: nil
+            )
         }
+        keyboardBurstWorkItems.append(item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -955,7 +1047,11 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
     override func safeAreaInsetsDidChange() {
         super.safeAreaInsetsDidChange()
-        applyLayoutAndZoom(force: true)
+        if keyboardPinActive {
+            applyZeroScrollInsetsAndOffsetNow()
+            return
+        }
+        applyLayoutAndZoom(force: false)
     }
 
     private func currentIsLandscape() -> Bool {
@@ -1102,11 +1198,12 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         let viewHeight = bounds.height
         guard viewWidth > 50, viewHeight > 50 else { return }
 
-        // v12.13: while the keyboard is up/animating, ignore pure height dips of the container
-        // (same width, < 80pt shorter) so Discord never gets a bogus resize + no bottom line shows.
+        // v12.14: while the keyboard is up or animating, freeze the entire PC viewport whenever
+        // width matches the active orientation (any keyboard height dip, 44pt..300pt) so Discord
+        // NEVER changes resolution, drops pillarbox bars, shows a bottom strip, or lags.
         if keyboardPinActive, !force, lastAppliedSize.height > 50,
-           abs(viewWidth - lastAppliedSize.width) <= 1.5,
-           viewHeight < lastAppliedSize.height, lastAppliedSize.height - viewHeight < 80 {
+           abs(viewWidth - lastAppliedSize.width) <= 1.5 {
+            applyZeroScrollInsetsAndOffsetNow()
             return
         }
 
@@ -1368,7 +1465,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 struct DesktopWebView: UIViewRepresentable {
     static let sharedProcessPool = WKProcessPool()
 
-    @ObservedObject var controller: DesktopWebController
+    let controller: DesktopWebController
     let scaleMode: ScaleMode
     let customZoom: Double
     let customZoomHeight: Double
@@ -1717,8 +1814,6 @@ struct DesktopWebView: UIViewRepresentable {
         controller.containerView = uiView
         context.coordinator.mainWebView = uiView.webView
         context.coordinator.anchorView = uiView
-        DiscordClipsModule.shared.attachWebView(uiView.webView)
-        uiView.applyKeyboardStealthState()
     }
 
     static func dismantleUIView(_ uiView: DesktopContainerView, coordinator: Coordinator) {
