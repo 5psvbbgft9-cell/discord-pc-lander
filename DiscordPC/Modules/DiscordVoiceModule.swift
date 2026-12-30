@@ -1457,6 +1457,11 @@ final class DiscordVoiceModule: ObservableObject {
             appleIsolationActive: true,
             cleanCalibrationActive: true
         )
+        processor.updateGate(
+            manualActive: !syncedVadAuto,
+            thresholdDb: syncedVadThresholdDb
+        )
+        activeMicProcessor = processor
         let delegate = NativeCaptureMicDelegate(
             processor: processor,
             counter: counter,
@@ -1747,7 +1752,7 @@ final class DiscordVoiceModule: ObservableObject {
             } else if attachedIsolationUnit != nil {
                 nativeMicIsolationLabel = "Apple ML (AUSoundIsolation)"
             } else if isolationWanted {
-                nativeMicIsolationLabel = "Estudio 48 kHz · Krisp Web"
+                nativeMicIsolationLabel = "Estudio 48 kHz · Limpio"
             } else {
                 nativeMicIsolationLabel = "Raw 48 kHz Sin Filtro"
             }
@@ -1952,7 +1957,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     private var accumulatedSamples: Int = 0
     private var accumulatedPeak: Float = 0.0
 
-    // Pure full-bandwidth 48 kHz DC-blocker + gentle 60 Hz HPF (ZERO FFT distortion, ZERO treble loss!)
+    // Pure full-bandwidth 48 kHz DC-blocker + gentle 80 Hz HPF (ZERO FFT muffling, ZERO treble loss!)
     private var cachedSampleRate: Double = 0.0
     private var dcPrevX: Float = 0.0
     private var dcPrevY: Float = 0.0
@@ -1960,6 +1965,28 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     private var hpA1: Float = 0.0, hpA2: Float = 0.0
     private var hpX1: Float = 0.0, hpX2: Float = 0.0
     private var hpY1: Float = 0.0, hpY2: Float = 0.0
+
+    // v12.20 SINGLE CLEAN SOURCE-LEVEL ADAPTIVE / MANUAL NOISE GATE (runs BEFORE Discord Web!)
+    // Drops silence/fan cleanly to true 0.0 (-100 dB) so Discord's Input Sensitivity bar & green ring
+    // drop to ZERO when quiet, and opens in 2.5 ms to 100% flat 1.0x 48 kHz voice with 360 ms hangover!
+    private var blockSamples: Int = 480 // 10 ms @ 48 kHz
+    private var blockSqSum: Float = 0.0
+    private var blockCount: Int = 0
+    private var autoFloorDb: Float = -50.0
+    private var autoMinA: Float = 0.0
+    private var autoMinB: Float = 0.0
+    private var autoMinBlocks: Int = 0
+    private var autoWarmupBlocks: Int = 0
+    private var onsetStreak: Int = 0
+    private var gateOpen: Bool = false
+    private var gateHoldBlocks: Int = 0
+    private var gateGain: Float = 0.0
+    private var alphaAtk: Float = 0.0083
+    private var alphaRel: Float = 0.00046
+
+    private let gateLock = NSLock()
+    private var manualGateActive: Bool = false
+    private var manualGateThresholdDb: Float = -50.0
 
     private let signalLock = NSLock()
     private var sawNonZero: Bool = false
@@ -1981,11 +2008,17 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         return sawNonZero
     }
 
-    /// v12.19: Gate runs in a SINGLE place (DiscordNativeVoiceEngine + Discord Web Krisp AI) to eliminate
-    /// double/triple mid-word chopping. Kept as a no-op for caller compatibility.
     func updateGate(manualActive: Bool, thresholdDb: Float) {
-        _ = manualActive
-        _ = thresholdDb
+        gateLock.lock()
+        manualGateActive = manualActive
+        manualGateThresholdDb = max(-75.0, min(-8.0, thresholdDb))
+        gateLock.unlock()
+    }
+
+    private func readGate() -> (manualActive: Bool, thresholdDb: Float) {
+        gateLock.lock()
+        defer { gateLock.unlock() }
+        return (manualGateActive, manualGateThresholdDb)
     }
 
     private func markNonZeroSignal() {
@@ -2093,20 +2126,103 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     }
 
     @inline(__always)
+    private func updateGateBlock(blockRmsDb: Float, gateCfg: (manualActive: Bool, thresholdDb: Float)) {
+        if gateCfg.manualActive {
+            // 1:1 with Discord's manual Input Sensitivity slider white dot
+            let openDb = gateCfg.thresholdDb
+            let closeDb = openDb - 5.5
+            let holdMax = 35 // 350 ms natural word tail
+            if gateOpen {
+                if blockRmsDb >= closeDb {
+                    gateHoldBlocks = holdMax
+                } else if gateHoldBlocks > 0 {
+                    gateHoldBlocks -= 1
+                } else {
+                    gateOpen = false
+                }
+            } else if blockRmsDb >= openDb {
+                gateOpen = true
+                gateHoldBlocks = holdMax
+            }
+            return
+        }
+
+        if !cleanCalibrationActive && !appleIsolationActive {
+            gateOpen = true
+            return
+        }
+
+        // Unstickable Continuous Sliding-Window Floor Tracker (pure scalar dB — ZERO spectral muffling!)
+        if blockRmsDb < autoMinA { autoMinA = blockRmsDb }
+        if blockRmsDb < autoMinB { autoMinB = blockRmsDb }
+
+        if autoWarmupBlocks < 20 {
+            // First 200 ms: learn room/fan baseline immediately
+            autoWarmupBlocks += 1
+            if blockRmsDb < -20.0 {
+                let seed = max(-72.0 as Float, min(-22.0 as Float, blockRmsDb))
+                autoFloorDb = (autoWarmupBlocks == 1) ? seed : (autoFloorDb * 0.70 + seed * 0.30)
+            }
+        } else if !gateOpen && blockRmsDb < autoFloorDb {
+            autoFloorDb = autoFloorDb * 0.85 + blockRmsDb * 0.15
+        }
+
+        autoMinBlocks += 1
+        if autoMinBlocks >= 50 {
+            // Every 500 ms: update floor EVEN while open so a steady fan can NEVER lock the gate open!
+            autoMinBlocks = 0
+            let minRef = min(autoMinA, autoMinB)
+            if minRef < -16.0 {
+                let clampedMin = max(-72.0 as Float, min(-22.0 as Float, minRef))
+                autoFloorDb = autoFloorDb * 0.35 + clampedMin * 0.65
+            }
+            autoMinA = autoMinB
+            autoMinB = 0.0
+        }
+
+        let marginDb: Float = appleIsolationActive ? 7.5 : 9.5
+        let openDb = max(-54.0 as Float, min(-16.0 as Float, autoFloorDb + marginDb))
+        let closeDb = openDb - 5.0
+        let holdMax = 36 // 360 ms smooth word-tail hangover
+
+        if gateOpen {
+            if blockRmsDb >= closeDb {
+                gateHoldBlocks = holdMax
+            } else if gateHoldBlocks > 0 {
+                gateHoldBlocks -= 1
+            } else {
+                gateOpen = false
+                onsetStreak = 0
+            }
+        } else if blockRmsDb >= (openDb + 3.0) {
+            // Strong voice -> open immediately (10 ms) so initial consonants are NEVER clipped
+            gateOpen = true
+            gateHoldBlocks = holdMax
+            onsetStreak = 2
+        } else if blockRmsDb >= openDb {
+            onsetStreak = min(4, onsetStreak + 1)
+            if onsetStreak >= 2 {
+                gateOpen = true
+                gateHoldBlocks = holdMax
+            }
+        } else {
+            onsetStreak = 0
+        }
+    }
+
+    @inline(__always)
     private func processMonoFrames(
         frameCount: Int,
         hwSr: Double,
         sampleAt: (Int) -> Float
     ) -> [EncodedChunk] {
-        // v12.19 PURE SAFARI-GRADE 48 kHz CAPTURE:
-        // Zero homemade FFT muffling, zero duplicate gates, clean fixed linear preamp (+10.1 dB on raw
-        // .bottom mic -> brings voice directly into Safari's -14..-8 dB sweet spot for Discord Web Krisp AI!).
         let outSr = hwSr
 
         if abs(hwSr - cachedSampleRate) > 1.0 {
             cachedSampleRate = hwSr
             let srFloat = Float(hwSr)
-            let fc: Float = 60.0
+            // Gentle 80 Hz 2nd-order Butterworth HPF cuts sub-bass fan thump while keeping 100% of 100 Hz..20 kHz voice!
+            let fc: Float = 80.0
             let w0 = 2.0 * Float.pi * fc / srFloat
             let cw = cosf(w0)
             let sw = sinf(w0)
@@ -2118,6 +2234,11 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             hpA1 = (-2.0 * cw) / a0
             hpA2 = (1.0 - alpha) / a0
             hpX1 = 0.0; hpX2 = 0.0; hpY1 = 0.0; hpY2 = 0.0
+            blockSamples = max(160, Int((hwSr * 0.010).rounded()))
+            blockSqSum = 0.0
+            blockCount = 0
+            alphaAtk = 1.0 - expf(-1.0 / (0.0025 * srFloat))
+            alphaRel = 1.0 - expf(-1.0 / (0.045 * srFloat))
             accumulatedSamples = 0
             accumulatedPeak = 0.0
         }
@@ -2127,10 +2248,19 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         var x1 = hpX1, x2 = hpX2, y1 = hpY1, y2 = hpY2
         let b0 = hpB0, b1 = hpB1, b2 = hpB2, a1 = hpA1, a2 = hpA2
 
-        // Fixed transparent preamp (NEVER dynamic AGC pumping room noise in pauses!)
-        let preampGain: Float = appleIsolationActive ? 1.6 : 3.2
-        let limiterKnee: Float = 0.88
-        let limiterHeadroom: Float = 0.10
+        // Modest clean fixed preamp (+4.3 dB on raw .bottom mic -> clear voice without inflating room floor!)
+        let preampGain: Float = appleIsolationActive ? 1.25 : 1.65
+        let gateCfg = readGate()
+        let atk = alphaAtk
+        let rel = alphaRel
+        let bTarget = blockSamples
+        let invBlock = 1.0 / Float(bTarget)
+        var bSq = blockSqSum
+        var bCnt = blockCount
+        var gGain = gateGain
+
+        let limiterKnee: Float = 0.90
+        let limiterHeadroom: Float = 0.085
 
         var emitted: [EncodedChunk] = []
         let target = targetChunkSamples
@@ -2143,7 +2273,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
                 batchNonZero = true
             }
 
-            // 1. DC-blocker + gentle 60 Hz Butterworth HPF (100% of 80 Hz..20 kHz voice untouched!)
+            // 1. DC-blocker + gentle 80 Hz HPF (100% flat 100 Hz..20 kHz!)
             let dcOut = x - dcX + 0.996 * dcY
             dcX = x
             dcY = dcOut
@@ -2155,14 +2285,32 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             // 2. Clean fixed linear preamp
             let gained = hpOut * preampGain
 
-            // 3. Transparent soft peak guard (only engages above 0.88 -> max 0.98)
-            let absVal = abs(gained)
+            // 3. 10 ms RMS block tracker -> single adaptive/manual gate (outputs pure 0.0 in silence!)
+            bSq += gained * gained
+            bCnt += 1
+            if bCnt >= bTarget {
+                let meanSq = bSq * invBlock
+                let rmsDb: Float = meanSq > 1e-9 ? max(-90.0, 10.0 * log10f(meanSq)) : -90.0
+                updateGateBlock(blockRmsDb: rmsDb, gateCfg: gateCfg)
+                bSq = 0.0
+                bCnt = 0
+            }
+
+            let tgtG: Float = gateOpen ? 1.0 : 0.0
+            gGain += (tgtG - gGain) * (gateOpen ? atk : rel)
+            if !gateOpen && gGain < 0.0005 {
+                gGain = 0.0
+            }
+            let gated = gained * gGain
+
+            // 4. Transparent peak safety guard (only engages above 0.90 -> max 0.985)
+            let absVal = abs(gated)
             let limited: Float
             if absVal <= limiterKnee {
-                limited = gained
+                limited = gated
             } else {
                 let shaped = limiterKnee + limiterHeadroom * tanhf((absVal - limiterKnee) / limiterHeadroom)
-                limited = gained >= 0.0 ? shaped : -shaped
+                limited = gated >= 0.0 ? shaped : -shaped
             }
 
             let clamped = max(-1.0 as Float, min(1.0 as Float, limited))
@@ -2196,6 +2344,9 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         if batchNonZero {
             markNonZeroSignal()
         }
+        blockSqSum = (bSq.isFinite && bSq >= 0.0) ? bSq : 0.0
+        blockCount = bCnt
+        gateGain = gGain.isFinite ? gGain : 0.0
         dcPrevX = dcX.isFinite ? dcX : 0.0
         dcPrevY = dcY.isFinite ? dcY : 0.0
         hpX1 = x1.isFinite ? x1 : 0.0

@@ -1056,8 +1056,9 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         // +14..+22 dB hotter on room noise!). Calibrating `vadLevelDb = rmsDb - 5.0` matches Discord's
         // -100..0 dB Input Sensitivity slider 1:1 so background noise NEVER opens the gate!
         let vad = readVadState()
-        // v12.19: Single, smooth, zero-chop gate (no duplicate upstream gates!).
-        let vadLevelDb: Float = max(-80.0, rmsDb - 1.5)
+        // v12.20: Calibrated RMS VAD — cleanly follows NativeMicTapProcessor's true 0.0 silence (drops floor to -76 dB
+        // so already-gated BT speech NEVER gets double-chopped!) while still tracking room floor on non-BT calls.
+        let vadLevelDb: Float = max(-80.0, rmsDb - 1.0)
         let isActiveSpeech: Bool
         let hangFrames: Int
         if vad.mp3Playing {
@@ -1066,30 +1067,24 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             hangFrames = 30
             isActiveSpeech = lastSpeakingState ? (peakDb > closeDb) : (peakDb > openDb)
         } else if !vad.vadAuto {
-            let openDb = max(-72.0, min(-5.0, vad.vadThresholdDb))
-            let closeDb = openDb - 6.0
-            hangFrames = 18
+            let openDb = max(-72.0, min(-8.0, vad.vadThresholdDb))
+            let closeDb = openDb - 6.5
+            hangFrames = 20
             isActiveSpeech = lastSpeakingState ? (vadLevelDb > closeDb) : (vadLevelDb > openDb)
         } else {
-            // v12.18 UNSTICKABLE CONTINUOUS-FLOOR AUTO-VAD:
-            // 1) Fast 240 ms startup room-floor calibration so a running fan on reconnect NEVER locks TX open!
-            // 2) Continuously updates floor every 0.70 s (35 frames) EVEN while speaking=true so steady fan
-            //    noise ALWAYS gets tracked and gated out cleanly!
-            // 3) Requires 2 consecutive frames (40 ms) above threshold to open (ignores stray taps/clicks).
-            if vadLevelDb > -79.5 {
-                if vadLevelDb < autoVadMinA { autoVadMinA = vadLevelDb }
-                if vadLevelDb < autoVadMinB { autoVadMinB = vadLevelDb }
-                if autoVadWarmupFrames < 12 {
-                    autoVadWarmupFrames += 1
-                    if vadLevelDb < -18.0 {
-                        let clampedSeed = max(-76.0 as Float, min(-24.0 as Float, vadLevelDb))
-                        autoVadFloorDb = (autoVadWarmupFrames == 1)
-                            ? clampedSeed
-                            : (autoVadFloorDb * 0.65 + clampedSeed * 0.35)
-                    }
-                } else if !lastSpeakingState && vadLevelDb < autoVadFloorDb {
-                    autoVadFloorDb = autoVadFloorDb * 0.80 + vadLevelDb * 0.20
+            let clampedSampleDb = max(-76.0 as Float, vadLevelDb)
+            if clampedSampleDb < autoVadMinA { autoVadMinA = clampedSampleDb }
+            if clampedSampleDb < autoVadMinB { autoVadMinB = clampedSampleDb }
+            if autoVadWarmupFrames < 12 {
+                autoVadWarmupFrames += 1
+                if clampedSampleDb < -18.0 {
+                    let clampedSeed = max(-76.0 as Float, min(-24.0 as Float, clampedSampleDb))
+                    autoVadFloorDb = (autoVadWarmupFrames == 1)
+                        ? clampedSeed
+                        : (autoVadFloorDb * 0.65 + clampedSeed * 0.35)
                 }
+            } else if !lastSpeakingState && clampedSampleDb < autoVadFloorDb {
+                autoVadFloorDb = autoVadFloorDb * 0.80 + clampedSampleDb * 0.20
             }
             autoVadMinFrames += 1
             if autoVadMinFrames >= 35 {
@@ -1102,9 +1097,9 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 autoVadMinA = autoVadMinB
                 autoVadMinB = 0.0
             }
-            let openDb = max(-56.0 as Float, min(-16.0 as Float, autoVadFloorDb + 10.5))
-            let closeDb = openDb - 6.0
-            hangFrames = 18
+            let openDb = max(-58.0 as Float, min(-16.0 as Float, autoVadFloorDb + 10.0))
+            let closeDb = openDb - 6.5
+            hangFrames = 20
             if lastSpeakingState {
                 isActiveSpeech = (vadLevelDb > closeDb)
                 if !isActiveSpeech { autoVadSpeechStreak = 0 }
