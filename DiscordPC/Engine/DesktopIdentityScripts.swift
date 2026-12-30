@@ -3683,23 +3683,60 @@ enum DesktopIdentityScripts {
                         });
                     }
 
-                    function fallbackAndClose(reason) {
+                    function reidentifyAndClose(code, reason) {
+                        if (self.readyState >= 2) return;
+                        var nowMs = Date.now();
+                        if (!window.__landerVoiceReidentifyAt || (nowMs - window.__landerVoiceReidentifyAt) > 12000) {
+                            window.__landerVoiceReidentifyCount = 0;
+                            window.__landerVoiceReidentifyAt = nowMs;
+                        }
+                        window.__landerVoiceReidentifyCount = (window.__landerVoiceReidentifyCount || 0) + 1;
+                        if (window.__landerVoiceReidentifyCount > 3) {
+                            fallbackAndClose("reid_limit");
+                            return;
+                        }
+                        var wasActive = (activeProxy === self);
+                        closedByUser = true;
+                        self.readyState = 2;
                         clearTimers();
-                        clearVirtualVoiceState();
-                        stopFallbackNativeTxTap();
+                        var cNum = Number(code || 4006);
+                        if (wasActive) {
+                            clearVirtualVoiceState();
+                            stopFallbackNativeTxTap();
+                            // Keep __landerNativeVoiceFallback = false so Discord Web immediately reconnects on SHAKAZ UDP!
+                            window.__landerNativeVoiceStats = Object.assign({}, window.__landerNativeVoiceStats, {
+                                ready: false, active: false, fallbackReason: ""
+                            });
+                            var h = getHandler();
+                            if (h) {
+                                try { h.postMessage({ op: "nativeStop", code: 1000, reason: "" }).catch(function () {}); } catch (_) {}
+                            }
+                            activeProxy = null;
+                        }
+                        self.readyState = 3;
+                        emit("close", new CloseEvent("close", { code: cNum, reason: String(reason || ""), wasClean: false }));
+                    }
+
+                    function fallbackAndClose(reason) {
+                        var wasActive = (activeProxy === self);
+                        clearTimers();
                         var rStr = String(reason || "fallback");
-                        window.__landerNativeVoiceFallback = true;
-                        window.__landerNativeVoiceFallbackAt = Date.now();
-                        window.__landerNativeVoiceStats = Object.assign({}, window.__landerNativeVoiceStats, {
-                            ready: false, active: false, fallbackReason: rStr
-                        });
-                        var h = getHandler();
-                        if (h) { try { h.postMessage({ op: "nativeStop", code: 4000, reason: rStr }).catch(function () {}); } catch (_) {} }
+                        if (wasActive) {
+                            clearVirtualVoiceState();
+                            stopFallbackNativeTxTap();
+                            window.__landerNativeVoiceFallback = true;
+                            window.__landerNativeVoiceFallbackAt = Date.now();
+                            window.__landerNativeVoiceStats = Object.assign({}, window.__landerNativeVoiceStats, {
+                                ready: false, active: false, fallbackReason: rStr
+                            });
+                            var h = getHandler();
+                            if (h) { try { h.postMessage({ op: "nativeStop", code: 4000, reason: rStr }).catch(function () {}); } catch (_) {} }
+                            activeProxy = null;
+                        }
                         if (self.readyState < 3) {
                             self.readyState = 3;
                             emit("close", new CloseEvent("close", { code: 4000, reason: rStr, wasClean: false }));
                         }
-                        if (activeProxy === self) activeProxy = null;
                     }
 
                     function schedulePolling(intervalMs) {
@@ -3740,8 +3777,18 @@ enum DesktopIdentityScripts {
                                             fallbackAndClose(ev.reason || "native_err");
                                             return;
                                         }
+                                        if (ev.type === "reconnect") {
+                                            reidentifyAndClose(ev.code || 4006, ev.reason || "native_reconnect");
+                                            return;
+                                        }
+                                        if (ev.type === "status" && ev.state === "stopped" && nativeConnected) {
+                                            reidentifyAndClose(4006, "native_stopped");
+                                            return;
+                                        }
                                         if (ev.type === "status" && ev.state === "connected") {
                                             nativeConnected = true;
+                                            self.__landerNativeConnected = true;
+                                            window.__landerVoiceReidentifyCount = 0;
                                             if (typeof ev.mediaSessionId === "string" && ev.mediaSessionId) {
                                                 nativeMediaSessionId = ev.mediaSessionId;
                                             }
@@ -3844,6 +3891,11 @@ enum DesktopIdentityScripts {
                             var tVal = (msg.d && typeof msg.d === "object" && msg.d.t !== undefined) ? msg.d.t : msg.d;
                             var nonce = tVal || Date.now();
                             deliverJSON({ op: 6, d: isV8Obj ? { t: nonce } : nonce });
+                        } else if (msg.op === 7) {
+                            // v12.21: Handle Discord Voice Gateway Resume cleanly -> close with 4006 (NO fallback)
+                            // so Discord Web immediately sends fresh op:0 Identify -> reconnects on SHAKAZ UDP in <250ms!
+                            sendNativeTrace("ws_resume_reid", "Resume op:7 -> re-identificando SHAKAZ UDP", false);
+                            reidentifyAndClose(4006, "resume_reidentify");
                         } else if (msg.op === 16) {
                             deliverJSON({ op: 16, d: { voice: "0.9.56", rtc_worker: "0.5.41" } });
                         }
@@ -3851,36 +3903,46 @@ enum DesktopIdentityScripts {
 
                     self.close = function (code, reason) {
                         if (self.readyState >= 2) return;
+                        var wasActive = (activeProxy === self);
                         closedByUser = true;
                         self.readyState = 2;
                         clearTimers();
-                        clearVirtualVoiceState();
-                        stopFallbackNativeTxTap();
                         var cNum = Number(code || 1000);
-                        // If Discord Web closed with an internal client error code (4800..4899), allow clean WebKit fallback
-                        if (cNum >= 4800 && cNum <= 4899) {
-                            window.__landerNativeVoiceFallback = true;
-                            window.__landerNativeVoiceFallbackAt = Date.now();
-                        }
-                        var errInfo = (cNum >= 4000) ? ("ws_close_" + cNum + (window.__landerLastSRDError ? ("_" + window.__landerLastSRDError) : "")) : "";
-                        window.__landerNativeVoiceStats = Object.assign({}, window.__landerNativeVoiceStats, {
-                            ready: false, active: false, fallbackReason: errInfo
-                        });
-                        var h = getHandler();
-                        if (h) {
-                            try {
-                                h.postMessage({ op: "nativeStop", code: cNum, reason: errInfo }).catch(function () {});
-                            } catch (_) {}
+                        if (wasActive) {
+                            clearVirtualVoiceState();
+                            stopFallbackNativeTxTap();
+                            // Only internal Discord client errors (4800..4899) allow temporary WebKit fallback.
+                            // Recoverable Voice Gateway codes (4006/4009/4014/4015) MUST NOT poison SHAKAZ UDP!
+                            if (cNum >= 4800 && cNum <= 4899) {
+                                window.__landerNativeVoiceFallback = true;
+                                window.__landerNativeVoiceFallbackAt = Date.now();
+                            }
+                            var isRecoverable = (cNum === 1000 || cNum === 1001 || cNum === 4006 || cNum === 4009 || cNum === 4014 || cNum === 4015);
+                            var errInfo = (!isRecoverable && cNum >= 4000)
+                                ? ("ws_close_" + cNum + (window.__landerLastSRDError ? ("_" + window.__landerLastSRDError) : ""))
+                                : "";
+                            window.__landerNativeVoiceStats = Object.assign({}, window.__landerNativeVoiceStats, {
+                                ready: false, active: false, fallbackReason: errInfo
+                            });
+                            var h = getHandler();
+                            if (h) {
+                                try {
+                                    h.postMessage({ op: "nativeStop", code: isRecoverable ? 1000 : cNum, reason: errInfo }).catch(function () {});
+                                } catch (_) {}
+                            }
+                            activeProxy = null;
                         }
                         self.readyState = 3;
-                        if (activeProxy === self) activeProxy = null;
                         emit("close", new CloseEvent("close", { code: cNum, reason: reason || "", wasClean: cNum === 1000 }));
                     };
 
-                    if (activeProxy && activeProxy.readyState < 3) {
-                        try { activeProxy.close(1000, "replaced"); } catch (_) {}
-                    }
+                    // v12.21: Swap activeProxy FIRST so closing prevProxy sees wasActive === false
+                    // and NEVER races an async nativeStop against the new proxy's nativeStart!
+                    var prevProxy = activeProxy;
                     activeProxy = self;
+                    if (prevProxy && prevProxy.readyState < 3) {
+                        try { prevProxy.close(1000, "replaced"); } catch (_) {}
+                    }
                     window.__landerActiveVoiceProxy = self;
                     window.__landerNativeOp4Delivered = false;
                     window.__landerVirtualVoicePC = null;
@@ -3905,7 +3967,17 @@ enum DesktopIdentityScripts {
                         window.__landerNativeVoiceFallbackAt = 0;
                     }
                     if (isVoiceMedia) {
-                        var hasLiveVoiceProxy = Boolean(activeProxy && activeProxy.readyState === 1);
+                        // v12.21: Only skip interception for a secondary Go Live stream WS when the primary
+                        // SHAKAZ UDP voice session is genuinely CONNECTED & READY. Any zombie/reconnecting
+                        // proxy is immediately replaced by a fresh SHAKAZ UDP proxy (never drops to WebKit!).
+                        var hasLiveVoiceProxy = Boolean(
+                            activeProxy &&
+                            activeProxy.readyState === 1 &&
+                            activeProxy.__landerNativeConnected === true &&
+                            window.__landerNativeVoiceStats &&
+                            window.__landerNativeVoiceStats.ready === true &&
+                            window.__landerNativeVoiceStats.active === true
+                        );
                         var hasHandlerNow = Boolean(getHandler());
                         if (!hasLiveVoiceProxy && hasHandlerNow && window.__landerNativeVoiceFallback !== true) {
                             sendNativeTrace("ws_intercept", "Interceptando " + u.replace(/^wss:\/\//i, "").split("/")[0], false);
@@ -4360,7 +4432,7 @@ enum DesktopIdentityScripts {
                     }
                     const buf = ctx.createBuffer(1, count, sr);
                     const fresh = { ctx, count, sr, buf, busyUntil: 0 };
-                    if (nativeMicBufferPool.length < 6) {
+                    if (nativeMicBufferPool.length < 14) {
                         nativeMicBufferPool.push(fresh);
                     } else {
                         let oldestIdx = 0;
@@ -4377,6 +4449,11 @@ enum DesktopIdentityScripts {
                 window.__landerPushNativeMicPCM = function (b64, srcSampleRate) {
                     if (!nativeMicRunning || !b64) return;
                     if (window.__landerHookMicHardMuted) return;
+                    if (nativeMicVolGain && (window.__landerHookActive || (window.BienNodes && window.BienNodes.dest))) {
+                        if (Math.abs(nativeMicVolGain.gain.value - 1.0) > 0.01) {
+                            window.__landerSyncNativeMicUnity();
+                        }
+                    }
                     nativeMicPacketCount++;
                     const activeCtx = (nativeMicBusHolder && nativeMicBusHolder.ctx && nativeMicBusHolder.ctx.state !== "closed")
                         ? nativeMicBusHolder.ctx
@@ -4414,10 +4491,11 @@ enum DesktopIdentityScripts {
                         src.buffer = buf;
                         src.connect(nativeMicBusHolder.bus);
 
-                        if (!Number.isFinite(nativeMicNextPlayTime) || nativeMicNextPlayTime < now + 0.004) {
-                            nativeMicNextPlayTime = now + 0.048;
-                        } else if (nativeMicNextPlayTime > now + 0.220) {
-                            nativeMicNextPlayTime = now + 0.065;
+                        // v12.21: Smooth 64ms jitter cushion prevents underrun gaps / robotic chopping on WKWebView stalls
+                        if (!Number.isFinite(nativeMicNextPlayTime) || nativeMicNextPlayTime < now + 0.005) {
+                            nativeMicNextPlayTime = now + 0.064;
+                        } else if (nativeMicNextPlayTime > now + 0.280) {
+                            nativeMicNextPlayTime = now + 0.080;
                         }
                         const startAt = nativeMicNextPlayTime;
                         nativeMicNextPlayTime = startAt + buf.duration;
@@ -4432,6 +4510,17 @@ enum DesktopIdentityScripts {
                         src.start(startAt);
                         nativeMicScheduledCount++;
                     } catch (_) {}
+                };
+
+                // v12.21: Zero-drop FIFO batch consumer — plays every queued 21 ms chunk back-to-back seamlessly
+                window.__landerPushNativeMicBatch = function (items) {
+                    if (!Array.isArray(items) || !items.length) return;
+                    for (let i = 0; i < items.length; i++) {
+                        const it = items[i];
+                        if (it && it.b) {
+                            window.__landerPushNativeMicPCM(it.b, it.s);
+                        }
+                    }
                 };
 
                 window.__landerGetMicDiagnostics = function () {

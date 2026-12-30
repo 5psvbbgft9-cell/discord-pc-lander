@@ -1389,13 +1389,13 @@ final class DiscordVoiceModule: ObservableObject {
         // Stage 1: Apple built-in Neural Engine AUSoundIsolation (kAudioUnitSubType_AUSoundIsolation / 'vois')
         //          inserted ONLY on the mic input branch inside AVAudioEngine (never touches A2DP output!).
         // Stage 2: Clean unity-gain RemoteIO fallback (never silent, never boosts background noise by +6 dB).
-        // v12.18 NATURAL 48 kHz STUDIO VOICE + ZERO FORCED VPIO/AGC FAN-PUMPING:
-        // Only engage Apple VPIO if the user explicitly enabled iOS Control Center "Aislamiento de voz"
-        // for this app (and ALWAYS with AGC OFF so Apple NEVER boosts fan noise by +25 dB!).
-        // Under Control Center "Estándar" (default), capture pure full-band 48 kHz RemoteIO directly
-        // into our clean 48 kHz 1024-pt spectral fan suppressor + true -140 dB digital silence gate.
-        let ccVoiceIsolationOn = (AVCaptureDevice.activeMicrophoneMode == .voiceIsolation)
-        let useAppleVPIO = wantIsolation && ccVoiceIsolationOn && (nativeMicIsolationStage == 0)
+        // v12.21 APPLE HARDWARE VOICEPROCESSINGIO (AGC OFF + DUCKING MIN + .BOTTOM OMNI MIC + A2DP):
+        // Engage Apple's hardware VoiceProcessingIO Noise Suppression + AEC ALWAYS when voice isolation
+        // is enabled (default ON), with isVoiceProcessingAGCEnabled = false (ZERO +25 dB fan pumping!),
+        // duckingLevel = .min (ZERO call volume ducking!), and .bottom omnidirectional mic (ZERO muffling!),
+        // while keeping AVAudioSession in .default + [.allowBluetoothA2DP, .mixWithOthers] (NO HFP downgrade!).
+        // If VPIO ever fails or triggers HFP on any headset, nativeMicHealthTask falls back to Stage 2 cleanly.
+        let useAppleVPIO = wantIsolation && (nativeMicIsolationStage == 0)
         beginDirectUnifiedAudioEngine(
             btPresentNow: btPresentNow,
             generation: generation,
@@ -1686,14 +1686,16 @@ final class DiscordVoiceModule: ObservableObject {
             tapFormat = nil
         }
 
-        let bufferFrames: AVAudioFrameCount = 1024
+        // v12.21: Keep ~21 ms chunk cadence whether Apple VPIO runs at 48 kHz (1024) or 24 kHz (512).
+        let chunkSamples = hwFormat.sampleRate >= 40_000 ? 1024 : 512
+        let bufferFrames = AVAudioFrameCount(chunkSamples)
         let chunkCallback = onNativeMicPCMChunk
         let counter = NativeMicChunkCounter()
         let telemetryThrottle = MicTapThrottle(minInterval: 0.35)
         let isolationWanted = prefs.btVoiceIsolationEnabled
         let appleIsoActive = vpioEnabled || (attachedIsolationUnit != nil)
         let processor = NativeMicTapProcessor(
-            targetChunkSamples: 1024,
+            targetChunkSamples: chunkSamples,
             appleIsolationActive: appleIsoActive,
             cleanCalibrationActive: isolationWanted && !appleIsoActive
         )
@@ -1748,7 +1750,7 @@ final class DiscordVoiceModule: ObservableObject {
             nativeMicInputLevelDB = -80.0
             if vpioEnabled {
                 let ccActive = (AVCaptureDevice.activeMicrophoneMode == .voiceIsolation)
-                nativeMicIsolationLabel = ccActive ? "Apple Aislamiento Neural 48 kHz" : "Apple VPIO 48 kHz"
+                nativeMicIsolationLabel = ccActive ? "Apple Aislamiento Neural" : "Apple VPIO Sin AGC"
             } else if attachedIsolationUnit != nil {
                 nativeMicIsolationLabel = "Apple ML (AUSoundIsolation)"
             } else if isolationWanted {
@@ -1761,7 +1763,7 @@ final class DiscordVoiceModule: ObservableObject {
 
             nativeMicHealthTask?.cancel()
             nativeMicHealthTask = Task { @MainActor [weak self] in
-                let waitNs: UInt64 = vpioEnabled ? 650_000_000 : 1_400_000_000
+                let waitNs: UInt64 = vpioEnabled ? 850_000_000 : 1_400_000_000
                 try? await Task.sleep(nanoseconds: waitNs)
                 guard !Task.isCancelled, let self,
                       self.nativeMicActive,
@@ -1771,17 +1773,19 @@ final class DiscordVoiceModule: ObservableObject {
                 let gotSignal = processor.hasSeenNonZeroSignal()
                 let activeSession = AVAudioSession.sharedInstance()
                 let stuckHFP = self.isStuckOnHFP(session: activeSession)
-                let stereoOK = !btPresentNow || (activeSession.outputNumberOfChannels >= 2 && !stuckHFP)
+                // v12.21: Verify actual Bluetooth port stayed A2DP (!stuckHFP) rather than outputNumberOfChannels,
+                // because iOS VoiceProcessingIO can report 1 internal channel while keeping Bluetooth on A2DP!
+                let btRouteOK = !btPresentNow || !stuckHFP
 
-                if vpioEnabled && (!running || counter.value() == 0 || !gotSignal || !stereoOK) {
-                    // VPIO degraded BT A2DP stereo or delivered silence on this headset/iOS -> fall back cleanly to Stage 2
+                if vpioEnabled && (!running || counter.value() == 0 || !gotSignal || !btRouteOK) {
+                    // VPIO fell back to HFP or delivered silence on this headset/iOS -> fall back cleanly to Stage 2
                     self.nativeMicIsolationStage = 2
                     self.scheduleNativeMicRestart(delayNs: 100_000_000)
                 } else if running && counter.value() > 0 && (attachedIsolationUnit == nil || gotSignal) {
                     self.nativeMicRetryCount = 0
                     if vpioEnabled {
                         let ccActive = (AVCaptureDevice.activeMicrophoneMode == .voiceIsolation)
-                        self.nativeMicIsolationLabel = ccActive ? "Apple Aislamiento Neural 48 kHz" : "Apple VPIO 48 kHz"
+                        self.nativeMicIsolationLabel = ccActive ? "Apple Aislamiento Neural" : "Apple VPIO Sin AGC"
                         self.syncRegistryStatus()
                     }
                 } else if attachedIsolationUnit != nil {
@@ -2248,8 +2252,8 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         var x1 = hpX1, x2 = hpX2, y1 = hpY1, y2 = hpY2
         let b0 = hpB0, b1 = hpB1, b2 = hpB2, a1 = hpA1, a2 = hpA2
 
-        // Modest clean fixed preamp (+4.3 dB on raw .bottom mic -> clear voice without inflating room floor!)
-        let preampGain: Float = appleIsolationActive ? 1.25 : 1.65
+        // v12.21: With Apple VPIO AGC OFF, +4.9 dB (1.75x) gives full natural voice while VPIO crushes fan noise!
+        let preampGain: Float = appleIsolationActive ? 1.75 : 1.65
         let gateCfg = readGate()
         let atk = alphaAtk
         let rel = alphaRel
@@ -2269,7 +2273,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         for i in 0..<frameCount {
             let rawIn = sampleAt(i)
             let x: Float = rawIn.isFinite ? rawIn : 0.0
-            if !batchNonZero && abs(x) > 1e-6 {
+            if !batchNonZero && abs(x) > 1e-7 {
                 batchNonZero = true
             }
 

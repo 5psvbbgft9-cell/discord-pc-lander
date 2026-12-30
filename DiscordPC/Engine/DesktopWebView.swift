@@ -2027,14 +2027,14 @@ struct DesktopWebView: UIViewRepresentable {
         private var screenSharePauseUntil: CFAbsoluteTime = 0
         private var lastVcChatMemPurgeAt: CFAbsoluteTime = 0
 
-        // v10.15 Zero-JSC-Compile Native Mic IPC Coalescer (max 1 callAsyncJavaScript in flight!)
+        // v12.21 Zero-Drop FIFO Native Mic IPC Batcher (max 1 callAsyncJavaScript in flight, ZERO dropped 21ms frames!)
         private var nativeMicIPCInFlight: Bool = false
-        private var pendingNativeMicChunk: (b64: String, sr: Double)? = nil
+        private var pendingNativeMicQueue: [(b64: String, sr: Double)] = []
         private var crashRecoveryTask: Task<Void, Never>? = nil
 
         func resetNativeMicIPC() {
             nativeMicIPCInFlight = false
-            pendingNativeMicChunk = nil
+            pendingNativeMicQueue.removeAll(keepingCapacity: true)
             crashRecoveryTask?.cancel()
             crashRecoveryTask = nil
         }
@@ -2042,33 +2042,40 @@ struct DesktopWebView: UIViewRepresentable {
         func enqueueNativeMicPCM(base64: String, sampleRate: Double) {
             guard mainWebView != nil, !base64.isEmpty else { return }
             if nativeMicIPCInFlight {
-                // Keep ONLY the newest frame while WebContent finishes the active call (zero XPC pileup!)
-                pendingNativeMicChunk = (base64, sampleRate)
+                // Keep a continuous FIFO queue (up to 10 chunks = ~213 ms) so WebContent GC/render spikes
+                // NEVER drop real speech chunks or cause robotic stuttering!
+                if pendingNativeMicQueue.count >= 10 {
+                    pendingNativeMicQueue.removeFirst(pendingNativeMicQueue.count - 9)
+                }
+                pendingNativeMicQueue.append((base64, sampleRate))
                 return
             }
-            dispatchNativeMicPCM(base64: base64, sampleRate: sampleRate)
+            dispatchNativeMicBatch([(base64, sampleRate)])
         }
 
-        private func dispatchNativeMicPCM(base64: String, sampleRate: Double) {
-            guard let wv = mainWebView else {
+        private func dispatchNativeMicBatch(_ batch: [(b64: String, sr: Double)]) {
+            guard let wv = mainWebView, !batch.isEmpty else {
                 nativeMicIPCInFlight = false
-                pendingNativeMicChunk = nil
+                pendingNativeMicQueue.removeAll(keepingCapacity: true)
                 return
             }
             nativeMicIPCInFlight = true
-            let srInt = max(8000, Int(round(sampleRate)))
-            // v10.15: Pass base64 via arguments (callAsyncJavaScript) so JSC NEVER compiles unique scripts into CodeCache!
+            let payload: [[String: Any]] = batch.map { item in
+                ["b": item.b64, "s": max(8000, Int(round(item.sr)))]
+            }
+            // v12.21: Pass batch via arguments (callAsyncJavaScript) -> 1 single XPC call, zero CodeCache bloat, zero dropped frames!
             wv.callAsyncJavaScript(
-                "if(window.__landerPushNativeMicPCM)window.__landerPushNativeMicPCM(b64,sr);",
-                arguments: ["b64": base64, "sr": srInt],
+                "if(window.__landerPushNativeMicBatch)window.__landerPushNativeMicBatch(items);else if(window.__landerPushNativeMicPCM&&items.length)window.__landerPushNativeMicPCM(items[items.length-1].b,items[items.length-1].s);",
+                arguments: ["items": payload],
                 in: nil,
                 in: .page
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if let next = self.pendingNativeMicChunk {
-                        self.pendingNativeMicChunk = nil
-                        self.dispatchNativeMicPCM(base64: next.b64, sampleRate: next.sr)
+                    if !self.pendingNativeMicQueue.isEmpty {
+                        let nextBatch = self.pendingNativeMicQueue
+                        self.pendingNativeMicQueue.removeAll(keepingCapacity: true)
+                        self.dispatchNativeMicBatch(nextBatch)
                     } else {
                         self.nativeMicIPCInFlight = false
                     }

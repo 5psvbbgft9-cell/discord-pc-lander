@@ -327,6 +327,10 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         stateQueue.async { [weak self] in
             guard let self else { return }
             self.stopInternal(emitClosed: false)
+            // v12.21: Drop stale fallback/stopped events from prior session so the new proxy never inherits them!
+            self.evtLock.lock()
+            self.pendingEvents.removeAll(keepingCapacity: true)
+            self.evtLock.unlock()
             self.sessionToken &+= 1
             let myToken = self.sessionToken
 
@@ -526,6 +530,14 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                     let httpTag = httpStatus > 0 ? "http\(httpStatus)_" : ""
                     let detail = "ws_code_\(code)_\(httpTag)\(reasonTxt.isEmpty ? err.localizedDescription : reasonTxt)"
                     if !self.readySent {
+                        // v12.21: 4006 (Session no longer valid) -> ask Discord Web to re-identify cleanly on SHAKAZ UDP
+                        // instead of retrying the dead token and locking into WebKit fallback!
+                        if code == 4006 {
+                            self.publishUI(stage: "ws_reid", label: "Renovando sesión Voice...", connected: false)
+                            self.stopInternal(emitClosed: false)
+                            self.emitEvent(["type": "reconnect", "code": 4006, "reason": detail])
+                            return
+                        }
                         // Auto-retry transient cold-start or v9 rejection with v8 before falling back to WebKit
                         if self.wsRetryAttempt < 2, !self.endpoint.isEmpty {
                             self.wsRetryAttempt += 1
@@ -544,8 +556,12 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                         }
                         self.triggerFallback(detail)
                     } else {
-                        self.publishUI(stage: "closed", label: "Desconectado (\(code))", connected: false, error: detail)
-                        self.stopInternal(emitClosed: true)
+                        // v12.21: Mid-call WS drop -> tell JS proxy to close with 4006 so Discord Web auto-reconnects
+                        // straight back into SHAKAZ UDP instead of leaving a zombie proxy that falls back to WebKit!
+                        let reconnectCode = (code >= 4000 && code <= 4099) ? code : 4006
+                        self.publishUI(stage: "ws_reid", label: "Reconectando Voice (\(reconnectCode))...", connected: false)
+                        self.stopInternal(emitClosed: false)
+                        self.emitEvent(["type": "reconnect", "code": reconnectCode, "reason": detail])
                     }
                 case .success(let msg):
                     switch msg {

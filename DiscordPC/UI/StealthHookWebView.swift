@@ -776,6 +776,8 @@ struct StealthHookWebView: UIViewRepresentable {
                             e.stopPropagation();
                             peakHoldDb = -60.0;
                             peakHoldAt = 0;
+                            window.__landerNativeVoiceFallback = false;
+                            window.__landerNativeVoiceFallbackAt = 0;
                         });
                     }
 
