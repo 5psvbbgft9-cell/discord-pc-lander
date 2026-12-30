@@ -2331,10 +2331,16 @@ struct DesktopWebView: UIViewRepresentable {
                     let sMute = body["selfMute"] as? Bool
                     let sDeaf = body["selfDeaf"] as? Bool
                     let rGain = (body["remoteGain"] as? NSNumber)?.floatValue
+                    let vAuto = body["vadAuto"] as? Bool
+                    let vThresh = (body["vadThresholdDb"] as? NSNumber)?.floatValue
+                    let mp3On = body["mp3Playing"] as? Bool
                     DiscordNativeVoiceEngine.shared.setAudioState(
                         selfMute: sMute,
                         selfDeaf: sDeaf,
-                        remoteGain: rGain
+                        remoteGain: rGain,
+                        vadAuto: vAuto,
+                        vadThresholdDb: vThresh,
+                        mp3Playing: mp3On
                     )
                     replyHandler(["ok": true], nil)
                 case "nativeUserAudio":

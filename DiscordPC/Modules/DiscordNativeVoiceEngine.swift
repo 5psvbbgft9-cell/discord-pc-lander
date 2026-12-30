@@ -74,6 +74,10 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private var lastSpeakingSentAt: CFAbsoluteTime = 0
     private var lastTxSentAt: CFAbsoluteTime = 0
     private var quietFrameStreak: Int = 0
+    private var autoVadFloorDb: Float = -58.0
+    private var autoVadMinA: Float = 0.0
+    private var autoVadMinB: Float = 0.0
+    private var autoVadMinFrames: Int = 0
 
     // Lock-protected atomic flags shared across WKWebView IPC, UDP, and CoreAudio render thread
     private let stateLock = NSLock()
@@ -83,6 +87,9 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private var _selfDeaf: Bool = false
     private var _dualDCRemoteMuted: Bool = false
     private var _remoteGain: Float = 1.0
+    private var _vadAuto: Bool = true
+    private var _vadThresholdDb: Float = -50.0
+    private var _mp3Playing: Bool = false
     private var _activeUDPConn: NWConnection? = nil
     private var _latestTxPeakDb: Float = -80.0
 
@@ -132,6 +139,12 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         return (_selfMute, _selfDeaf || _dualDCRemoteMuted, _remoteGain)
     }
 
+    private func readVadState() -> (vadAuto: Bool, vadThresholdDb: Float, mp3Playing: Bool) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (_vadAuto, _vadThresholdDb, _mp3Playing)
+    }
+
     func setDualDCRemoteMuted(_ muted: Bool) {
         stateLock.lock()
         _dualDCRemoteMuted = muted
@@ -162,7 +175,14 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         stateLock.unlock()
     }
 
-    func setAudioState(selfMute: Bool? = nil, selfDeaf: Bool? = nil, remoteGain: Float? = nil) {
+    func setAudioState(
+        selfMute: Bool? = nil,
+        selfDeaf: Bool? = nil,
+        remoteGain: Float? = nil,
+        vadAuto: Bool? = nil,
+        vadThresholdDb: Float? = nil,
+        mp3Playing: Bool? = nil
+    ) {
         var didMute = false
         stateLock.lock()
         if let m = selfMute {
@@ -174,6 +194,15 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         }
         if let g = remoteGain, g.isFinite {
             _remoteGain = max(0.0, min(3.0, g))
+        }
+        if let va = vadAuto {
+            _vadAuto = va
+        }
+        if let vt = vadThresholdDb, vt.isFinite {
+            _vadThresholdDb = max(-75.0, min(-5.0, vt))
+        }
+        if let mp = mp3Playing {
+            _mp3Playing = mp
         }
         let ready = _isTransportReady
         let conn = _activeUDPConn
@@ -987,8 +1016,46 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         setLatestTxPeakDb(peakDb)
         guard pktLen > 0 else { return }
 
-        // Smooth -64 dB gate + 600 ms (30-frame) hang prevents chopping quiet intros/pauses in MP3s!
-        let isActiveSpeech = peakDb > -64.0
+        // v12.15 DISCORD-SYNCED VOICE ACTIVITY SENSITIVITY (replaces hardcoded -64 dB always-open gate!):
+        // - MP3 playing: smooth -64 dB + 600 ms hang so quiet intros/fades never chop.
+        // - Manual Discord Input Sensitivity: obeys exact Discord threshold slider (with 4 dB hysteresis).
+        // - Auto Discord Input Sensitivity: tracks dual-window ambient floor + 9.5 dB margin (-52..-26 dB).
+        let vad = readVadState()
+        let openThreshDb: Float
+        let closeThreshDb: Float
+        let hangFrames: Int
+        if vad.mp3Playing {
+            openThreshDb = -64.0
+            closeThreshDb = -66.0
+            hangFrames = 30
+        } else if !vad.vadAuto {
+            openThreshDb = max(-72.0, min(-5.0, vad.vadThresholdDb))
+            closeThreshDb = openThreshDb - 4.0
+            hangFrames = 14
+        } else {
+            if peakDb > -79.5 {
+                if peakDb < autoVadMinA { autoVadMinA = peakDb }
+                if peakDb < autoVadMinB { autoVadMinB = peakDb }
+                if !lastSpeakingState && peakDb < autoVadFloorDb {
+                    autoVadFloorDb = autoVadFloorDb * 0.85 + peakDb * 0.15
+                }
+            }
+            autoVadMinFrames += 1
+            if autoVadMinFrames >= 75 {
+                autoVadMinFrames = 0
+                let minRef = min(autoVadMinA, autoVadMinB)
+                if minRef < -10.0 {
+                    let clampedMin = max(-72.0, min(-34.0, minRef))
+                    autoVadFloorDb = autoVadFloorDb * 0.40 + clampedMin * 0.60
+                }
+                autoVadMinA = autoVadMinB
+                autoVadMinB = 0.0
+            }
+            openThreshDb = max(-52.0, min(-26.0, autoVadFloorDb + 9.5))
+            closeThreshDb = openThreshDb - 4.5
+            hangFrames = 14
+        }
+        let isActiveSpeech = lastSpeakingState ? (peakDb > closeThreshDb) : (peakDb > openThreshDb)
         if isActiveSpeech {
             quietFrameStreak = 0
             if !lastSpeakingState {
@@ -1010,7 +1077,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             lastTxSentAt = CFAbsoluteTimeGetCurrent()
         } else if lastSpeakingState {
             quietFrameStreak += 1
-            if quietFrameStreak <= 30 {
+            if quietFrameStreak <= hangFrames {
                 conn.send(content: Data(outPkt[0..<pktLen]), completion: .contentProcessed { _ in })
                 lastTxSentAt = CFAbsoluteTimeGetCurrent()
             } else {

@@ -201,7 +201,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v12.14 Pro")
+                                Text("v12.15 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -1273,7 +1273,7 @@ struct ControlCenterSheet: View {
                                     .foregroundColor(voiceModule.nativeMicPacketsSent > 0 ? discordGreen : .orange)
                                 Text(
                                     voiceModule.nativeMicPacketsSent > 0
-                                    ? String(format: "Mic iPhone puente activo · %.0f dB · %d paq", voiceModule.nativeMicInputLevelDB, voiceModule.nativeMicPacketsSent)
+                                    ? String(format: "Mic iPhone (%@) · %.0f dB · %d paq", voiceModule.nativeMicIsolationLabel, voiceModule.nativeMicInputLevelDB, voiceModule.nativeMicPacketsSent)
                                     : "Iniciando puente Mic iPhone..."
                                 )
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -1591,7 +1591,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v12.14 Pro")
+                    Text("Discord PC by lander v12.15 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

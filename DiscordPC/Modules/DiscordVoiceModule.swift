@@ -65,6 +65,7 @@ final class DiscordVoiceModule: ObservableObject {
     @Published private(set) var nativeMicActive: Bool = false
     @Published private(set) var nativeMicPacketsSent: Int = 0
     @Published private(set) var nativeMicInputLevelDB: Float = -80.0
+    @Published private(set) var nativeMicIsolationLabel: String = "Calibrado"
 
     private var activeMode: CallAudioMode = .rawMeasurement
     private var activeSpeakerPreferred: Bool = true
@@ -1303,7 +1304,7 @@ final class DiscordVoiceModule: ObservableObject {
         activeMode = prefs.callAudioMode
         activeSpeakerPreferred = prefs.speakerRoutePreferred
         resumeNativeMicAfterInterruption = false
-        nativeMicIsolationStage = 0
+        nativeMicIsolationStage = 1
 
         let session = AVAudioSession.sharedInstance()
         switch session.recordPermission {
@@ -1334,7 +1335,7 @@ final class DiscordVoiceModule: ObservableObject {
         let prefs = DiscordPreferences.shared
         guard nativeMicActive || shouldUseA2DPSplit(session: session, prefs: prefs) else { return }
         nativeMicRetryCount = 0
-        nativeMicIsolationStage = 0
+        nativeMicIsolationStage = 1
         scheduleNativeMicRestart(delayNs: 120_000_000)
     }
 
@@ -1421,7 +1422,7 @@ final class DiscordVoiceModule: ObservableObject {
         let processor = NativeMicTapProcessor(
             targetChunkSamples: 2048,
             appleIsolationActive: true,
-            fallbackExpander: false
+            cleanCalibrationActive: true
         )
         let delegate = NativeCaptureMicDelegate(
             processor: processor,
@@ -1521,27 +1522,29 @@ final class DiscordVoiceModule: ObservableObject {
     }
 
     private static func configureAppleSoundIsolationUnit(_ unit: AVAudioUnit) {
-        // Parameter ID 0 = WetDryMixPercent (100.0 = full voice isolation)
-        // Parameter ID 1 = SoundToIsolate (Voice is the default model; also inspect parameterTree valueStrings)
-        let wetDryID: AudioUnitParameterID = 0
-        AudioUnitSetParameter(unit.audioUnit, wetDryID, kAudioUnitScope_Global, 0, 100.0, 0)
-
-        if let tree = unit.auAudioUnit.parameterTree {
+        // Inspect Apple's AUSoundIsolation parameterTree FIRST so we never write 100.0 into
+        // SoundToIsolate or overwrite the wrong AudioUnitParameterID across iOS 17/18/26 versions.
+        var setWetDry = false
+        if let tree = unit.auAudioUnit.parameterTree, !tree.allParameters.isEmpty {
             for param in tree.allParameters {
                 let idLower = param.identifier.lowercased()
                 let nameLower = param.displayName.lowercased()
-                if param.address == AUParameterAddress(wetDryID) || idLower.contains("wet") || nameLower.contains("mix") {
-                    param.value = min(max(100.0, param.minValue), param.maxValue)
-                } else if let strings = param.valueStrings, !strings.isEmpty {
-                    // Prefer standard low-latency Voice model over HighQuality/offline if both exist
+                if let strings = param.valueStrings, !strings.isEmpty {
+                    // Select low-latency Voice isolation model
                     if let idx = strings.firstIndex(where: { s in
                         let l = s.lowercased()
                         return l.contains("voice") && !l.contains("high")
                     }) ?? strings.firstIndex(where: { $0.lowercased().contains("voice") }) {
                         param.value = AUValue(idx)
                     }
+                } else if idLower.contains("wet") || idLower.contains("mix") || nameLower.contains("wet") || nameLower.contains("mix") || param.maxValue >= 99.0 {
+                    param.value = min(max(100.0, param.minValue), param.maxValue)
+                    setWetDry = true
                 }
             }
+        }
+        if !setWetDry {
+            AudioUnitSetParameter(unit.audioUnit, 0, kAudioUnitScope_Global, 0, 100.0, 0)
         }
     }
 
@@ -1598,24 +1601,25 @@ final class DiscordVoiceModule: ObservableObject {
         }
 
         // STEP 2: If Apple's built-in AUSoundIsolation unit is available, route:
-        // inputNode -> AUSoundIsolation -> micTapMixer (volume = 0.0, zero local echo!) -> mainMixerNode
-        // and tap micTapMixer! RX playback remains 100% untouched on 48 kHz Stereo Bluetooth A2DP!
+        // inputNode -> AUSoundIsolation (TAP HERE — pre-mute!) -> muteSinkMixer (outputVolume = 0.0) -> mainMixerNode.
+        // Tapping isoUnit BEFORE muteSinkMixer captures the real Apple Neural Engine isolated voice
+        // while keeping local headphone feedback strictly at 0.0 and BT A2DP Stereo 48 kHz untouched!
         let tapTargetNode: AVAudioNode
         let tapFormat: AVAudioFormat?
         var attachedIsolationUnit: AVAudioUnit? = nil
         var attachedTapMixer: AVAudioMixerNode? = nil
 
         if let isoUnit = appleIsolationUnit {
-            let tapMixer = AVAudioMixerNode()
-            tapMixer.outputVolume = 0.0
+            let muteSinkMixer = AVAudioMixerNode()
+            muteSinkMixer.outputVolume = 0.0
             engine.attach(isoUnit)
-            engine.attach(tapMixer)
+            engine.attach(muteSinkMixer)
             engine.connect(inputNode, to: isoUnit, format: hwFormat)
-            engine.connect(isoUnit, to: tapMixer, format: hwFormat)
-            engine.connect(tapMixer, to: engine.mainMixerNode, format: hwFormat)
+            engine.connect(isoUnit, to: muteSinkMixer, format: hwFormat)
+            engine.connect(muteSinkMixer, to: engine.mainMixerNode, format: hwFormat)
             attachedIsolationUnit = isoUnit
-            attachedTapMixer = tapMixer
-            tapTargetNode = tapMixer
+            attachedTapMixer = muteSinkMixer
+            tapTargetNode = isoUnit
             tapFormat = hwFormat
         } else {
             tapTargetNode = inputNode
@@ -1626,10 +1630,11 @@ final class DiscordVoiceModule: ObservableObject {
         let chunkCallback = onNativeMicPCMChunk
         let counter = NativeMicChunkCounter()
         let telemetryThrottle = MicTapThrottle(minInterval: 0.35)
+        let isolationWanted = prefs.btVoiceIsolationEnabled
         let processor = NativeMicTapProcessor(
             targetChunkSamples: 2048,
             appleIsolationActive: (attachedIsolationUnit != nil),
-            fallbackExpander: useFallbackExpander && (attachedIsolationUnit == nil)
+            cleanCalibrationActive: isolationWanted
         )
 
         Self.installNativeMicTap(
@@ -1675,6 +1680,13 @@ final class DiscordVoiceModule: ObservableObject {
             nativeMicActive = true
             nativeMicPacketsSent = 0
             nativeMicInputLevelDB = -80.0
+            if attachedIsolationUnit != nil {
+                nativeMicIsolationLabel = "Apple ML (AUSoundIsolation)"
+            } else if isolationWanted {
+                nativeMicIsolationLabel = "Aislamiento Adaptativo"
+            } else {
+                nativeMicIsolationLabel = "Raw Sin Filtro"
+            }
             refreshActiveRouteName()
             syncRegistryStatus()
 
@@ -1686,10 +1698,11 @@ final class DiscordVoiceModule: ObservableObject {
                       self.isCallActive,
                       self.nativeMicStartGeneration == generation else { return }
                 let running = self.nativeMicEngine?.isRunning ?? false
-                if running && counter.value() > 0 {
+                let gotSignal = processor.hasSeenNonZeroSignal()
+                if running && counter.value() > 0 && (attachedIsolationUnit == nil || gotSignal) {
                     self.nativeMicRetryCount = 0
                 } else if attachedIsolationUnit != nil {
-                    // AUSoundIsolation delivered 0 frames on this device/format -> clean fallback to Stage 2
+                    // AUSoundIsolation delivered 0 frames or all-zero silence on this device/format -> Stage 2
                     self.nativeMicIsolationStage = 2
                     self.scheduleNativeMicRestart(delayNs: 140_000_000)
                 } else if self.nativeMicRetryCount < 2 {
@@ -1808,8 +1821,8 @@ final class DiscordVoiceModule: ObservableObject {
             nativeMicConfigObserver = nil
         }
         if let engine = nativeMicEngine {
-            if let tapMixer = nativeMicTapMixer {
-                tapMixer.removeTap(onBus: 0)
+            if let isoUnit = nativeMicSoundIsolationUnit {
+                isoUnit.removeTap(onBus: 0)
             } else {
                 engine.inputNode.removeTap(onBus: 0)
             }
@@ -1854,77 +1867,118 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         let peakDB: Float
     }
 
-    private var dcPrevX: Float = 0.0
-    private var dcPrevY: Float = 0.0
-    private var hpPrevX: Float = 0.0
-    private var hpPrevY: Float = 0.0
-
-    // Fallback noise-floor expander (ONLY used if neither Control Center nor AUSoundIsolation is active)
-    private let appleIsolationActive: Bool
-    private let fallbackExpander: Bool
-    private var nfEnv: Float = 0.0
-    private var nfFloor: Float = 0.003
-    private var nfGain: Float = 1.0
-    private var nfOpen: Bool = false
-    private var nfHoldSamples: Int = 0
-    private var nfEnvAtk: Float = 0.01
-    private var nfEnvRel: Float = 0.0004
-    private var nfFloorDown: Float = 0.0004
-    private var nfFloorUp: Float = 0.0000026
-    private var nfGainAtk: Float = 0.005
-    private var nfGainRel: Float = 0.00014
-    private var nfHoldMax: Int = 8640
-
-    private var decimatePending: Bool = false
-    private var decimateCarry: Float = 0.0
-    private var cachedSampleRate: Double = 0.0
-    private var hpAlpha: Float = 0.989636
-
     private let targetChunkSamples: Int
+    private let appleIsolationActive: Bool
+    private let cleanCalibrationActive: Bool
     private var pcmBytes: [UInt8]
     private var accumulatedSamples: Int = 0
     private var accumulatedPeak: Float = 0.0
 
-    init(targetChunkSamples: Int = 2048, appleIsolationActive: Bool = false, fallbackExpander: Bool = false) {
+    // Pre-conditioning & voice-band detector filter state
+    private var cachedSampleRate: Double = 0.0
+    private var dcPrevX: Float = 0.0
+    private var dcPrevY: Float = 0.0
+    // 2nd-order 100 Hz Butterworth high-pass filter (kills AC/fan/handling rumble cleanly)
+    private var hpB0: Float = 1.0, hpB1: Float = 0.0, hpB2: Float = 0.0
+    private var hpA1: Float = 0.0, hpA2: Float = 0.0
+    private var hpX1: Float = 0.0, hpX2: Float = 0.0
+    private var hpY1: Float = 0.0, hpY2: Float = 0.0
+
+    // Voice-band detector (300 Hz - 3400 Hz) so bass hum & high hiss never falsely open the gate
+    private var vbHpAlpha: Float = 0.96
+    private var vbLpAlpha: Float = 0.35
+    private var vbHpPrevX: Float = 0.0
+    private var vbHpPrevY: Float = 0.0
+    private var vbLpPrevY: Float = 0.0
+
+    // Dual-window minimum noise floor tracker + smooth downward expander
+    private var nfEnv: Float = 0.0
+    private var nfFloor: Float = 0.0025
+    private var nfMinA: Float = 1.0
+    private var nfMinB: Float = 1.0
+    private var nfWinSamples: Int = 0
+    private var nfWinLimit: Int = 57_600
+    private var nfGain: Float = 0.0002
+    private var nfOpen: Bool = false
+    private var nfHoldSamples: Int = 0
+    private var nfEnvAtk: Float = 0.006
+    private var nfEnvRel: Float = 0.0004
+    private var nfFloorDown: Float = 0.0004
+    private var nfFloorUp: Float = 0.000003
+    private var nfGainAtk: Float = 0.005
+    private var nfGainRel: Float = 0.00015
+    private var nfHoldMax: Int = 11_520
+
+    // Gentle vocal leveler (matches non-BT VPIO AGC smoothness without pumping noise)
+    private var lvlEnv: Float = 0.0
+    private var lvlAtk: Float = 0.004
+    private var lvlRel: Float = 0.00018
+
+    private var decimatePending: Bool = false
+    private var decimateCarry: Float = 0.0
+
+    private let signalLock = NSLock()
+    private var sawNonZero: Bool = false
+
+    init(
+        targetChunkSamples: Int,
+        appleIsolationActive: Bool = false,
+        cleanCalibrationActive: Bool = true
+    ) {
+        self.targetChunkSamples = max(512, targetChunkSamples)
         self.appleIsolationActive = appleIsolationActive
-        self.fallbackExpander = fallbackExpander
-        let cap = max(512, targetChunkSamples)
-        self.targetChunkSamples = cap
-        self.pcmBytes = [UInt8](repeating: 0, count: cap * 2)
+        self.cleanCalibrationActive = cleanCalibrationActive
+        self.pcmBytes = [UInt8](repeating: 0, count: max(512, targetChunkSamples) * 2)
+    }
+
+    func hasSeenNonZeroSignal() -> Bool {
+        signalLock.lock()
+        defer { signalLock.unlock() }
+        return sawNonZero
+    }
+
+    private func markNonZeroSignal() {
+        signalLock.lock()
+        sawNonZero = true
+        signalLock.unlock()
     }
 
     func processAndAccumulate(buffer: AVAudioPCMBuffer) -> [EncodedChunk] {
-        guard let floatData = buffer.floatChannelData else { return [] }
         let frameCount = Int(buffer.frameLength)
-        guard frameCount > 0 else { return [] }
-        let hwSr = buffer.format.sampleRate > 8_000.0 ? buffer.format.sampleRate : 48_000.0
-        let chCount = max(1, Int(buffer.format.channelCount))
+        guard frameCount > 0, let floatData = buffer.floatChannelData else {
+            return []
+        }
+
+        let chCount = Int(buffer.format.channelCount)
+        guard chCount >= 1 else { return [] }
         let ch0 = floatData[0]
         let ch1 = chCount > 1 ? floatData[1] : ch0
+        let hwSr = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : 48_000.0
+
         return processMonoFrames(frameCount: frameCount, hwSr: hwSr) { i in
-            chCount == 1 ? ch0[i] : (ch0[i] + ch1[i]) * 0.5
+            chCount > 1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i]
         }
     }
 
     func processAndAccumulate(sampleBuffer: CMSampleBuffer) -> [EncodedChunk] {
-        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+        let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard frameCount > 0,
+              let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
             return []
         }
         let asbd = asbdPtr.pointee
-        let frameCount = Int(CMSampleBufferGetNumSamples(sampleBuffer))
-        guard frameCount > 0 else { return [] }
-        let hwSr = asbd.mSampleRate > 8_000.0 ? asbd.mSampleRate : 48_000.0
+        let hwSr = asbd.mSampleRate > 0 ? asbd.mSampleRate : 48_000.0
         let chCount = max(1, Int(asbd.mChannelsPerFrame))
         let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
         let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         let bits = Int(asbd.mBitsPerChannel)
 
-        let maxBuffers = isNonInterleaved ? max(1, chCount) : 1
+        var blockBuffer: CMBlockBuffer?
+        let maxBuffers = max(1, isNonInterleaved ? chCount : 1)
         let ablPtr = AudioBufferList.allocate(maximumBuffers: maxBuffers)
         defer { free(ablPtr.unsafeMutablePointer) }
 
-        var blockBuffer: CMBlockBuffer?
         let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sampleBuffer,
             bufferListSizeNeededOut: nil,
@@ -1988,14 +2042,37 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         if abs(hwSr - cachedSampleRate) > 1.0 {
             cachedSampleRate = hwSr
             let srFloat = Float(hwSr)
-            hpAlpha = 1.0 / (1.0 + (2.0 * Float.pi * 75.0) / srFloat)
+            // 2nd-order Butterworth HPF (100 Hz when clean isolation ON, 70 Hz when raw OFF)
+            let fc: Float = cleanCalibrationActive ? 100.0 : 70.0
+            let w0 = 2.0 * Float.pi * fc / srFloat
+            let cw = cosf(w0)
+            let sw = sinf(w0)
+            let alpha = sw / 1.41421356
+            let a0 = 1.0 + alpha
+            hpB0 = ((1.0 + cw) * 0.5) / a0
+            hpB1 = -(1.0 + cw) / a0
+            hpB2 = hpB0
+            hpA1 = (-2.0 * cw) / a0
+            hpA2 = (1.0 - alpha) / a0
+            hpX1 = 0.0; hpX2 = 0.0; hpY1 = 0.0; hpY2 = 0.0
+
+            // Voice-band detector (300 Hz .. 3400 Hz)
+            vbHpAlpha = 1.0 / (1.0 + (2.0 * Float.pi * 300.0) / srFloat)
+            vbLpAlpha = 1.0 - expf(-2.0 * Float.pi * 3400.0 / srFloat)
+            vbHpPrevX = 0.0; vbHpPrevY = 0.0; vbLpPrevY = 0.0
+
             nfEnvAtk = 1.0 - expf(-1.0 / (0.003 * srFloat))
-            nfEnvRel = 1.0 - expf(-1.0 / (0.050 * srFloat))
-            nfFloorDown = 1.0 - expf(-1.0 / (0.060 * srFloat))
-            nfFloorUp = 1.0 - expf(-1.0 / (8.0 * srFloat))
+            nfEnvRel = 1.0 - expf(-1.0 / (0.045 * srFloat))
+            nfFloorDown = 1.0 - expf(-1.0 / (0.080 * srFloat))
+            nfFloorUp = 1.0 - expf(-1.0 / (6.0 * srFloat))
             nfGainAtk = 1.0 - expf(-1.0 / (0.004 * srFloat))
-            nfGainRel = 1.0 - expf(-1.0 / (0.140 * srFloat))
-            nfHoldMax = Int(0.18 * srFloat)
+            nfGainRel = 1.0 - expf(-1.0 / (0.160 * srFloat))
+            nfHoldMax = Int(0.24 * srFloat)
+            nfWinLimit = Int(1.2 * srFloat)
+
+            lvlAtk = 1.0 - expf(-1.0 / (0.005 * srFloat))
+            lvlRel = 1.0 - expf(-1.0 / (0.120 * srFloat))
+
             decimatePending = false
             decimateCarry = 0.0
             accumulatedSamples = 0
@@ -2004,72 +2081,130 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
 
         var dcX = dcPrevX
         var dcY = dcPrevY
-        var hpX = hpPrevX
-        var hpY = hpPrevY
-        let hpA = hpAlpha
+        var x1 = hpX1, x2 = hpX2, y1 = hpY1, y2 = hpY2
+        let b0 = hpB0, b1 = hpB1, b2 = hpB2, a1 = hpA1, a2 = hpA2
 
-        // v12.14 NATURAL UNITY GAIN: matches the exact volume of iPhone's built-in mic without
-        // headphones (no artificial +5/+6 dB makeup gain or treble shelf boosting background hiss).
-        let baseGain: Float = (appleIsolationActive || fallbackExpander) ? 1.0 : 1.05
-        let useExpander = fallbackExpander && !appleIsolationActive
+        var vbX = vbHpPrevX, vbY = vbHpPrevY, vbL = vbLpPrevY
+        let vbHA = vbHpAlpha, vbLA = vbLpAlpha
+
+        // v12.15 CALIBRATED NATURAL GAIN:
+        // AVAudioSession.Mode.default delivers hot raw hardware MEMS mic preamp (+12..+18 dB hotter
+        // than non-BT .voiceChat VPIO). Calibrate BT mic to match non-BT iPhone mic level 1:1!
+        let calibrateGain: Float
+        if !cleanCalibrationActive {
+            calibrateGain = 1.0
+        } else if appleIsolationActive {
+            calibrateGain = 0.65
+        } else {
+            calibrateGain = 0.54
+        }
+
         var env = nfEnv
         var floorV = nfFloor
+        var minA = nfMinA
+        var minB = nfMinB
+        var winSamples = nfWinSamples
+        let winLimit = nfWinLimit
         var gGain = nfGain
         var gOpen = nfOpen
         var hold = nfHoldSamples
         let envAtk = nfEnvAtk, envRel = nfEnvRel, floorDown = nfFloorDown, floorUp = nfFloorUp
         let gainAtk = nfGainAtk, gainRel = nfGainRel, holdMax = nfHoldMax
 
-        let limiterKnee: Float = 0.94
-        let limiterHeadroom: Float = 0.055
+        var lEnv = lvlEnv
+        let lAtk = lvlAtk, lRel = lvlRel
+        let useVoiceGate = cleanCalibrationActive
+        let gateOpenRatio: Float = appleIsolationActive ? 2.1 : 2.65
+        let gateCloseRatio: Float = appleIsolationActive ? 1.45 : 1.75
+        let gateAbsFloor: Float = appleIsolationActive ? 0.0022 : 0.0045
+        let closedAtten: Float = 0.00015 // -76 dB true silence below Discord VAD!
+
+        let limiterKnee: Float = 0.92
+        let limiterHeadroom: Float = 0.07
         var emitted: [EncodedChunk] = []
         let target = targetChunkSamples
+        var batchNonZero = false
 
         for i in 0..<frameCount {
             let rawIn = sampleAt(i)
             let x: Float = rawIn.isFinite ? rawIn : 0.0
+            if !batchNonZero && abs(x) > 1e-6 {
+                batchNonZero = true
+            }
 
             // 1. DC-blocker
             let dcOut = x - dcX + 0.995 * dcY
             dcX = x
             dcY = dcOut
 
-            // 2. 75 Hz gentle rumble filter
-            let hpOut = hpA * (hpY + dcOut - hpX)
-            hpX = dcOut
-            hpY = hpOut
+            // 2. 2nd-order Butterworth 100 Hz HPF (removes AC/fan/desk thump)
+            let hpOut = b0 * dcOut + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1; x1 = dcOut
+            y2 = y1; y1 = hpOut
 
-            // 3. Fallback expander ONLY when Apple ML Voice Isolation isn't active
-            var signal = hpOut
-            if useExpander {
-                let a = abs(hpOut)
-                env += (a > env ? envAtk : envRel) * (a - env)
+            var signal = hpOut * calibrateGain
+
+            // 3. Voice-band weighted adaptive noise isolator + gentle vocal leveler (matches non-BT VPIO!)
+            if useVoiceGate {
+                // 300 Hz - 3400 Hz voice-band energy detector
+                let vbHp = vbHA * (vbY + signal - vbX)
+                vbX = signal
+                vbY = vbHp
+                vbL += vbLA * (vbHp - vbL)
+                let va = abs(vbL)
+
+                env += (va > env ? envAtk : envRel) * (va - env)
+
+                // Dual-window minimum statistics floor tracker (speech NEVER raises noise floor!)
+                if env < minA { minA = env }
+                if env < minB { minB = env }
+                winSamples += 1
+                if winSamples >= winLimit {
+                    winSamples = 0
+                    let minRef = min(minA, minB)
+                    if minRef < 0.5 {
+                        floorV = floorV * 0.45 + max(0.0004, min(0.055, minRef * 1.15)) * 0.55
+                    }
+                    minA = minB
+                    minB = 1.0
+                }
                 if env < floorV {
                     floorV += floorDown * (env - floorV)
-                } else {
+                } else if !gOpen && env < floorV * 1.8 {
                     floorV += floorUp * (env - floorV)
                 }
-                if floorV < 0.0004 { floorV = 0.0004 } else if floorV > 0.015 { floorV = 0.015 }
-                if env > floorV * 3.0 {
+                if floorV < 0.0004 { floorV = 0.0004 } else if floorV > 0.055 { floorV = 0.055 }
+
+                let openThresh = max(gateAbsFloor, floorV * gateOpenRatio)
+                let closeThresh = max(gateAbsFloor * 0.62, floorV * gateCloseRatio)
+                if env > openThresh {
                     gOpen = true
                     hold = holdMax
-                } else if gOpen && env < floorV * 1.9 {
+                } else if gOpen && env < closeThresh {
                     if hold > 0 { hold -= 1 } else { gOpen = false }
                 }
-                let targetG: Float = gOpen ? 1.0 : 0.08
+
+                let targetG: Float = gOpen ? 1.0 : closedAtten
                 gGain += (targetG > gGain ? gainAtk : gainRel) * (targetG - gGain)
-                signal = hpOut * gGain
+                signal *= gGain
+
+                // Gentle vocal leveler (2.5:1 soft compression above -13 dBFS so shouts stay smooth)
+                let sAbs = abs(signal)
+                lEnv += (sAbs > lEnv ? lAtk : lRel) * (sAbs - lEnv)
+                if lEnv > 0.22 {
+                    let comp = 0.22 + (lEnv - 0.22) * 0.40
+                    signal *= (comp / lEnv)
+                }
             }
 
-            // 4. Unity natural level + transparent peak guard
-            let scaled = signal * baseGain
-            let absVal = abs(scaled)
+            // 4. Transparent peak guard
+            let absVal = abs(signal)
             let limited: Float
             if absVal <= limiterKnee {
-                limited = scaled
+                limited = signal
             } else {
                 let shaped = limiterKnee + limiterHeadroom * tanhf((absVal - limiterKnee) / limiterHeadroom)
-                limited = scaled >= 0.0 ? shaped : -shaped
+                limited = signal >= 0.0 ? shaped : -shaped
             }
 
             let outSample: Float
@@ -2115,15 +2250,28 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             }
         }
 
+        if batchNonZero {
+            markNonZeroSignal()
+        }
+
         dcPrevX = dcX.isFinite ? dcX : 0.0
         dcPrevY = dcY.isFinite ? dcY : 0.0
-        hpPrevX = hpX.isFinite ? hpX : 0.0
-        hpPrevY = hpY.isFinite ? hpY : 0.0
+        hpX1 = x1.isFinite ? x1 : 0.0
+        hpX2 = x2.isFinite ? x2 : 0.0
+        hpY1 = y1.isFinite ? y1 : 0.0
+        hpY2 = y2.isFinite ? y2 : 0.0
+        vbHpPrevX = vbX.isFinite ? vbX : 0.0
+        vbHpPrevY = vbY.isFinite ? vbY : 0.0
+        vbLpPrevY = vbL.isFinite ? vbL : 0.0
         nfEnv = env.isFinite ? env : 0.0
-        nfFloor = floorV.isFinite ? floorV : 0.003
-        nfGain = gGain.isFinite ? gGain : 1.0
+        nfFloor = floorV.isFinite ? floorV : 0.0025
+        nfMinA = minA.isFinite ? minA : 1.0
+        nfMinB = minB.isFinite ? minB : 1.0
+        nfWinSamples = winSamples
+        nfGain = gGain.isFinite ? gGain : 0.0002
         nfOpen = gOpen
         nfHoldSamples = hold
+        lvlEnv = lEnv.isFinite ? lEnv : 0.0
 
         return emitted
     }

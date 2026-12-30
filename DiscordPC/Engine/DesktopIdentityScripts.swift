@@ -864,7 +864,10 @@ enum DesktopIdentityScripts {
                         : (typeof state.outputVolume === "number" ? state.outputVolume : null);
                     const localMutes = (ctxDef && ctxDef.localMutes && typeof ctxDef.localMutes === "object") ? ctxDef.localMutes : null;
                     const localVolumes = (ctxDef && ctxDef.localVolumes && typeof ctxDef.localVolumes === "object") ? ctxDef.localVolumes : null;
-                    return { rawVol, inputDev, outputDev, rawOutVol, localMutes, localVolumes };
+                    const modeOpts = (ctxDef && ctxDef.modeOptions && typeof ctxDef.modeOptions === "object") ? ctxDef.modeOptions : (state.modeOptions || null);
+                    const vadAuto = (modeOpts && typeof modeOpts.autoThreshold === "boolean") ? modeOpts.autoThreshold : null;
+                    const vadThresholdDb = (modeOpts && typeof modeOpts.threshold === "number" && Number.isFinite(modeOpts.threshold)) ? modeOpts.threshold : null;
+                    return { rawVol, inputDev, outputDev, rawOutVol, localMutes, localVolumes, vadAuto, vadThresholdDb };
                 } catch (_) {
                     return null;
                 }
@@ -965,9 +968,31 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             };
             window.__landerLastLocalAudioIds = window.__landerLastLocalAudioIds || new Set();
+            window.__landerDiscordVadAuto = true;
+            window.__landerDiscordVadThresholdDb = -50.0;
+            window.__landerSetDiscordVad = function (autoFlag, threshDb) {
+                let changed = false;
+                if (typeof autoFlag === "boolean" && window.__landerDiscordVadAuto !== autoFlag) {
+                    window.__landerDiscordVadAuto = autoFlag;
+                    changed = true;
+                }
+                if (typeof threshDb === "number" && Number.isFinite(threshDb)) {
+                    const cl = Math.max(-75.0, Math.min(-5.0, threshDb));
+                    if (Math.abs((window.__landerDiscordVadThresholdDb || -50.0) - cl) > 0.25) {
+                        window.__landerDiscordVadThresholdDb = cl;
+                        changed = true;
+                    }
+                }
+                if (changed && typeof window.__landerSyncNativeAudioState === "function") {
+                    try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                }
+            };
             window.__landerApplyMediaEngineSnapshot = function (info) {
                 try {
                     if (!info) return;
+                    if (typeof info.vadAuto === "boolean" || typeof info.vadThresholdDb === "number") {
+                        window.__landerSetDiscordVad(info.vadAuto, info.vadThresholdDb);
+                    }
                     if (typeof info.rawOutVol === "number" && info.rawOutVol >= 0 && info.rawOutVol <= 200) {
                         window.__landerSetDiscordOutputVol(info.rawOutVol / 100.0);
                     }
@@ -1220,8 +1245,31 @@ enum DesktopIdentityScripts {
                     return null;
                 }
 
+                function readSensitivityDb(el) {
+                    if (!el) return null;
+                    const minAttr = parseFloat((el.getAttribute && el.getAttribute("aria-valuemin")) || el.min || "0");
+                    const rawText = String((el.getAttribute && el.getAttribute("aria-valuetext")) || "");
+                    if (!(Number.isFinite(minAttr) && minAttr < 0) && !/dB/i.test(rawText)) return null;
+                    const rawNow = el.getAttribute && el.getAttribute("aria-valuenow");
+                    if (rawNow !== null && rawNow !== "") {
+                        const num = parseFloat(rawNow);
+                        if (Number.isFinite(num) && num <= 0 && num >= -100) return num;
+                    }
+                    const m = rawText.match(/(-?\d+(?:\.\d+)?)\s*dB/i);
+                    if (m) {
+                        const num = parseFloat(m[1]);
+                        if (Number.isFinite(num) && num <= 0 && num >= -100) return num;
+                    }
+                    return null;
+                }
+
                 function applySliderReading(slider) {
                     if (!slider) return;
+                    const dbVal = readSensitivityDb(slider);
+                    if (dbVal !== null) {
+                        window.__landerSetDiscordVad(false, dbVal);
+                        return;
+                    }
                     const val = readSliderScalar(slider);
                     if (val !== null) {
                         window.__landerSetDiscordInputVol(val);
@@ -1265,7 +1313,7 @@ enum DesktopIdentityScripts {
 
                 const onSliderStart = (e) => {
                     const slider = findSliderNear(e.target);
-                    if (slider && isInputVolumeSlider(slider)) {
+                    if (slider && (isInputVolumeSlider(slider) || readSensitivityDb(slider) !== null)) {
                         bindSlider(slider);
                         if (!sliderMoveBound) {
                             sliderMoveBound = true;
@@ -1278,7 +1326,7 @@ enum DesktopIdentityScripts {
                 const onSliderEnd = (e) => {
                     detachSliderMove();
                     const sl = activeInputSlider || findSliderNear(e && e.target);
-                    if (sl && (sl === activeInputSlider || isInputVolumeSlider(sl))) {
+                    if (sl && (sl === activeInputSlider || isInputVolumeSlider(sl) || readSensitivityDb(sl) !== null)) {
                         applySliderReading(sl);
                         const raf = window.requestAnimationFrame || ((cb) => setTimeout(cb, 16));
                         raf(() => { applySliderReading(sl); });
@@ -1293,7 +1341,7 @@ enum DesktopIdentityScripts {
 
                 const onSliderInputOrChange = (e) => {
                     const slider = findSliderNear(e.target);
-                    if (slider && isInputVolumeSlider(slider)) {
+                    if (slider && (isInputVolumeSlider(slider) || readSensitivityDb(slider) !== null)) {
                         activeInputSlider = slider;
                         scheduleActiveSliderSync();
                     }
@@ -2845,7 +2893,12 @@ enum DesktopIdentityScripts {
                             op: "nativeState",
                             selfMute: Boolean(window.__landerVoiceSelfMute),
                             selfDeaf: Boolean(window.__landerVoiceSelfDeaf),
-                            remoteGain: effRemoteGain
+                            remoteGain: effRemoteGain,
+                            vadAuto: window.__landerDiscordVadAuto !== false,
+                            vadThresholdDb: (typeof window.__landerDiscordVadThresholdDb === "number" && isFinite(window.__landerDiscordVadThresholdDb))
+                                ? window.__landerDiscordVadThresholdDb
+                                : -50.0,
+                            mp3Playing: Boolean(window.__landerHookMp3Playing)
                         }).catch(function () {});
                     } catch (_) {}
                 }
