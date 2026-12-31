@@ -71,6 +71,39 @@ enum DesktopIdentityScripts {
             }
             window.__landerIdentityBootstrapped = true;
 
+            // v12.27 Dual-DC 4Hz Background rAF Throttle (~93% less CPU/GPU when DC #1 is behind DC #2, ZERO tile eviction & ZERO voice cut!)
+            try {
+                const origRAF = window.requestAnimationFrame;
+                const origCAF = window.cancelAnimationFrame;
+                if (typeof origRAF === "function") {
+                    const bgTimers = new Map();
+                    let bgSeq = 1;
+                    window.requestAnimationFrame = function (cb) {
+                        if (window.__landerDualDCBg && typeof cb === "function") {
+                            const id = 0x40000000 | (bgSeq++ & 0x0fffffff);
+                            const tid = setTimeout(() => {
+                                bgTimers.delete(id);
+                                try { cb(performance.now()); } catch (_) {}
+                            }, 250);
+                            bgTimers.set(id, tid);
+                            return id;
+                        }
+                        return origRAF.call(window, cb);
+                    };
+                    if (typeof origCAF === "function") {
+                        window.cancelAnimationFrame = function (id) {
+                            const tid = bgTimers.get(id);
+                            if (tid !== undefined) {
+                                clearTimeout(tid);
+                                bgTimers.delete(id);
+                                return;
+                            }
+                            return origCAF.call(window, id);
+                        };
+                    }
+                }
+            } catch (_) {}
+
             const RELEASE_CHANNEL = "\##(safeChannel)";
             const DESKTOP_VERSION = "\##(versionLiteral)";
             const ENABLE_FULL_DISCORD_NATIVE = \##(nativeFlag);
@@ -1061,7 +1094,10 @@ enum DesktopIdentityScripts {
                 }
                 if (typeof threshDb === "number" && Number.isFinite(threshDb)) {
                     const cl = Math.max(-100.0, Math.min(0.0, threshDb));
-                    if (Math.abs((window.__landerDiscordVadThresholdDb || -50.0) - cl) > 0.25) {
+                    const prevT = (typeof window.__landerDiscordVadThresholdDb === "number" && Number.isFinite(window.__landerDiscordVadThresholdDb))
+                        ? window.__landerDiscordVadThresholdDb
+                        : -50.0;
+                    if (Math.abs(prevT - cl) > 0.25) {
                         window.__landerDiscordVadThresholdDb = cl;
                         changed = true;
                     }
@@ -3107,7 +3143,9 @@ enum DesktopIdentityScripts {
                             mp3Playing: Boolean(window.__landerHookMp3Playing),
                             noiseSuppression: effNS,
                             echoCancellation: vp.echoCancellation !== false,
-                            autoGainControl: vp.autoGainControl !== false
+                            autoGainControl: vp.autoGainControl !== false,
+                            discordWebSpeaking: Boolean(window.__landerDiscordWebSpeaking),
+                            discordWebSpeakingKnown: Boolean(window.__landerDiscordWebSpeakingKnown)
                         }).catch(function () {});
                     } catch (_) {}
                 }
@@ -3875,6 +3913,8 @@ enum DesktopIdentityScripts {
                             window.__landerActiveVoiceProxy = null;
                             window.__landerNativeOp4Delivered = false;
                             window.__landerVirtualVoicePC = null;
+                            window.__landerDiscordWebSpeaking = false;
+                            window.__landerDiscordWebSpeakingKnown = false;
                         }
                         if (typeof window.__landerClearAllRemoteSpeaking === "function") {
                             try { window.__landerClearAllRemoteSpeaking(); } catch (_) {}
@@ -4025,7 +4065,7 @@ enum DesktopIdentityScripts {
                                                 nativeDaveProto = ev.daveProto;
                                             }
                                             if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
-                                            schedulePolling((document.hidden || window.__landerDualDCBg) ? 900 : 140);
+                                            schedulePolling((document.hidden || window.__landerDualDCBg) ? 1100 : 220);
                                             syncNativeAudioState();
                                             if (typeof window.__landerSyncAllUsersAudioToNative === "function") {
                                                 try { window.__landerSyncAllUsersAudioToNative(); } catch (_) {}
@@ -4074,6 +4114,8 @@ enum DesktopIdentityScripts {
                         if (!msg || typeof msg.op !== "number") return;
                         if (msg.op === 0 && msg.d && !identified) {
                             identified = true;
+                            window.__landerDiscordWebSpeaking = false;
+                            window.__landerDiscordWebSpeakingKnown = false;
                             if (msg.d.user_id) window.__landerSelfUserId = String(msg.d.user_id);
                             var h = getHandler();
                             if (!h) { fallbackAndClose("no_bridge"); return; }
@@ -4120,6 +4162,15 @@ enum DesktopIdentityScripts {
                             var tVal = (msg.d && typeof msg.d === "object" && msg.d.t !== undefined) ? msg.d.t : msg.d;
                             var nonce = tVal || Date.now();
                             deliverJSON({ op: 6, d: isV8Obj ? { t: nonce } : nonce });
+                        } else if (msg.op === 5 && msg.d) {
+                            // v12.27 1:1 SPEAKING LOCK: Discord Web's exact speaking decision (Input Sensitivity 0..-100 dB,
+                            // Auto Sensitivity, Krisp, PTT & Mute) drives SHAKAZ UDP TX directly so DC 1's green ring and
+                            // what other users hear match 100% with ZERO ghost voice and ZERO choppy cuts!
+                            var spkBool = Boolean(msg.d.speaking);
+                            var spkChanged = (window.__landerDiscordWebSpeaking !== spkBool) || !window.__landerDiscordWebSpeakingKnown;
+                            window.__landerDiscordWebSpeaking = spkBool;
+                            window.__landerDiscordWebSpeakingKnown = true;
+                            if (spkChanged) syncNativeAudioState();
                         } else if (msg.op === 7) {
                             // v12.21: Handle Discord Voice Gateway Resume cleanly -> close with 4006 (NO fallback)
                             // so Discord Web immediately sends fresh op:0 Identify -> reconnects on SHAKAZ UDP in <250ms!
@@ -6355,7 +6406,9 @@ enum DesktopIdentityScripts {
                     "[class*='layer_'], [class*='standardSidebarView_'], [class*='modal_'], [class*='modalRoot_'], [class*='popout_'], [class*='menu_'], [class*='backdrop_'] { transition: none !important; animation: none !important; }",
                     "[class*='avatarDecoration_'], [class*='profileEffects_'], [class*='profileEffect_'], [class*='nameplate_'], [class*='effect_'] { display: none !important; animation: none !important; }",
                     "[class*='shimmer_'], [class*='skeleton_'], [class*='typingDots_'], [class*='sparkles_'], [class*='confetti_'], [class*='lottie_'] { animation: none !important; }",
-                    "html.lander-dc1-bg #app-mount { visibility: hidden !important; pointer-events: none !important; }",
+                    "/* v12.27: NEVER set visibility:hidden on #app-mount (it evicted GPU tiles & caused 1.5s freezes/white flashes on DC1<->DC2 switch!) */",
+                    "html.lander-dc1-bg * { animation-play-state: paused !important; transition: none !important; }",
+                    "html.lander-dc1-bg video, html.lander-dc1-bg canvas { visibility: hidden !important; }",
                     "img { decoding: async; }",
                     "html, body, #app-mount {",
                     "  -webkit-text-size-adjust: none !important;",

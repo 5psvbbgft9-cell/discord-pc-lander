@@ -259,7 +259,7 @@ final class DesktopWebController: ObservableObject {
         let enabled = prefs.bgDisplayMode != .off
         if let webView = containerView?.webView {
             let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
-            webView.isOpaque = !enabled
+            webView.isOpaque = false
             webView.backgroundColor = enabled ? .clear : discordDark
             webView.scrollView.backgroundColor = enabled ? .clear : discordDark
             containerView?.refreshPillarboxAppearance()
@@ -1422,57 +1422,57 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
             maxVirtualHeight = 2000.0
             maxVirtualArea = 3_400_000.0 * memFactor
             if is2xDisplay {
-                pureMaxWidth = 1480.0
-                pureMaxHeight = 860.0
-                pureMaxArea = 1_240_000.0 * memFactor
-                maxPhysWidth = 1140.0
-                maxPhysHeight = 660.0
-                maxPhysArea = 660_000.0 * memFactor
+                pureMaxWidth = 1420.0
+                pureMaxHeight = 820.0
+                pureMaxArea = 1_140_000.0 * memFactor
+                maxPhysWidth = 1080.0
+                maxPhysHeight = 620.0
+                maxPhysArea = 600_000.0 * memFactor
             } else {
-                pureMaxWidth = max(1240.0, screenLongPt)
-                pureMaxHeight = max(720.0, screenShortPt)
-                pureMaxArea = max(860_000.0, screenAreaPt2 + 2000.0) * memFactor
-                maxPhysWidth = max(980.0, screenLongPt)
-                maxPhysHeight = max(580.0, screenShortPt)
-                maxPhysArea = max(480_000.0, screenAreaPt2 + 2000.0) * memFactor
+                pureMaxWidth = max(1180.0, screenLongPt)
+                pureMaxHeight = max(680.0, screenShortPt)
+                pureMaxArea = max(780_000.0, screenAreaPt2 + 2000.0) * memFactor
+                maxPhysWidth = max(920.0, screenLongPt)
+                maxPhysHeight = max(540.0, screenShortPt)
+                maxPhysArea = max(440_000.0, screenAreaPt2 + 2000.0) * memFactor
             }
         } else if ramGB <= 6.5 {
             maxVirtualWidth = 3440.0
             maxVirtualHeight = 2200.0
             maxVirtualArea = 5_400_000.0 * memFactor
             if is2xDisplay {
-                pureMaxWidth = 1520.0
-                pureMaxHeight = 880.0
-                pureMaxArea = 1_300_000.0 * memFactor
-                maxPhysWidth = 1180.0
-                maxPhysHeight = 680.0
-                maxPhysArea = 700_000.0 * memFactor
+                pureMaxWidth = 1480.0
+                pureMaxHeight = 850.0
+                pureMaxArea = 1_220_000.0 * memFactor
+                maxPhysWidth = 1120.0
+                maxPhysHeight = 640.0
+                maxPhysArea = 640_000.0 * memFactor
             } else {
-                pureMaxWidth = max(1320.0, screenLongPt)
-                pureMaxHeight = max(760.0, screenShortPt)
-                pureMaxArea = max(980_000.0, screenAreaPt2 + 2000.0) * memFactor
-                maxPhysWidth = max(1080.0, screenLongPt)
-                maxPhysHeight = max(630.0, screenShortPt)
-                maxPhysArea = max(580_000.0, screenAreaPt2 + 2000.0) * memFactor
+                pureMaxWidth = max(1240.0, screenLongPt)
+                pureMaxHeight = max(720.0, screenShortPt)
+                pureMaxArea = max(860_000.0, screenAreaPt2 + 2000.0) * memFactor
+                maxPhysWidth = max(1020.0, screenLongPt)
+                maxPhysHeight = max(600.0, screenShortPt)
+                maxPhysArea = max(520_000.0, screenAreaPt2 + 2000.0) * memFactor
             }
         } else {
             maxVirtualWidth = 4096.0
             maxVirtualHeight = 2560.0
             maxVirtualArea = 8_500_000.0 * memFactor
             if is2xDisplay {
-                pureMaxWidth = 1600.0
-                pureMaxHeight = 920.0
-                pureMaxArea = 1_440_000.0 * memFactor
-                maxPhysWidth = 1240.0
-                maxPhysHeight = 720.0
-                maxPhysArea = 780_000.0 * memFactor
+                pureMaxWidth = 1540.0
+                pureMaxHeight = 880.0
+                pureMaxArea = 1_320_000.0 * memFactor
+                maxPhysWidth = 1180.0
+                maxPhysHeight = 680.0
+                maxPhysArea = 700_000.0 * memFactor
             } else {
-                pureMaxWidth = max(1380.0, screenLongPt)
-                pureMaxHeight = max(800.0, screenShortPt)
-                pureMaxArea = max(1_080_000.0, screenAreaPt2 + 2000.0) * memFactor
-                maxPhysWidth = max(1180.0, screenLongPt)
-                maxPhysHeight = max(680.0, screenShortPt)
-                maxPhysArea = max(680_000.0, screenAreaPt2 + 2000.0) * memFactor
+                pureMaxWidth = max(1300.0, screenLongPt)
+                pureMaxHeight = max(750.0, screenShortPt)
+                pureMaxArea = max(960_000.0, screenAreaPt2 + 2000.0) * memFactor
+                maxPhysWidth = max(1100.0, screenLongPt)
+                maxPhysHeight = max(640.0, screenShortPt)
+                maxPhysArea = max(600_000.0, screenAreaPt2 + 2000.0) * memFactor
             }
         }
 
@@ -1823,7 +1823,7 @@ struct DesktopWebView: UIViewRepresentable {
             ? DesktopIdentityScripts.desktopUserAgent
             : DesktopIdentityScripts.oauthUserAgent
         let bgEnabled = DiscordPreferences.shared.bgDisplayMode != .off
-        webView.isOpaque = !bgEnabled
+        webView.isOpaque = false
         webView.backgroundColor = bgEnabled ? .clear : discordDark
         webView.scrollView.backgroundColor = bgEnabled ? .clear : discordDark
         webView.scrollView.decelerationRate = .normal
@@ -2502,6 +2502,8 @@ struct DesktopWebView: UIViewRepresentable {
                     let nsOn = body["noiseSuppression"] as? Bool
                     let ecOn = body["echoCancellation"] as? Bool
                     let agcOn = body["autoGainControl"] as? Bool
+                    let webSpk = body["discordWebSpeaking"] as? Bool
+                    let webSpkKnown = body["discordWebSpeakingKnown"] as? Bool
                     DiscordNativeVoiceEngine.shared.setAudioState(
                         selfMute: sMute,
                         selfDeaf: sDeaf,
@@ -2511,7 +2513,9 @@ struct DesktopWebView: UIViewRepresentable {
                         mp3Playing: mp3On,
                         noiseSuppression: nsOn,
                         echoCancellation: ecOn,
-                        autoGainControl: agcOn
+                        autoGainControl: agcOn,
+                        discordWebSpeaking: webSpk,
+                        discordWebSpeakingKnown: webSpkKnown
                     )
                     replyHandler(["ok": true], nil)
                 case "nativeUserAudio":

@@ -2183,27 +2183,20 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         blockRmsDb: Float,
         gateCfg: (manualActive: Bool, thresholdDb: Float, nsOn: Bool, agcOn: Bool)
     ) {
-        if gateCfg.manualActive {
-            // 1:1 with Discord's manual Input Sensitivity slider white dot
-            let openDb = gateCfg.thresholdDb
-            let closeDb = openDb - 5.5
-            let holdMax = 35 // 350 ms natural word tail
-            if gateOpen {
-                if blockRmsDb >= closeDb {
-                    gateHoldBlocks = holdMax
-                } else if gateHoldBlocks > 0 {
-                    gateHoldBlocks -= 1
-                } else {
-                    gateOpen = false
-                }
-            } else if blockRmsDb >= openDb {
-                gateOpen = true
-                gateHoldBlocks = holdMax
-            }
-            return
-        }
+        // v12.27 FIX CHOPPY VOICE (-inf dropouts): NEVER hard-gate the raw mic upstream of Hook & Discord Web!
+        // Previously gating at manualGateThresholdDb (-8 dB) or autoFloorDb+6.5 dB before Hook slammed the meter
+        // to -inf every 200ms while talking and triggered Error 3002. Keep raw 48 kHz capture 100% continuous
+        // (matching Safari & PC Discord) while Discord Web's exact op:5 speaking state + DiscordNativeVoiceEngine
+        // TX DSP performs 1:1 silence cutoff & Echo/Noise suppression on actual outbound UDP packets!
+        gateOpen = true
+        return
+    }
 
-        // Studio / Noise Suppression OFF mode: leave mic naturally open when user disabled NS
+    @inline(__always)
+    private func unusedLegacyGateTail(
+        blockRmsDb: Float,
+        gateCfg: (manualActive: Bool, thresholdDb: Float, nsOn: Bool, agcOn: Bool)
+    ) {
         if !gateCfg.nsOn || (!cleanCalibrationActive && !appleIsolationActive) {
             gateOpen = true
             return

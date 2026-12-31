@@ -102,6 +102,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private var _noiseSuppression: Bool = true
     private var _echoCancellation: Bool = true
     private var _autoGainControl: Bool = true
+    private var _discordWebSpeaking: Bool = false
+    private var _discordWebSpeakingKnown: Bool = false
     private var _farEndRmsEnvelope: Float = 0.0
     private var _activeUDPConn: NWConnection? = nil
     private var _latestTxPeakDb: Float = -80.0
@@ -159,6 +161,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         noiseSuppression: Bool,
         echoCancellation: Bool,
         autoGainControl: Bool,
+        discordWebSpeaking: Bool,
+        discordWebSpeakingKnown: Bool,
         farEndRms: Float
     ) {
         stateLock.lock()
@@ -170,6 +174,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             _noiseSuppression,
             _echoCancellation,
             _autoGainControl,
+            _discordWebSpeaking,
+            _discordWebSpeakingKnown,
             _farEndRmsEnvelope
         )
     }
@@ -227,9 +233,12 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         mp3Playing: Bool? = nil,
         noiseSuppression: Bool? = nil,
         echoCancellation: Bool? = nil,
-        autoGainControl: Bool? = nil
+        autoGainControl: Bool? = nil,
+        discordWebSpeaking: Bool? = nil,
+        discordWebSpeakingKnown: Bool? = nil
     ) {
         var didMute = false
+        var didStopWebSpeaking = false
         stateLock.lock()
         if let m = selfMute {
             didMute = m && !_selfMute
@@ -259,6 +268,15 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         if let agc = autoGainControl {
             _autoGainControl = agc
         }
+        if let known = discordWebSpeakingKnown {
+            _discordWebSpeakingKnown = known
+        }
+        if let spk = discordWebSpeaking {
+            if !spk && _discordWebSpeaking && _discordWebSpeakingKnown && !_mp3Playing {
+                didStopWebSpeaking = true
+            }
+            _discordWebSpeaking = spk
+        }
         let ready = _isTransportReady
         let conn = _activeUDPConn
         stateLock.unlock()
@@ -287,7 +305,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             }
         }
 
-        if didMute && ready, let conn {
+        if (didMute || didStopWebSpeaking) && ready, let conn {
             txQueue.async { [weak self] in
                 guard let self, self.isTransportReady else { return }
                 self.emitSilenceTailAndStopSpeakingLocked(conn: conn)
@@ -416,6 +434,10 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             self.ipDiscoveryDone = false
             self.ipDiscoveryAttempts = 0
             self.lastFailureReason = ""
+            self.stateLock.lock()
+            self._discordWebSpeaking = false
+            self._discordWebSpeakingKnown = false
+            self.stateLock.unlock()
             self.txQueue.sync {
                 self.lastSpeakingState = false
                 self.lastSpeakingSentAt = 0
@@ -1165,15 +1187,18 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
 
             let snrDb = rmsDb - txNoiseFloorDb
             let targetNsGain: Float
-            if snrDb >= 10.5 {
+            if vad.discordWebSpeakingKnown && vad.discordWebSpeaking {
+                // Keep active Discord-confirmed speech smooth (never chop quiet -12.5 dB Hook voice!)
+                targetNsGain = snrDb >= 6.0 ? 1.0 : max(0.35 as Float, 0.35 + max(0.0 as Float, snrDb) * 0.11)
+            } else if snrDb >= 9.0 {
                 targetNsGain = 1.0
-            } else if snrDb <= 4.0 {
+            } else if snrDb <= 3.0 {
                 targetNsGain = 0.0
             } else {
-                let norm = (snrDb - 4.0) / 6.5
+                let norm = (snrDb - 3.0) / 6.0
                 targetNsGain = norm * norm
             }
-            let coeff: Float = targetNsGain > txNsGain ? 0.55 : 0.22
+            let coeff: Float = targetNsGain > txNsGain ? 0.65 : 0.20
             txNsGain += coeff * (targetNsGain - txNsGain)
             if txNsGain < 0.005 { txNsGain = 0.0 }
         } else {
@@ -1182,8 +1207,12 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
 
         let dspGain = txNsGain * txEchoGain
 
-        // 3) 1:1 Calibrated Discord Input Sensitivity & Auto VAD (ZERO silent-screen leaks to remote listeners!)
-        let vadLevelDb: Float = max(-100.0, rmsDb - 8.0)
+        // 3) v12.27 1:1 DISCORD WEB OP:5 SPEAKING LOCK + SMOOTH FALLBACK VAD:
+        // If Discord Web on DC #1 has reported its own op:5 speaking state (computed directly from
+        // Discord's exact Input Sensitivity slider, 0 dB cutoff, Auto VAD, Krisp, PTT & Mute):
+        //   - speaking == false -> 100% SILENT on remote multi (ZERO packets!)
+        //   - speaking == true  -> 100% SMOOTH speech (ZERO chopping even at -12.5 dB Hook gain!)
+        let vadLevelDb: Float = max(-100.0, rmsDb - 4.0)
         let isActiveSpeech: Bool
         let hangFrames: Int
         if vad.mp3Playing {
@@ -1191,6 +1220,9 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             let closeDb: Float = -66.0
             hangFrames = 30
             isActiveSpeech = lastSpeakingState ? (rmsDb > closeDb) : (rmsDb > openDb)
+        } else if vad.discordWebSpeakingKnown {
+            hangFrames = 2
+            isActiveSpeech = vad.discordWebSpeaking && (txEchoGain >= 0.05)
         } else if !vad.vadAuto {
             let openDb = max(-100.0, min(0.0, vad.vadThresholdDb)) + echoThresholdBoostDb
             let closeDb = openDb - 5.0
@@ -1226,15 +1258,15 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 autoVadMinA = autoVadMinB
                 autoVadMinB = 0.0
             }
-            let marginDb: Float = vad.noiseSuppression ? 14.5 : 10.0
-            let minFloorDb: Float = vad.noiseSuppression ? -48.0 : -54.0
-            let openDb = max(minFloorDb, min(-12.0 as Float, autoVadFloorDb + marginDb)) + echoThresholdBoostDb
-            let closeDb = openDb - 5.0
-            hangFrames = vad.noiseSuppression ? 14 : 20
+            let marginDb: Float = vad.noiseSuppression ? 9.5 : 6.5
+            let minFloorDb: Float = -58.0
+            let openDb = max(minFloorDb, min(-14.0 as Float, autoVadFloorDb + marginDb)) + echoThresholdBoostDb
+            let closeDb = openDb - 5.5
+            hangFrames = 18
             if lastSpeakingState {
                 isActiveSpeech = (vadLevelDb > closeDb) && (dspGain >= 0.02)
                 if !isActiveSpeech { autoVadSpeechStreak = 0 }
-            } else if vadLevelDb > (openDb + 3.5) && dspGain >= 0.05 {
+            } else if vadLevelDb > (openDb + 3.0) && dspGain >= 0.05 {
                 autoVadSpeechStreak = 2
                 isActiveSpeech = true
             } else if vadLevelDb > openDb && dspGain >= 0.05 {

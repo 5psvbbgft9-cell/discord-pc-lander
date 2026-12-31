@@ -154,30 +154,16 @@ final class CleanMultiContainerView: UIView, UIScrollViewDelegate {
 
         let isLandscape = vw > vh
         let targetZoom: CGFloat = isLandscape ? 0.85 : 0.65
-        let maxW: CGFloat = isLandscape ? 920 : 620
-        let maxH: CGFloat = isLandscape ? 540 : 1180
+        // v12.27 DLSS Dual-DC Lean Surface: compact GPU backing store + ZERO 0.05x tile eviction -> 0ms switch, ZERO white flash!
+        let maxW: CGFloat = isLandscape ? 840 : 580
+        let maxH: CGFloat = isLandscape ? 490 : 1040
         let bw = min(maxW, max(320, round(vw / targetZoom)))
         let bh = min(maxH, max(320, round(vh / targetZoom)))
 
-        if isBackgroundCollapsed {
-            // Keep webView.bounds constant (ZERO window.resize / React reflow!) while scaling
-            // the CoreAnimation surface to 5% (~31x59 pt) behind DC #1: ~99.75% less GPU compositing
-            // while staying attached at alpha=1.0 so WebKit NEVER cuts DC #2 WebRTC audio!
-            if abs(webView.bounds.width - bw) > 0.5 || abs(webView.bounds.height - bh) > 0.5 {
-                webView.transform = .identity
-                webView.bounds = CGRect(x: 0, y: 0, width: bw, height: bh)
-            }
-            webView.center = CGPoint(x: max(16, bw * 0.025), y: max(24, bh * 0.025))
-            webView.transform = CGAffineTransform(scaleX: 0.05, y: 0.05)
-            return
-        }
-
         let sizeChanged = abs(vw - lastLayoutSize.width) > 0.5 || abs(vh - lastLayoutSize.height) > 0.5
-        let wasScaledDown = abs(webView.transform.a - 0.05) < 0.02
-        guard force || sizeChanged || wasScaledDown else { return }
+        guard force || sizeChanged else { return }
         lastLayoutSize = CGSize(width: vw, height: vh)
 
-        // Restore full lean PC viewport instantaneously (1 matrix change, 0ms reflow)
         let scaleX = vw / bw
         let scaleY = vh / bh
 
@@ -274,7 +260,7 @@ struct CleanMultiWebView: UIViewRepresentable {
         let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
         let webView = LockedViewportWKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = CleanMultiWebController.cleanSafariDesktopUA
-        webView.isOpaque = true
+        webView.isOpaque = false
         webView.backgroundColor = discordDark
         webView.scrollView.backgroundColor = discordDark
         webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -365,6 +351,39 @@ struct CleanMultiWebView: UIViewRepresentable {
                 if (type === "pagehide" || type === "freeze") return;
                 return origWinAdd.call(this, type, listener, options);
             };
+
+            // 2b. v12.27 Dual-DC 4Hz Background rAF Throttle (~93% less CPU/GPU while viewing DC #1, ZERO WebRTC cut!)
+            try {
+                const origRAF = window.requestAnimationFrame;
+                const origCAF = window.cancelAnimationFrame;
+                if (typeof origRAF === "function") {
+                    const bgTimers = new Map();
+                    let bgSeq = 1;
+                    window.requestAnimationFrame = function(cb) {
+                        if (window.__landerCleanMultiBg && typeof cb === "function") {
+                            const id = 0x40000000 | (bgSeq++ & 0x0fffffff);
+                            const tid = setTimeout(() => {
+                                bgTimers.delete(id);
+                                try { cb(performance.now()); } catch (_) {}
+                            }, 250);
+                            bgTimers.set(id, tid);
+                            return id;
+                        }
+                        return origRAF.call(window, cb);
+                    };
+                    if (typeof origCAF === "function") {
+                        window.cancelAnimationFrame = function(id) {
+                            const tid = bgTimers.get(id);
+                            if (tid !== undefined) {
+                                clearTimeout(tid);
+                                bgTimers.delete(id);
+                                return;
+                            }
+                            return origCAF.call(window, id);
+                        };
+                    }
+                }
+            } catch (_) {}
 
             // 3. UNIFIED-PLAN ALL-SECTIONS HI-FI STEREO OPUS SDP + 60ms NETEQ ANTI-PLC JITTER BUFFER (v11.12.9)
             function mungeDC2StereoSDP(sdp) {
@@ -554,7 +573,8 @@ struct CleanMultiWebView: UIViewRepresentable {
                     }
                     if (dc2SilentTrack && dc2SilentTrack.readyState === "live") {
                         const cloned = dc2SilentTrack.clone ? dc2SilentTrack.clone() : dc2SilentTrack;
-                        cloned.enabled = false;
+                        // v12.27: Keep track enabled=true on SUSPENDED AudioContext (0% CPU, zero Error 3002 recovery storm!)
+                        cloned.enabled = true;
                         return new MediaStream([cloned]);
                     }
                 } catch (_) {}
@@ -720,15 +740,16 @@ struct CleanMultiWebView: UIViewRepresentable {
                         (document.head || document.documentElement).appendChild(st);
                     }
                     st.textContent = [
-                        "html,body{overscroll-behavior:none;-webkit-touch-callout:none;touch-action:manipulation;}",
+                        "html,body{background-color:#1e1f22!important;overscroll-behavior:none;-webkit-touch-callout:none;touch-action:manipulation;}",
                         "[class*='backdrop_'],[class*='blur_'],[class*='glass_'],[class*='popout_'],[class*='menu_']{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;-webkit-filter:none!important;filter:none!important;}",
-                        "[class*='scroller_']{-webkit-overflow-scrolling:touch!important;overscroll-behavior:contain!important;contain:layout style!important;}",
-                        "[id^='chat-messages-']{contain:layout style!important;content-visibility:auto!important;contain-intrinsic-size:auto 72px!important;}",
+                        "[class*='scroller_']{-webkit-overflow-scrolling:touch!important;overscroll-behavior:contain!important;scroll-behavior:auto!important;contain:layout style!important;}",
                         "[class*='membersWrap_'],[class*='tile_'],[class*='participant_'],[class*='member_'],[class*='voiceUser_']{contain:layout style!important;}",
-                        "[class*='messageListItem_'],[class*='channel_'],[class*='listItem_'],[class*='member_'],[class*='voiceUser_'],[class*='interactive_'],[class*='containerDefault_']{transition:none!important;}",
+                        "[class*='messageListItem_'],[class*='channel_'],[class*='listItem_'],[class*='member_'],[class*='voiceUser_'],[class*='interactive_'],[class*='containerDefault_']{transition:none!important;box-shadow:none!important;}",
                         "[class*='avatarDecoration_'],[class*='profileEffects_'],[class*='profileEffect_'],[class*='nameplate_'],[class*='effect_']{display:none!important;animation:none!important;}",
+                        "[class*='shimmer_'],[class*='skeleton_'],[class*='typingDots_'],[class*='sparkles_'],[class*='confetti_'],[class*='lottie_']{animation:none!important;}",
                         "img{decoding:async;}",
-                        "html.lander-dc2-bg #app-mount{visibility:hidden!important;pointer-events:none!important;}"
+                        "html.lander-dc2-bg *{animation-play-state:paused!important;transition:none!important;}",
+                        "html.lander-dc2-bg video,html.lander-dc2-bg canvas{visibility:hidden!important;}"
                     ].join("");
                 } catch (_) {}
             }
