@@ -778,6 +778,14 @@ struct StealthHookWebView: UIViewRepresentable {
                             peakHoldAt = 0;
                             window.__landerNativeVoiceFallback = false;
                             window.__landerNativeVoiceFallbackAt = 0;
+                            window.__landerLiveTxPeakDb = -80;
+                            window.__landerLiveTxRmsDb = -80;
+                            window.__landerLiveTxPeakAt = 0;
+                            if (window.__landerShakazTapStats) {
+                                window.__landerShakazTapStats.peakF32 = 0;
+                                window.__landerShakazTapStats.peakDb = -80;
+                                window.__landerShakazTapStats.peakAt = 0;
+                            }
                         });
                     }
 

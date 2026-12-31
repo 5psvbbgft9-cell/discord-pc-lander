@@ -1389,19 +1389,17 @@ final class DiscordVoiceModule: ObservableObject {
         // Stage 1: Apple built-in Neural Engine AUSoundIsolation (kAudioUnitSubType_AUSoundIsolation / 'vois')
         //          inserted ONLY on the mic input branch inside AVAudioEngine (never touches A2DP output!).
         // Stage 2: Clean unity-gain RemoteIO fallback (never silent, never boosts background noise by +6 dB).
-        // v12.21 APPLE HARDWARE VOICEPROCESSINGIO (AGC OFF + DUCKING MIN + .BOTTOM OMNI MIC + A2DP):
-        // Engage Apple's hardware VoiceProcessingIO Noise Suppression + AEC ALWAYS when voice isolation
-        // is enabled (default ON), with isVoiceProcessingAGCEnabled = false (ZERO +25 dB fan pumping!),
-        // duckingLevel = .min (ZERO call volume ducking!), and .bottom omnidirectional mic (ZERO muffling!),
-        // while keeping AVAudioSession in .default + [.allowBluetoothA2DP, .mixWithOthers] (NO HFP downgrade!).
-        // If VPIO ever fails or triggers HFP on any headset, nativeMicHealthTask falls back to Stage 2 cleanly.
-        let useAppleVPIO = wantIsolation && (nativeMicIsolationStage == 0)
+        // v12.22 RESTORED ORIGINAL CLEAN MIC (v12.10 RemoteIO, ZERO VPIO, ZERO gate, ZERO muffling):
+        // Keeps the single unified AVAudioEngine (rxNode -> 48 kHz Stereo BT A2DP) + clean .bottom
+        // omnidirectional built-in mic directly into the original DC-blocker / 80 Hz HPF / +1.8 dB presence
+        // / 2.05x headroom chain at full 48 kHz (21 ms zero-drop FIFO IPC batching preserved).
+        _ = wantIsolation
         beginDirectUnifiedAudioEngine(
             btPresentNow: btPresentNow,
             generation: generation,
             appleIsolationUnit: nil,
-            useAppleVPIO: useAppleVPIO,
-            useFallbackExpander: wantIsolation
+            useAppleVPIO: false,
+            useFallbackExpander: false
         )
     }
 
@@ -1749,14 +1747,11 @@ final class DiscordVoiceModule: ObservableObject {
             nativeMicPacketsSent = 0
             nativeMicInputLevelDB = -80.0
             if vpioEnabled {
-                let ccActive = (AVCaptureDevice.activeMicrophoneMode == .voiceIsolation)
-                nativeMicIsolationLabel = ccActive ? "Apple Aislamiento Neural" : "Apple VPIO Sin AGC"
+                nativeMicIsolationLabel = "Apple VPIO"
             } else if attachedIsolationUnit != nil {
-                nativeMicIsolationLabel = "Apple ML (AUSoundIsolation)"
-            } else if isolationWanted {
-                nativeMicIsolationLabel = "Estudio 48 kHz · Limpio"
+                nativeMicIsolationLabel = "Apple ML"
             } else {
-                nativeMicIsolationLabel = "Raw 48 kHz Sin Filtro"
+                nativeMicIsolationLabel = "Directo 48 kHz (Original)"
             }
             refreshActiveRouteName()
             syncRegistryStatus()
@@ -2225,46 +2220,28 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         if abs(hwSr - cachedSampleRate) > 1.0 {
             cachedSampleRate = hwSr
             let srFloat = Float(hwSr)
-            // Gentle 80 Hz 2nd-order Butterworth HPF cuts sub-bass fan thump while keeping 100% of 100 Hz..20 kHz voice!
-            let fc: Float = 80.0
-            let w0 = 2.0 * Float.pi * fc / srFloat
-            let cw = cosf(w0)
-            let sw = sinf(w0)
-            let alpha = sw / 1.41421356
-            let a0 = 1.0 + alpha
-            hpB0 = ((1.0 + cw) * 0.5) / a0
-            hpB1 = -(1.0 + cw) / a0
-            hpB2 = hpB0
-            hpA1 = (-2.0 * cw) / a0
-            hpA2 = (1.0 - alpha) / a0
-            hpX1 = 0.0; hpX2 = 0.0; hpY1 = 0.0; hpY2 = 0.0
-            blockSamples = max(160, Int((hwSr * 0.010).rounded()))
-            blockSqSum = 0.0
-            blockCount = 0
-            alphaAtk = 1.0 - expf(-1.0 / (0.0025 * srFloat))
-            alphaRel = 1.0 - expf(-1.0 / (0.045 * srFloat))
+            // Original v12.10 clean 80 Hz 1st-order HPF + 1.8 kHz presence shelf (zero gate, zero muffling)
+            hpB0 = 1.0 / (1.0 + (2.0 * Float.pi * 80.0) / srFloat)
+            hpB1 = 1.0 - expf((-2.0 * Float.pi * 1_800.0) / srFloat)
+            hpX1 = 0.0; hpY1 = 0.0; hpY2 = 0.0
             accumulatedSamples = 0
             accumulatedPeak = 0.0
         }
 
         var dcX = dcPrevX
         var dcY = dcPrevY
-        var x1 = hpX1, x2 = hpX2, y1 = hpY1, y2 = hpY2
-        let b0 = hpB0, b1 = hpB1, b2 = hpB2, a1 = hpA1, a2 = hpA2
+        var hpX = hpX1
+        var hpY = hpY1
+        var lp = hpY2
+        let hpA = hpB0
+        let lpA = hpB1
 
-        // v12.21: With Apple VPIO AGC OFF, +4.9 dB (1.75x) gives full natural voice while VPIO crushes fan noise!
-        let preampGain: Float = appleIsolationActive ? 1.75 : 1.65
-        let gateCfg = readGate()
-        let atk = alphaAtk
-        let rel = alphaRel
-        let bTarget = blockSamples
-        let invBlock = 1.0 / Float(bTarget)
-        var bSq = blockSqSum
-        var bCnt = blockCount
-        var gGain = gateGain
-
+        // Original v12.10 Pro clean baseline: +6.2 dB headroom lift + +1.8 dB voice presence clarity
+        // with transparent soft-knee tanh ceiling (0.995) — zero noise gate, zero spectral muffling!
+        let baseGain: Float = 2.05
+        let presenceBoost: Float = 0.26
         let limiterKnee: Float = 0.90
-        let limiterHeadroom: Float = 0.085
+        let limiterHeadroom: Float = 0.095
 
         var emitted: [EncodedChunk] = []
         let target = targetChunkSamples
@@ -2277,44 +2254,29 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
                 batchNonZero = true
             }
 
-            // 1. DC-blocker + gentle 80 Hz HPF (100% flat 100 Hz..20 kHz!)
-            let dcOut = x - dcX + 0.996 * dcY
+            // 1. DC-blocker: y[n] = x[n] - x[n-1] + 0.995 * y[n-1]
+            let dcOut = x - dcX + 0.995 * dcY
             dcX = x
             dcY = dcOut
 
-            let hpOut = b0 * dcOut + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
-            x2 = x1; x1 = dcOut
-            y2 = y1; y1 = hpOut
+            // 2. 80 Hz 1st-order high-pass filter to clear handling/breath rumble
+            let hpOut = hpA * (hpY + dcOut - hpX)
+            hpX = dcOut
+            hpY = hpOut
 
-            // 2. Clean fixed linear preamp
-            let gained = hpOut * preampGain
+            // 3. Clean voice presence lift (+1.8 dB clarity shelf above ~1.8 kHz)
+            lp += lpA * (hpOut - lp)
+            let present = hpOut + presenceBoost * (hpOut - lp)
 
-            // 3. 10 ms RMS block tracker -> single adaptive/manual gate (outputs pure 0.0 in silence!)
-            bSq += gained * gained
-            bCnt += 1
-            if bCnt >= bTarget {
-                let meanSq = bSq * invBlock
-                let rmsDb: Float = meanSq > 1e-9 ? max(-90.0, 10.0 * log10f(meanSq)) : -90.0
-                updateGateBlock(blockRmsDb: rmsDb, gateCfg: gateCfg)
-                bSq = 0.0
-                bCnt = 0
-            }
-
-            let tgtG: Float = gateOpen ? 1.0 : 0.0
-            gGain += (tgtG - gGain) * (gateOpen ? atk : rel)
-            if !gateOpen && gGain < 0.0005 {
-                gGain = 0.0
-            }
-            let gated = gained * gGain
-
-            // 4. Transparent peak safety guard (only engages above 0.90 -> max 0.985)
-            let absVal = abs(gated)
+            // 4. 2.05x baseline boost + transparent soft-knee tanh peak ceiling (max 0.995)
+            let boosted = present * baseGain
+            let absVal = abs(boosted)
             let limited: Float
             if absVal <= limiterKnee {
-                limited = gated
+                limited = boosted
             } else {
                 let shaped = limiterKnee + limiterHeadroom * tanhf((absVal - limiterKnee) / limiterHeadroom)
-                limited = gated >= 0.0 ? shaped : -shaped
+                limited = boosted >= 0.0 ? shaped : -shaped
             }
 
             let clamped = max(-1.0 as Float, min(1.0 as Float, limited))
@@ -2348,15 +2310,11 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         if batchNonZero {
             markNonZeroSignal()
         }
-        blockSqSum = (bSq.isFinite && bSq >= 0.0) ? bSq : 0.0
-        blockCount = bCnt
-        gateGain = gGain.isFinite ? gGain : 0.0
         dcPrevX = dcX.isFinite ? dcX : 0.0
         dcPrevY = dcY.isFinite ? dcY : 0.0
-        hpX1 = x1.isFinite ? x1 : 0.0
-        hpX2 = x2.isFinite ? x2 : 0.0
-        hpY1 = y1.isFinite ? y1 : 0.0
-        hpY2 = y2.isFinite ? y2 : 0.0
+        hpX1 = hpX.isFinite ? hpX : 0.0
+        hpY1 = hpY.isFinite ? hpY : 0.0
+        hpY2 = lp.isFinite ? lp : 0.0
         return emitted
     }
 }

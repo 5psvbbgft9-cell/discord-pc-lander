@@ -1325,6 +1325,7 @@ _ensureMasterDest:function(ctx){
           var inDb = pk > 0.00001 ? Math.max(-80, Math.min(30.1, 20 * Math.log10(pk))) : -80;
           window.__landerShakazTapStats.peakF32 = pk;
           window.__landerShakazTapStats.peakDb = inDb;
+          window.__landerShakazTapStats.peakAt = Date.now();
 
           var isNativeTx = Boolean(window.__landerNativeVoiceStats && window.__landerNativeVoiceStats.ready);
           if(isNativeTx){
@@ -3890,10 +3891,18 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
             var v=Math.abs(d[i]);
             if(v>m)m=v;
           }
-          var volScale=(typeof window.__landerDiscordInputVol==="number"&&isFinite(window.__landerDiscordInputVol))?Math.max(0,Math.min(2.0,window.__landerDiscordInputVol)):1.0;
-          m=m*volScale;
-          if(window.__landerShakazTapStats&&window.__landerShakazTapStats.loaded&&window.__landerShakazTapStats.peakF32>m){
-            m=window.__landerShakazTapStats.peakF32;
+          // v12.22: C.micLevelAnalyser (master.probe) is ALREADY post-fVol — never double-multiply by volScale!
+          // Also expire stale peakF32 (>600ms) and clear on mute so the pill NEVER freezes at a stuck +dB!
+          var isMuted=(Boolean(window.__landerVoiceSelfMute)||(Boolean(window.__landerHookMicHardMuted)&&!window.__landerHookMp3Playing));
+          var sh=window.__landerShakazTapStats;
+          var shFresh=Boolean(sh&&sh.loaded&&sh.peakAt&&(Date.now()-sh.peakAt)<600);
+          if(isMuted){
+            m=0;
+            if(sh){sh.peakF32=0;sh.peakDb=-80;sh.peakAt=0;}
+          }else if(shFresh&&isFinite(sh.peakF32)&&sh.peakF32>m){
+            m=sh.peakF32;
+          }else if(sh&&!shFresh&&sh.peakF32>0){
+            sh.peakF32=0;sh.peakDb=-80;
           }
           txPeak=Math.round(m*1000)/1000;
           txDb=m>0.00001?Math.max(-80,Math.min(30,20*Math.log10(m))):-80.0;

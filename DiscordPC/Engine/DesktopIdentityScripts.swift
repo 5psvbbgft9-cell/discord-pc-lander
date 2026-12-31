@@ -3088,9 +3088,10 @@ enum DesktopIdentityScripts {
                                     for (var ci = 4; ci < hiCheck; ci++) {
                                         if (arr[ci] > maxExisting) maxExisting = arr[ci];
                                     }
-                                    var needFallback = (maxExisting <= -92) || (isFinite(livePeakDb) && livePeakDb > 0.0);
-                                    if (needFallback && isFinite(liveRmsDb) && liveRmsDb > -52) {
-                                        var injectDb = Math.min(-0.5, Math.max(-72, liveRmsDb - 8.0));
+                                    // v12.22: ONLY inject fallback bins when WebKit's cloned AnalyserNode actually stalled
+                                    // silent (maxExisting <= -92). NEVER override live FFT bins just because livePeakDb > 0!
+                                    if (maxExisting <= -92 && fresh && isFinite(liveRmsDb) && liveRmsDb > -52) {
+                                        var injectDb = Math.min(-12.0, Math.max(-72, liveRmsDb - 10.0));
                                         var hi = Math.min(arr.length, 24);
                                         for (var bi = 4; bi < hi; bi++) {
                                             if (!(arr[bi] > injectDb && arr[bi] < 0)) arr[bi] = injectDb;
@@ -3191,6 +3192,14 @@ enum DesktopIdentityScripts {
                 var tapWorkletLoadedCtx = typeof WeakSet !== "undefined" ? new WeakSet() : null;
                 function stopFallbackNativeTxTap() {
                     window.__landerNativeV129TxTapActive = false;
+                    window.__landerLiveTxPeakDb = -80;
+                    window.__landerLiveTxRmsDb = -80;
+                    window.__landerLiveTxPeakAt = 0;
+                    if (window.__landerShakazTapStats) {
+                        window.__landerShakazTapStats.peakF32 = 0;
+                        window.__landerShakazTapStats.peakDb = -80;
+                        window.__landerShakazTapStats.peakAt = 0;
+                    }
                     if (!fallbackTapState) return;
                     try { fallbackTapState.bus.disconnect(fallbackTapState.node); } catch (_) {}
                     try { if (fallbackTapState.node && fallbackTapState.node.port) fallbackTapState.node.port.onmessage = null; } catch (_) {}
@@ -3236,14 +3245,27 @@ enum DesktopIdentityScripts {
                                 if (rv > 0.00001) rmsDb = Math.max(-80, Math.min(20, 20 * Math.log10(rv)));
                             }
                         } catch (_) {}
+                        if (window.__landerVoiceSelfMute) {
+                            window.__landerLiveTxPeakDb = -80;
+                            window.__landerLiveTxRmsDb = -80;
+                            window.__landerLiveTxPeakAt = 0;
+                            if (window.__landerShakazTapStats) {
+                                window.__landerShakazTapStats.peakF32 = 0;
+                                window.__landerShakazTapStats.peakDb = -80;
+                                window.__landerShakazTapStats.peakAt = 0;
+                            }
+                            quietBatches = 99;
+                            return;
+                        }
+                        var nowPeakMs = Date.now();
                         window.__landerLiveTxPeakDb = inDb;
                         window.__landerLiveTxRmsDb = rmsDb;
-                        window.__landerLiveTxPeakAt = Date.now();
+                        window.__landerLiveTxPeakAt = nowPeakMs;
                         if (window.__landerShakazTapStats) {
                             window.__landerShakazTapStats.peakF32 = pk;
                             window.__landerShakazTapStats.peakDb = inDb;
+                            window.__landerShakazTapStats.peakAt = nowPeakMs;
                         }
-                        if (window.__landerVoiceSelfMute) { quietBatches = 99; return; }
                         if (pk >= 0.00025) { quietBatches = 0; }
                         else { quietBatches++; if (quietBatches > 15) return; }
                         if (inFlight >= 6) return;
@@ -4399,6 +4421,16 @@ enum DesktopIdentityScripts {
                 window.__landerSetHookMicHardMuted = function (muted) {
                     const m = Boolean(muted);
                     window.__landerHookMicHardMuted = m;
+                    if (m && !window.__landerHookMp3Playing) {
+                        window.__landerLiveTxPeakDb = -80;
+                        window.__landerLiveTxRmsDb = -80;
+                        window.__landerLiveTxPeakAt = 0;
+                        if (window.__landerShakazTapStats) {
+                            window.__landerShakazTapStats.peakF32 = 0;
+                            window.__landerShakazTapStats.peakDb = -80;
+                            window.__landerShakazTapStats.peakAt = 0;
+                        }
+                    }
                     try {
                         if (nativeMicBusHolder && nativeMicBusHolder.bus && nativeMicBusHolder.ctx && nativeMicBusHolder.ctx.state !== "closed") {
                             const t0 = nativeMicBusHolder.ctx.currentTime || 0;
@@ -4537,6 +4569,14 @@ enum DesktopIdentityScripts {
 
                 function stopNativeMicBridge() {
                     nativeMicRunning = false;
+                    window.__landerLiveTxPeakDb = -80;
+                    window.__landerLiveTxRmsDb = -80;
+                    window.__landerLiveTxPeakAt = 0;
+                    if (window.__landerShakazTapStats) {
+                        window.__landerShakazTapStats.peakF32 = 0;
+                        window.__landerShakazTapStats.peakDb = -80;
+                        window.__landerShakazTapStats.peakAt = 0;
+                    }
                     resetNativeMicRingState();
                     enforceA2DPPlaybackSession(false);
                     postNative(AUDIO_HANDLER, { event: "stopNativeMic" });
