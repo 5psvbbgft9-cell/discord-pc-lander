@@ -755,9 +755,6 @@ enum DesktopIdentityScripts {
                                     }
                                     if (typeof nextC.autoGainControl === "boolean") safeC.autoGainControl = nextC.autoGainControl;
                                     if (Object.keys(safeC).length > 0) {
-                                        if (typeof window.__landerHotSwapWebKitConstraints === "function") {
-                                            try { window.__landerHotSwapWebKitConstraints(safeC); } catch (_) {}
-                                        }
                                         if (origApply && !track.__landerIsVirtualOutTrack) {
                                             return Promise.resolve(origApply(safeC)).catch(() => {});
                                         }
@@ -1225,16 +1222,6 @@ enum DesktopIdentityScripts {
                 }
                 if (changed && typeof window.__landerSyncNativeAudioState === "function") {
                     try { window.__landerSyncNativeAudioState(); } catch (_) {}
-                }
-                if (changed && typeof window.__landerHotSwapWebKitConstraints === "function") {
-                    try {
-                        const effNS = Boolean(prefs.noiseSuppression || (prefs.noiseCancellation && prefs.inputProfile !== "studio"));
-                        window.__landerHotSwapWebKitConstraints({
-                            echoCancellation: Boolean(prefs.echoCancellation),
-                            noiseSuppression: effNS,
-                            autoGainControl: Boolean(prefs.autoGainControl)
-                        });
-                    } catch (_) {}
                 }
             };
 
@@ -2429,6 +2416,12 @@ enum DesktopIdentityScripts {
                             if (!nativeMediaStoreWired && typeof obj.getInputVolume === "function" && typeof obj.addChangeListener === "function") {
                                 if (attachMediaEngineStoreListener(obj)) nativeMediaStoreWired = true;
                             }
+                            if (!window.__landerChannelActions && typeof obj.selectVoiceChannel === "function") {
+                                window.__landerChannelActions = obj;
+                            }
+                            if (!window.__landerSelectedChannelStore && typeof obj.getVoiceChannelId === "function" && typeof obj.getChannelId === "function") {
+                                window.__landerSelectedChannelStore = obj;
+                            }
                             if ((typeof obj.canStreamHighQuality === "function" || typeof obj.canUseHighVideoUploadQuality === "function" || typeof obj.canStreamMidQuality === "function") && !obj.__landerGoLivePatched) {
                                 try {
                                     obj.__landerGoLivePatched = true;
@@ -2534,6 +2527,61 @@ enum DesktopIdentityScripts {
                     }
                 }
                 window.__landerEnsureWebpackHooks = tryNativeWebpackHooks;
+                window.__landerFindVoiceReconnectTools = function () {
+                    try {
+                        if (window.__landerChannelActions && window.__landerSelectedChannelStore) return true;
+                        tryNativeWebpackHooks();
+                        if (window.__landerChannelActions && window.__landerSelectedChannelStore) return true;
+                        if (cachedStoreRegistry && typeof cachedStoreRegistry.getAll === "function") {
+                            try {
+                                const all = cachedStoreRegistry.getAll();
+                                if (Array.isArray(all)) {
+                                    for (let i = 0; i < all.length; i++) {
+                                        const st = all[i];
+                                        if (st && typeof st.getVoiceChannelId === "function" && typeof st.getChannelId === "function") {
+                                            window.__landerSelectedChannelStore = st;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } catch (_) {}
+                        }
+                        const cache = cachedWpRequire && cachedWpRequire.c;
+                        if (!cache || typeof cache !== "object") return Boolean(window.__landerChannelActions);
+                        const keys = Object.keys(cache);
+                        for (let i = 0; i < keys.length; i++) {
+                            const mod = cache[keys[i]];
+                            const ex = mod && mod.exports;
+                            if (!ex || (typeof ex !== "object" && typeof ex !== "function")) continue;
+                            if (!window.__landerChannelActions && typeof ex.selectVoiceChannel === "function") {
+                                window.__landerChannelActions = ex;
+                            }
+                            if (!window.__landerSelectedChannelStore && typeof ex.getVoiceChannelId === "function" && typeof ex.getChannelId === "function") {
+                                window.__landerSelectedChannelStore = ex;
+                            }
+                            if (window.__landerChannelActions && window.__landerSelectedChannelStore) return true;
+                            let exKeys = [];
+                            try { exKeys = Object.getOwnPropertyNames(ex); } catch (_) {}
+                            for (let j = 0; j < exKeys.length; j++) {
+                                const k = exKeys[j];
+                                if (k === "prototype" || k === "__esModule" || k === "length" || k === "name" || k === "caller" || k === "arguments") continue;
+                                let v;
+                                try { v = ex[k]; } catch (_) { continue; }
+                                if (!v || (typeof v !== "object" && typeof v !== "function")) continue;
+                                if (!window.__landerChannelActions && typeof v.selectVoiceChannel === "function") {
+                                    window.__landerChannelActions = v;
+                                }
+                                if (!window.__landerSelectedChannelStore && typeof v.getVoiceChannelId === "function" && typeof v.getChannelId === "function") {
+                                    window.__landerSelectedChannelStore = v;
+                                }
+                                if (window.__landerChannelActions && window.__landerSelectedChannelStore) return true;
+                            }
+                        }
+                        return Boolean(window.__landerChannelActions || window.__landerSelectedChannelStore);
+                    } catch (_) {
+                        return false;
+                    }
+                };
 
                 if (!tryNativeWebpackHooks()) {
                     let wpTries = 0;
@@ -3587,25 +3635,97 @@ enum DesktopIdentityScripts {
                 window.__landerSyncNativeAudioState = syncNativeAudioState;
 
                 var activeRealVoiceWS = null;
+                var voiceModeSwitchTimer = null;
+                function getActiveVoiceChannelIdNow() {
+                    try {
+                        if (window.__landerSelectedChannelStore && typeof window.__landerSelectedChannelStore.getVoiceChannelId === "function") {
+                            var scid = window.__landerSelectedChannelStore.getVoiceChannelId();
+                            if (scid) return String(scid);
+                        }
+                    } catch (_) {}
+                    if (window.__landerVoiceChannelId) return String(window.__landerVoiceChannelId);
+                    if (window.__yexVoiceChannelId) return String(window.__yexVoiceChannelId);
+                    return "";
+                }
+                window.__landerGetActiveVoiceChannelId = getActiveVoiceChannelIdNow;
                 window.__landerSetNativeVoiceEnabled = function (on, reconnectIfInCall) {
                     var nextVal = Boolean(on);
                     var prevVal = Boolean(window.__landerNativeVoiceEnabled);
                     window.__landerNativeVoiceEnabled = nextVal;
                     window.__landerNativeVoiceFallback = false;
                     window.__landerNativeVoiceFallbackAt = 0;
+                    if (voiceModeSwitchTimer) {
+                        clearTimeout(voiceModeSwitchTimer);
+                        voiceModeSwitchTimer = null;
+                    }
                     try { localStorage.setItem(STORAGE_KEY, nextVal ? "1" : "0"); } catch (_) {}
+                    syncNativeAudioState();
                     if (reconnectIfInCall && prevVal !== nextVal) {
-                        if (!nextVal) {
-                            // Switching SHAKAZ UDP -> SAFARI REAL WEBRTC: close virtual proxy with 4006 so Discord reconnects cleanly on real WebRTC!
-                            if (activeProxy && activeProxy.readyState < 2) {
-                                try { activeProxy.close(4006, "switch_to_safari_webrtc"); } catch (_) {}
-                            }
-                        } else {
-                            // Switching SAFARI REAL WEBRTC -> SHAKAZ UDP: close real voice WS with 4006 so Discord reconnects into Shakaz UDP!
-                            if (activeRealVoiceWS && activeRealVoiceWS.readyState === 1) {
-                                var wsToClose = activeRealVoiceWS;
-                                activeRealVoiceWS = null;
-                                try { wsToClose.close(4006, "switch_to_shakaz_udp"); } catch (_) {}
+                        if (typeof window.__landerFindVoiceReconnectTools === "function") {
+                            try { window.__landerFindVoiceReconnectTools(); } catch (_) {}
+                        }
+                        var activeCid = getActiveVoiceChannelIdNow();
+                        var hasLiveSocket = Boolean(
+                            (activeProxy && activeProxy.readyState < 2) ||
+                            (activeRealVoiceWS && activeRealVoiceWS.readyState < 2) ||
+                            hasActiveVoicePeerConnection()
+                        );
+                        if (activeCid || hasLiveSocket) {
+                            window.__landerVoiceModeSwitchingUntil = Date.now() + 4000;
+                            // v12.33 GUARANTEED 1-TAP VOICE MODE SWITCH (SAFARI REAL <-> SHAKAZ UDP):
+                            // Tier 1: Official Discord ChannelActions.selectVoiceChannel(null) -> 420ms -> rejoin(cid)
+                            //         so Discord Gateway issues a fresh VOICE_SERVER_UPDATE + op:0 Identify (zero stuck state!).
+                            if (activeCid && window.__landerChannelActions && typeof window.__landerChannelActions.selectVoiceChannel === "function") {
+                                var ca = window.__landerChannelActions;
+                                var rejoinCid = activeCid;
+                                try { ca.selectVoiceChannel(null); } catch (_) {}
+                                voiceModeSwitchTimer = setTimeout(function () {
+                                    voiceModeSwitchTimer = null;
+                                    if (window.__landerNativeVoiceEnabled !== nextVal) return;
+                                    try { ca.selectVoiceChannel(rejoinCid); } catch (_) {}
+                                }, 420);
+                            } else if (activeCid && window.__landerMainGatewayWS && window.__landerMainGatewayWS.readyState === 1) {
+                                // Tier 2: Direct Main Gateway op:4 leave -> 420ms -> rejoin fallback
+                                var gw = window.__landerMainGatewayWS;
+                                var gid = window.__landerVoiceGuildId || null;
+                                var cid2 = activeCid;
+                                try {
+                                    gw.send(JSON.stringify({
+                                        op: 4,
+                                        d: {
+                                            guild_id: null,
+                                            channel_id: null,
+                                            self_mute: Boolean(window.__landerVoiceSelfMute),
+                                            self_deaf: Boolean(window.__landerVoiceSelfDeaf)
+                                        }
+                                    }));
+                                } catch (_) {}
+                                voiceModeSwitchTimer = setTimeout(function () {
+                                    voiceModeSwitchTimer = null;
+                                    if (window.__landerNativeVoiceEnabled !== nextVal) return;
+                                    try {
+                                        if (gw.readyState === 1) {
+                                            gw.send(JSON.stringify({
+                                                op: 4,
+                                                d: {
+                                                    guild_id: gid,
+                                                    channel_id: cid2,
+                                                    self_mute: Boolean(window.__landerVoiceSelfMute),
+                                                    self_deaf: Boolean(window.__landerVoiceSelfDeaf)
+                                                }
+                                            }));
+                                        }
+                                    } catch (_) {}
+                                }, 420);
+                            } else {
+                                // Tier 3: Last-resort direct socket close
+                                if (!nextVal && activeProxy && activeProxy.readyState < 2) {
+                                    try { activeProxy.close(4006, "switch_to_safari_webrtc"); } catch (_) {}
+                                } else if (nextVal && activeRealVoiceWS && activeRealVoiceWS.readyState === 1) {
+                                    var wsToClose = activeRealVoiceWS;
+                                    activeRealVoiceWS = null;
+                                    try { wsToClose.close(4000, "switch_to_shakaz_udp"); } catch (_) {}
+                                }
                             }
                         }
                     }
@@ -3625,6 +3745,7 @@ enum DesktopIdentityScripts {
                             try {
                                 var m = JSON.parse(payload);
                                 if (m && m.op === 4 && m.d && typeof m.d === "object" && ("channel_id" in m.d || "self_mute" in m.d)) {
+                                    window.__landerMainGatewayWS = this;
                                     if (m.d.channel_id) {
                                         var cid = String(m.d.channel_id);
                                         if (cid !== window.__landerVoiceChannelId) {
@@ -4300,8 +4421,8 @@ enum DesktopIdentityScripts {
 
                 function resolveVoiceChannelId(identifyData) {
                     if (identifyData && identifyData.channel_id) return String(identifyData.channel_id);
-                    if (window.__landerVoiceChannelId) return String(window.__landerVoiceChannelId);
-                    if (window.__yexVoiceChannelId) return String(window.__yexVoiceChannelId);
+                    var activeCh = getActiveVoiceChannelIdNow();
+                    if (activeCh) return activeCh;
                     try {
                         var m = String(window.location && window.location.pathname || "").match(/^\/channels\/(?:@me|\d+)\/(\d+)/);
                         if (m && m[1]) return m[1];
@@ -5641,6 +5762,33 @@ enum DesktopIdentityScripts {
                 }
 
                 let pendingAudioGUMPromise = null;
+                let liveWebKitRawMicStream = null;
+                let lastWebKitMicStopAt = 0;
+
+                function registerLiveWebKitRawMic(stream) {
+                    if (!stream || stream.__landerIsNativeMicStream) return stream;
+                    liveWebKitRawMicStream = stream;
+                    try {
+                        const tracks = typeof stream.getAudioTracks === "function" ? stream.getAudioTracks() : [];
+                        for (const tr of tracks) {
+                            if (!tr || tr.__landerStopStampHooked) continue;
+                            tr.__landerStopStampHooked = true;
+                            const origStop = typeof tr.stop === "function" ? tr.stop.bind(tr) : null;
+                            if (origStop) {
+                                tr.stop = function () {
+                                    lastWebKitMicStopAt = Date.now();
+                                    if (liveWebKitRawMicStream === stream) liveWebKitRawMicStream = null;
+                                    return origStop();
+                                };
+                            }
+                            tr.addEventListener("ended", () => {
+                                lastWebKitMicStopAt = Date.now();
+                                if (liveWebKitRawMicStream === stream) liveWebKitRawMicStream = null;
+                            }, { once: true });
+                        }
+                    } catch (_) {}
+                    return stream;
+                }
 
                 async function acquireRawUncappedMedia(constraints) {
                     const wantsAudio = Boolean(constraints && constraints.audio);
@@ -5687,6 +5835,23 @@ enum DesktopIdentityScripts {
                         }
                     }
 
+                    // v12.33 ANTI-ERROR-3002 WKWEBVIEW SECOND-gUM GUARD:
+                    // On iOS WKWebView, calling origGetUserMedia() a second time while a hardware mic track is
+                    // already live (e.g. during Shakaz UDP reconnect or Discord settings change) causes WebKit
+                    // GPUProcess to deliver all-zero silence (-inf dB -> Error 3002). Reuse the live hardware track!
+                    if (wantsAudio && !wantsVideo && !isSwitchingMicRoute && !nativeMicRunning && liveWebKitRawMicStream) {
+                        try {
+                            const existingTracks = typeof liveWebKitRawMicStream.getAudioTracks === "function"
+                                ? liveWebKitRawMicStream.getAudioTracks()
+                                : [];
+                            const liveTrack = existingTracks.find((t) => t && t.readyState === "live" && !t.muted);
+                            if (liveTrack) {
+                                return markLocalMicStream(liveWebKitRawMicStream);
+                            }
+                        } catch (_) {}
+                        liveWebKitRawMicStream = null;
+                    }
+
                     if (wantsAudio) {
                         // v10.8 CRITICAL FIX FOR "Micrófono no encontrado" WITH BLUETOOTH:
                         // UNCONDITIONALLY release navigator.audioSession.type = "playback" (even if
@@ -5699,6 +5864,11 @@ enum DesktopIdentityScripts {
                         }
                         if (wasPlaybackLocked) {
                             await new Promise((r) => setTimeout(r, 80));
+                        }
+                        // v12.33 iOS WKWebView CoreAudio release cooldown after a hardware track stops
+                        const sinceStop = Date.now() - (lastWebKitMicStopAt || 0);
+                        if (lastWebKitMicStopAt > 0 && sinceStop >= 0 && sinceStop < 380) {
+                            await new Promise((r) => setTimeout(r, 380 - sinceStop));
                         }
                         if (routeCfg.bluetoothConnected === true) {
                             postNative(AUDIO_HANDLER, { event: "callStarting" });
@@ -5722,7 +5892,7 @@ enum DesktopIdentityScripts {
                         baseConstraints.audio = cleanAudio;
                     }
                     try {
-                        const gotStream = markLocalMicStream(await origGetUserMedia(baseConstraints));
+                        const gotStream = registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia(baseConstraints)));
                         try {
                             const reqA = (baseConstraints && typeof baseConstraints.audio === "object") ? baseConstraints.audio : {};
                             gotStream.__landerAudioConstraints = {
@@ -5740,7 +5910,7 @@ enum DesktopIdentityScripts {
                             if (wantsAudio) fb1.audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
                             if (wantsVideo) fb1.video = { facingMode: "user" };
                             if (fb1.audio || fb1.video) {
-                                return markLocalMicStream(await origGetUserMedia(fb1));
+                                return registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia(fb1)));
                             }
                         } catch (_) {}
 
@@ -5750,7 +5920,7 @@ enum DesktopIdentityScripts {
                             if (wantsAudio) fb2.audio = true;
                             if (wantsVideo) fb2.video = { facingMode: "user" };
                             if (fb2.audio || fb2.video) {
-                                return markLocalMicStream(await origGetUserMedia(fb2));
+                                return registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia(fb2)));
                             }
                         } catch (_) {}
 
@@ -5932,57 +6102,27 @@ enum DesktopIdentityScripts {
                     }
                 };
 
-                // v12.31 OTA-PROOF iOS WEBKIT CONSTRAINT HOT-SWAP:
-                // On iOS WKWebView, MediaStreamTrack.applyConstraints({ echoCancellation/noiseSuppression/autoGainControl })
-                // is a silent no-op for Apple VoiceProcessingIO! When Discord toggles EC/NS/AGC or switches
-                // Aislamiento de voz <-> Estudio <-> Personalizado on speaker/wired mic, re-acquire a fresh
-                // hardware WebKit track and swap ONLY the source node inside Hook's persistent master.bus
-                // so the WebRTC sender track NEVER stops and audio NEVER cuts out!
-                let constraintHotSwapTimer = null;
-                let constraintHotSwapTarget = null;
+                // v12.33 SAFE IN-PLACE CONSTRAINT SYNC (ZERO SECOND-gUM SILENCE BUG):
+                // NEVER call origGetUserMedia() again mid-call while a WebKit hardware mic track is already live
+                // (that triggers iOS WKWebView's CoreAudioCaptureSource silent-zeros Error 3002 bug!).
+                // Instead, forward constraints in-place to the active raw track safely.
                 window.__landerHotSwapWebKitConstraints = function (partial) {
                     try {
-                        if (!partial || typeof partial !== "object") return;
-                        if (nativeMicRunning || isSwitchingMicRoute) return;
-                        const routeCfg = window.__landerAudioRouteConfig || {};
-                        const wantsNativeSplit = routeCfg.bluetoothConnected === true
-                            && routeCfg.inputRoute !== "bluetoothHFP"
-                            && routeCfg.outputRoute !== "speaker"
-                            && routeCfg.outputRoute !== "receiver";
-                        if (wantsNativeSplit) return;
-                        const cur = window.__landerLastWebKitAudioConstraints || {
-                            echoCancellation: true,
-                            noiseSuppression: true,
-                            autoGainControl: true
-                        };
-                        const next = {
-                            echoCancellation: typeof partial.echoCancellation === "boolean" ? partial.echoCancellation : cur.echoCancellation,
-                            noiseSuppression: typeof partial.noiseSuppression === "boolean" ? partial.noiseSuppression : cur.noiseSuppression,
-                            autoGainControl: typeof partial.autoGainControl === "boolean" ? partial.autoGainControl : cur.autoGainControl
-                        };
-                        if (
-                            next.echoCancellation === cur.echoCancellation &&
-                            next.noiseSuppression === cur.noiseSuppression &&
-                            next.autoGainControl === cur.autoGainControl
-                        ) {
-                            return;
+                        if (!partial || typeof partial !== "object" || nativeMicRunning || !liveWebKitRawMicStream) return;
+                        const tr = liveWebKitRawMicStream.getAudioTracks && liveWebKitRawMicStream.getAudioTracks()[0];
+                        if (!tr || tr.readyState !== "live" || typeof tr.applyConstraints !== "function") return;
+                        const safeC = {};
+                        if (typeof partial.echoCancellation === "boolean") safeC.echoCancellation = partial.echoCancellation;
+                        if (typeof partial.noiseSuppression === "boolean") safeC.noiseSuppression = partial.noiseSuppression;
+                        if (typeof partial.autoGainControl === "boolean") safeC.autoGainControl = partial.autoGainControl;
+                        if (Object.keys(safeC).length > 0) {
+                            window.__landerLastWebKitAudioConstraints = Object.assign(
+                                {},
+                                window.__landerLastWebKitAudioConstraints || {},
+                                safeC
+                            );
+                            Promise.resolve(tr.applyConstraints(safeC)).catch(() => {});
                         }
-                        constraintHotSwapTarget = next;
-                        if (constraintHotSwapTimer) clearTimeout(constraintHotSwapTimer);
-                        constraintHotSwapTimer = setTimeout(async () => {
-                            constraintHotSwapTimer = null;
-                            const target = constraintHotSwapTarget;
-                            constraintHotSwapTarget = null;
-                            if (!target || nativeMicRunning || isSwitchingMicRoute) return;
-                            const hasLiveHook = Boolean(window.__landerHookBridge && typeof window.__landerHookBridge.switchMicStream === "function");
-                            if (!hasLiveHook) return;
-                            try {
-                                const fresh = await acquireRawUncappedMedia({ audio: Object.assign({}, target) });
-                                if (fresh && !fresh.__landerIsNativeMicStream) {
-                                    window.__landerHookBridge.switchMicStream(fresh);
-                                }
-                            } catch (_) {}
-                        }, 160);
                     } catch (_) {}
                 };
 

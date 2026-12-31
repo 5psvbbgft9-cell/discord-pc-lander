@@ -1144,8 +1144,10 @@ struct StealthHookWebView: UIViewRepresentable {
                     try { h = JSON.parse(hookMeterJson || "{}"); } catch (_) {}
 
                     const wantShakaz = Boolean(shakazEnabled);
+                    const isSwitching = Boolean(h.switching);
+                    const isInVoice = Boolean(h.inVoice);
                     const isLiveUDP = Boolean(wantShakaz && nativeReady);
-                    const isConnecting = Boolean(wantShakaz && !isLiveUDP && nativeActive);
+                    const isConnecting = Boolean(wantShakaz && !isLiveUDP && (nativeActive || isSwitching));
                     const daveReady = Boolean(n.daveReady);
                     const txPkts = Number(n.txPackets || 0);
                     const rxPkts = Number(n.rxPackets || 0);
@@ -1170,6 +1172,8 @@ struct StealthHookWebView: UIViewRepresentable {
                             stEl.textContent = "CONECTANDO SHAKAZ...";
                         } else if (wantShakaz) {
                             stEl.textContent = "SHAKAZ UDP · LISTO ⇄";
+                        } else if (isSwitching) {
+                            stEl.textContent = "VOLVIENDO A SAFARI...";
                         } else {
                             stEl.textContent = "SAFARI REAL · 0 dB ⇄";
                         }
@@ -1192,10 +1196,16 @@ struct StealthHookWebView: UIViewRepresentable {
                         const diagStr = String(nativeDiag || h.nativeFallback || n.lastError || "").trim();
                         if (isLiveUDP) {
                             subEl.textContent = "PEAK " + fmtPk(peakHoldDb) + " dB · TX " + txPkts + " / RX " + rxPkts;
+                        } else if (isConnecting) {
+                            subEl.textContent = "Reconectando canal a Shakaz +30 dB...";
                         } else if (!wantShakaz) {
-                            subEl.textContent = "PEAK " + fmtPk(peakHoldDb) + " dB · Voz Safari (Toca: Shakaz)";
+                            subEl.textContent = isSwitching
+                                ? "Reconectando canal a Safari WebRTC..."
+                                : ("PEAK " + fmtPk(peakHoldDb) + " dB · Voz Safari (Toca: Shakaz)");
                         } else if (diagStr) {
                             subEl.textContent = "PK " + fmtPk(peakHoldDb) + " · " + diagStr.slice(0, 28);
+                        } else if (isInVoice) {
+                            subEl.textContent = "Toca 2 veces o reconecta canal para +30 dB";
                         } else {
                             subEl.textContent = "Entra a voz para activar +30 dB";
                         }
@@ -1347,7 +1357,7 @@ struct StealthHookWebView: UIViewRepresentable {
                     let nativeStage = DiscordNativeVoiceEngine.shared.liveStage
                     let nativeDiag = !nativeErr.isEmpty ? nativeErr : (nativeActive && !nativeReady ? nativeStage : "")
                     let mp3Snap = DiscordNativeAudioStreamer.shared.playerSnapshotJSON()
-                    let probeExpr = "(()=>{var s=(window.__landerHookBridge&&window.__landerHookBridge.getMeter)?window.__landerHookBridge.getMeter():null;var fb=(window.__landerNativeVoiceStats&&window.__landerNativeVoiceStats.fallbackReason)||'';if(!s)return JSON.stringify({nativeFallback:fb});if(!fb)return s;try{var o=JSON.parse(s);o.nativeFallback=fb;return JSON.stringify(o);}catch(_){return s;}})()"
+                    let probeExpr = "(()=>{var s=(window.__landerHookBridge&&window.__landerHookBridge.getMeter)?window.__landerHookBridge.getMeter():null;var fb=(window.__landerNativeVoiceStats&&window.__landerNativeVoiceStats.fallbackReason)||'';var inv=Boolean(window.__landerGetActiveVoiceChannelId&&window.__landerGetActiveVoiceChannelId());var sw=Boolean(window.__landerVoiceModeSwitchingUntil&&Date.now()<window.__landerVoiceModeSwitchingUntil);var o={};if(s){try{o=JSON.parse(s)||{};}catch(_){}}if(fb)o.nativeFallback=fb;o.inVoice=inv;o.switching=sw;return JSON.stringify(o);})()"
                     self.controller.evaluateHookJS(probeExpr) { [weak self] raw in
                         guard let self else { return }
                         self.isMeterInFlight = false
@@ -1428,12 +1438,17 @@ struct StealthHookWebView: UIViewRepresentable {
                     DiscordUtilsModule.shared.triggerLightHaptic()
                     let nextVal = !DiscordPreferences.shared.shakazNativeUDPEnabled
                     DiscordPreferences.shared.shakazNativeUDPEnabled = nextVal
+                    // v12.33: Push directly to DC 1 immediately so mid-call reconnect starts with 0ms delay!
+                    self.controller.pushVoiceX10Update()
                     if let hookWV = hookWebView {
                         let mp3Snap = DiscordNativeAudioStreamer.shared.playerSnapshotJSON()
+                        let inCallNow = DiscordVoiceModule.shared.isCallActive || DiscordNativeVoiceEngine.shared.isActive
+                        let hJsonInit = inCallNow ? "{\"inVoice\":true,\"switching\":true}" : "{}"
                         hookWV.callAsyncJavaScript(
-                            "if(window.__landerUpdateRealMeterV123)window.__landerUpdateRealMeterV123('{}',false,nAct,'{}','',mSnap,sEn);",
+                            "if(window.__landerUpdateRealMeterV123)window.__landerUpdateRealMeterV123('{}',false,nAct,hJson,'',mSnap,sEn);",
                             arguments: [
-                                "nAct": nextVal && DiscordVoiceModule.shared.isCallActive,
+                                "nAct": nextVal && inCallNow,
+                                "hJson": hJsonInit,
                                 "mSnap": mp3Snap,
                                 "sEn": nextVal
                             ],

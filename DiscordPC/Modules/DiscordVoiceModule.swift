@@ -274,8 +274,8 @@ final class DiscordVoiceModule: ObservableObject {
             lastRouteReassertAt = CFAbsoluteTimeGetCurrent()
             defer { isApplyingSession = false }
             let options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
-            // v12.32: ALWAYS use .voiceChat on Bluetooth HFP so Apple Voice Isolation + AEC stay active!
-            let hfpMode: AVAudioSession.Mode = (mode == .rawMeasurement && isMicTestActive) ? .default : .voiceChat
+            // v12.33: Keep host AVAudioSession in .default so WebKit GPUProcess opens VoiceIO cleanly without duplex lock!
+            let hfpMode: AVAudioSession.Mode = (mode == .rawMeasurement && isMicTestActive) ? .measurement : .default
             do {
                 try session.setCategory(.playAndRecord, mode: hfpMode, options: options)
                 if prefs.audioInputRoute == .bluetoothHFP,
@@ -901,13 +901,13 @@ final class DiscordVoiceModule: ObservableObject {
 
         let allowMeasurement = useRawMeasurement && isMicTestActive
         if prefs.audioOutputRoute == .speaker {
-            // v12.32: Use .voiceChat on speaker so Apple Hardware Voice Isolation + AEC match Safari!
-            sessionMode = allowMeasurement ? .measurement : .voiceChat
+            // v12.33: Keep .default so WebKit GPUProcess owns VoiceProcessingIO without duplex silence collision!
+            sessionMode = allowMeasurement ? .measurement : .default
             options.insert(.defaultToSpeaker)
         } else if prefs.audioOutputRoute == .receiver {
-            sessionMode = allowMeasurement ? .measurement : .voiceChat
+            sessionMode = allowMeasurement ? .measurement : .default
         } else if prefs.audioInputRoute == .bluetoothHFP {
-            sessionMode = allowMeasurement ? .measurement : .voiceChat
+            sessionMode = allowMeasurement ? .measurement : .default
             options.insert(.allowBluetooth)
             options.insert(.allowBluetoothA2DP)
         } else if wantsA2DPSplit {
@@ -919,7 +919,7 @@ final class DiscordVoiceModule: ObservableObject {
             sessionMode = .default
             options = [.allowBluetoothA2DP, .mixWithOthers]
         } else {
-            sessionMode = allowMeasurement ? .measurement : .voiceChat
+            sessionMode = allowMeasurement ? .measurement : .default
             options.insert(.allowBluetoothA2DP)
             if speakerPreferred && !btAvailable && !hasExternalAudioRoute(session: session) {
                 options.insert(.defaultToSpeaker)
@@ -1440,18 +1440,15 @@ final class DiscordVoiceModule: ObservableObject {
         let generation = nativeMicStartGeneration
         let btPresentNow = hasBluetoothAvailable(session: session)
 
-        // v12.32 REAL APPLE HARDWARE VOICE ISOLATION ON BLUETOOTH STEREO A2DP:
-        // Stage 0: Enable Apple VoiceProcessingIO (`setVoiceProcessingEnabled(true)`) on AVAudioEngine.inputNode
-        //          while AVAudioSession stays in `.default` + `[.allowBluetoothA2DP, .mixWithOthers]` (NO `.allowBluetooth` HFP!).
-        //          This engages iOS Hardware Noise Suppression + AEC + Control Center "Aislamiento de voz" (zero fan noise!)
-        //          with ZERO AUSoundIsolation silence bugs and ZERO HFP SCO drop!
-        // Stage 2: Automatic fallback to clean unity 48 kHz RemoteIO if any headset rejects VPIO or drops to HFP.
-        let wantVPIO = prefs.btVoiceIsolationEnabled && (nativeMicIsolationStage == 0)
+        // v12.33 ZERO-SILENCE BLUETOOTH A2DP SPLIT CAPTURE:
+        // NEVER enable AVAudioEngine inputNode.setVoiceProcessingEnabled(true) alongside `.mixWithOthers`
+        // (iOS CoreAudio zeroes out the mic tap to -inf dB / Error 3002 when VPIO + .mixWithOthers + idle outputNode mix!).
+        // Capture clean 48 kHz RemoteIO directly (100% alive on first frame, zero HFP drop).
         beginDirectUnifiedAudioEngine(
             btPresentNow: btPresentNow,
             generation: generation,
             appleIsolationUnit: nil,
-            useAppleVPIO: wantVPIO,
+            useAppleVPIO: false,
             useFallbackExpander: false
         )
     }
