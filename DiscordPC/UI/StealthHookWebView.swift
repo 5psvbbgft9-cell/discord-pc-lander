@@ -1004,6 +1004,8 @@ struct StealthHookWebView: UIViewRepresentable {
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
                     let nativeActive = DiscordNativeVoiceEngine.shared.isActive
                     let voiceCallActive = DiscordVoiceModule.shared.isCallActive
+                    let hasMp3Loaded = DiscordNativeAudioStreamer.shared.hasLoadedTrack(slot: 1)
+                        || DiscordNativeAudioStreamer.shared.hasLoadedTrack(slot: 2)
                     if !self.isVisibleState
                         || self.isHookMinimized
                         || hookWV.isHidden
@@ -1013,7 +1015,7 @@ struct StealthHookWebView: UIViewRepresentable {
                         || UIApplication.shared.applicationState != .active
                         || CFAbsoluteTimeGetCurrent() < self.memoryWarningPauseUntil
                         || self.isMeterInFlight
-                        || (!nativeActive && !voiceCallActive) {
+                        || (!nativeActive && !voiceCallActive && !hasMp3Loaded) {
                         continue
                     }
                     self.isMeterInFlight = true

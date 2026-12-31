@@ -36,6 +36,8 @@ final class DiscordNativeAudioStreamer: NSObject {
         var leftover = Data()
         var leftoverOffset: Int = 0
         var everProducedAudio: Bool = false
+        var startTimeSeconds: Double = 0.0
+        var emittedFrames: Int64 = 0
 
         init(url: URL) {
             self.url = url
@@ -57,6 +59,8 @@ final class DiscordNativeAudioStreamer: NSObject {
             closeReader()
             leftover.removeAll(keepingCapacity: false)
             leftoverOffset = 0
+            startTimeSeconds = 0.0
+            emittedFrames = 0
         }
     }
 
@@ -154,6 +158,40 @@ final class DiscordNativeAudioStreamer: NSObject {
         }
     }
 
+    /// v12.29 Instant seek (forward/backward) for `slot` to `toSeconds` using AVAssetReader timeRange / AVAudioFile framePosition.
+    func seekSession(
+        slot: Int,
+        toSeconds: Double,
+        completion: @escaping @Sendable ([String: Any]) -> Void
+    ) {
+        let safeSlot = (slot == 2) ? 2 : 1
+        ioQueue.async { [weak self] in
+            guard let self else {
+                completion(["ok": false, "pos": 0.0, "dur": 0.0])
+                return
+            }
+            self.stateLock.lock()
+            let url = self.slotURLs[safeSlot]
+            let dur = self.slotInfo[safeSlot]?.durationSeconds ?? 0.0
+            self.stateLock.unlock()
+            guard let url else {
+                completion(["ok": false, "pos": 0.0, "dur": dur])
+                return
+            }
+            let safeSec = toSeconds.isFinite ? max(0.0, toSeconds) : 0.0
+            let maxSeek = dur > 0.25 ? max(0.0, dur - 0.15) : safeSec
+            let clamped = max(0.0, min(maxSeek, safeSec))
+            if let existing = self.sessions[safeSlot] {
+                existing.resetAll()
+            }
+            let fresh = SlotReaderSession(url: url)
+            fresh.startTimeSeconds = clamped
+            fresh.emittedFrames = 0
+            self.sessions[safeSlot] = fresh
+            completion(["ok": true, "pos": clamped, "dur": dur])
+        }
+    }
+
     func stopStreaming(slot: Int) {
         let safeSlot = (slot == 2) ? 2 : 1
         ioQueue.async { [weak self] in
@@ -243,6 +281,10 @@ final class DiscordNativeAudioStreamer: NSObject {
         let asset = AVURLAsset(url: session.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
         if let track = asset.tracks(withMediaType: .audio).first,
            let reader = try? AVAssetReader(asset: asset) {
+            if session.startTimeSeconds > 0.001 {
+                let startCM = CMTime(seconds: session.startTimeSeconds, preferredTimescale: 48_000)
+                reader.timeRange = CMTimeRange(start: startCM, duration: .positiveInfinity)
+            }
             let output = AVAssetReaderTrackOutput(track: track, outputSettings: pcmSettings)
             output.alwaysCopiesSampleData = false
             if reader.canAdd(output) {
@@ -263,6 +305,11 @@ final class DiscordNativeAudioStreamer: NSObject {
                interleaved: true
            ),
            let converter = AVAudioConverter(from: file.processingFormat, to: outFmt) {
+            if session.startTimeSeconds > 0.001 {
+                let sr = file.processingFormat.sampleRate
+                let targetFrame = AVAudioFramePosition(session.startTimeSeconds * sr)
+                file.framePosition = max(0, min(max(0, file.length - 1), targetFrame))
+            }
             session.audioFile = file
             session.audioConverter = converter
             session.targetFormat = outFmt
@@ -274,10 +321,11 @@ final class DiscordNativeAudioStreamer: NSObject {
     private func readNextChunkOnIOQueue(slot: Int, loop: Bool) -> [String: Any] {
         stateLock.lock()
         let targetURL = slotURLs[slot]
+        let trackDur = slotInfo[slot]?.durationSeconds ?? 0.0
         stateLock.unlock()
 
         guard let url = targetURL, FileManager.default.fileExists(atPath: url.path) else {
-            return ["ok": false, "eof": true]
+            return ["ok": false, "eof": true, "pos": 0.0, "dur": 0.0]
         }
 
         let session: SlotReaderSession
@@ -372,6 +420,8 @@ final class DiscordNativeAudioStreamer: NSObject {
                 if !gotConverted {
                     session.closeReader()
                     if loop && session.everProducedAudio && reopenAttempts < 2 {
+                        session.startTimeSeconds = 0.0
+                        session.emittedFrames = 0
                         continue
                     } else {
                         hitTerminalEOF = true
@@ -454,6 +504,8 @@ final class DiscordNativeAudioStreamer: NSObject {
                 // Current AVAssetReader reached EOF
                 session.closeReader()
                 if loop && session.everProducedAudio && reopenAttempts < 2 {
+                    session.startTimeSeconds = 0.0
+                    session.emittedFrames = 0
                     continue
                 } else {
                     hitTerminalEOF = true
@@ -464,18 +516,23 @@ final class DiscordNativeAudioStreamer: NSObject {
 
         let alignedCount = outData.count - (outData.count % frameBytes)
         guard alignedCount > 0 else {
-            return ["ok": false, "eof": true]
+            return ["ok": false, "eof": true, "pos": 0.0, "dur": trackDur]
         }
         if alignedCount < outData.count {
             outData.count = alignedCount
         }
+        let framesOut = alignedCount / frameBytes
+        let chunkStartPos = session.startTimeSeconds + Double(session.emittedFrames) / Double(targetSampleRate)
+        session.emittedFrames += Int64(framesOut)
         let b64 = outData.base64EncodedString()
         return [
             "ok": true,
             "b64": b64,
             "sr": targetSampleRate,
             "ch": targetChannels,
-            "eof": hitTerminalEOF
+            "eof": hitTerminalEOF,
+            "pos": chunkStartPos,
+            "dur": trackDur
         ]
     }
 

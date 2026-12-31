@@ -1172,10 +1172,10 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             }
         }
 
-        // v12.28 REAL TX VOICE PROCESSING (applied directly to ACTUAL UDP TX PCM sent to remote listeners!):
+        // v12.29 REAL TX VOICE PROCESSING (applied directly to ACTUAL UDP TX PCM for the ENTIRE virtual mic bus: Mic + MP3!):
         // 1) Delay-Aware Acoustic Echo Suppressor (honors Discord's "Cancelación de eco" toggle 1:1)
         var echoThresholdBoostDb: Float = 0.0
-        if vad.echoCancellation && !vad.mp3Playing && vad.farEndRms > 0.0020 {
+        if vad.echoCancellation && vad.farEndRms > 0.0020 {
             // Double-talk ratio against 220ms far-end room reverb envelope: suppress acoustic echo cleanly!
             let echoCeiling = vad.farEndRms * 1.65
             if txRmsLinear < echoCeiling {
@@ -1193,11 +1193,12 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         }
         if txEchoGain < 0.005 { txEchoGain = 0.0 }
 
-        // 2) v12.28 REAL 512-PT vDSP SPECTRAL NOISE SUPPRESSOR & KRISP VOICE ISOLATION:
-        //    - Ninguna / Studio (!noiseSuppression && !noiseCancellation): 100% BIT-EXACT BYPASS!
+        // 2) v12.29 REAL 512-PT vDSP SPECTRAL NOISE SUPPRESSOR & KRISP VOICE ISOLATION:
+        //    - Ninguno / Estudio (!noiseSuppression && !noiseCancellation): 100% BIT-EXACT STUDIO BYPASS!
         //    - Estándar (noiseSuppression && !noiseCancellation): 20-band Minimum-Statistics Wiener NS
-        //    - Krisp (noiseCancellation): Aggressive sub-bass/music/hiss killer + vocal formant isolator
-        let spectralActive = !vad.mp3Playing && (vad.noiseSuppression || vad.noiseCancellation)
+        //    - Krisp (noiseCancellation): Aggressive sub-bass/music/stereo/hiss killer + vocal formant isolator
+        //    Applies to the ENTIRE virtual mic bus (Mic + MP3) just like real PC Discord & Safari!
+        let spectralActive = vad.noiseSuppression || vad.noiseCancellation
         let krispMode = vad.noiseCancellation
         if !spectralActive {
             if txSpectralWasActive {
@@ -1214,20 +1215,16 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             txNsGain = 1.0
         }
 
-        // 3) v12.28 1:1 DISCORD WEB SPEAKING LOCK + HARD 0 dB CUTOFF + CALIBRATED FALLBACK VAD:
+        // 3) v12.29 1:1 DISCORD WEB SPEAKING LOCK + HARD 0 dB CUTOFF + CALIBRATED FALLBACK VAD:
+        //    NO mp3Playing bypass: Sensitivity 0 dB & DC #1 green ring govern 100% of TX audio (Mic + MP3)!
         //    - Manual Sensitivity >= -0.5 dB (slider maxed to 0 dB): UNCONDITIONALLY 100% SILENT (ZERO packets!)
         //    - Discord Web active VAD loop / op:5 / local SPEAKING known: 1:1 match with DC #1's green ring!
         //    - Fallback (e.g. DC #1 backgrounded while viewing DC #2): exact synced vadAuto / vadThresholdDb!
         let vadLevelDb: Float = max(-100.0, rmsDb - 4.0)
         let isActiveSpeech: Bool
         let hangFrames: Int
-        if vad.mp3Playing {
-            let openDb: Float = -64.0
-            let closeDb: Float = -66.0
-            hangFrames = 30
-            isActiveSpeech = lastSpeakingState ? (rmsDb > closeDb) : (rmsDb > openDb)
-        } else if !vad.vadAuto && vad.vadThresholdDb >= -0.5 {
-            // Hard 0 dB sensitivity cutoff: ALWAYS silent on remote listeners regardless of background noise/music!
+        if !vad.vadAuto && vad.vadThresholdDb >= -0.5 {
+            // Hard 0 dB sensitivity cutoff: ALWAYS silent on remote listeners regardless of mic or MP3!
             hangFrames = 0
             isActiveSpeech = false
         } else if vad.discordWebSpeakingKnown {
@@ -1301,16 +1298,16 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         }
 
         // 4) Vocal Automatic Gain Control (honors Discord's "Control automático de ganancia" toggle)
-        if vad.autoGainControl && !vad.mp3Playing && isActiveSpeech && txRmsLinear > 0.008 && txRmsLinear < 0.85 {
+        if vad.autoGainControl && isActiveSpeech && txRmsLinear > 0.008 && txRmsLinear < 0.85 {
             // Target ~ -16 dBFS (0.158 linear), gentle 0.7x..1.65x so speech stays clear without pumping
             let desired = max(0.70 as Float, min(1.65 as Float, 0.158 / max(0.015 as Float, txRmsLinear)))
             let agcCoeff: Float = desired < txAgcGain ? 0.18 : 0.04
             txAgcGain += agcCoeff * (desired - txAgcGain)
-        } else if !vad.autoGainControl || vad.mp3Playing {
+        } else if !vad.autoGainControl {
             txAgcGain = 1.0
         }
 
-        let sampleDspGain: Float = vad.mp3Playing ? 1.0 : (txEchoGain * txAgcGain)
+        let sampleDspGain: Float = txEchoGain * txAgcGain
         let effGain = baseG * sampleDspGain
         item.pcm.withUnsafeBytes { rawBuf in
             guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return }
@@ -1798,15 +1795,22 @@ private final class TxSpectralNoiseSuppressor {
         let mask = N - 1
         let start = ringPos
 
-        // Build windowed analysis frame (L or mono sum for gain computation)
+        // Build windowed analysis frame (mid = (L+R)/2) + stereo width estimator (music has wide side energy; mic voice is mono!)
         var sqSum: Float = 0.0
+        var sideSqSum: Float = 0.0
         for n in 0..<N {
             let idx = (start &+ n) & mask
-            let s = isStereo ? (0.5 * (inRingL[idx] + inRingR[idx])) : inRingL[idx]
-            sqSum += s * s
-            timeBuf[n] = s * win[n]
+            let l = inRingL[idx]
+            let r = isStereo ? inRingR[idx] : l
+            let mid = 0.5 * (l + r)
+            let side = 0.5 * (l - r)
+            sqSum += mid * mid
+            sideSqSum += side * side
+            timeBuf[n] = mid * win[n]
         }
         let frameRms = sqrtf(sqSum / Float(N))
+        let sideRms = sqrtf(sideSqSum / Float(N))
+        let stereoWidth: Float = isStereo ? (sideRms / max(1e-5 as Float, frameRms + sideRms)) : 0.0
 
         // Forward real FFT via Apple Accelerate vDSP
         forwardRealFFT()
@@ -1844,7 +1848,7 @@ private final class TxSpectralNoiseSuppressor {
             if frameCounter == 0 {
                 smoothPsd[b] = avgPow
             } else {
-                smoothPsd[b] = smoothPsd[b] * 0.76 + avgPow * 0.24
+                smoothPsd[b] = smoothPsd[b] * 0.72 + avgPow * 0.28
             }
             if b == 0 {
                 subBassPow += smoothPsd[b]
@@ -1864,34 +1868,33 @@ private final class TxSpectralNoiseSuppressor {
             if smoothPsd[b] > nb * 4.5 + 1e-9 {
                 sharpPeaks += 1
             }
-            if smoothPsd[b] > (noisePsd[b] + 1e-11) * (krispMode ? 3.8 : 2.6) {
+            if smoothPsd[b] > (noisePsd[b] + 1e-11) * (krispMode ? 3.8 : 2.5) {
                 voicePeakBands += 1
             }
         }
 
         frameCounter += 1
 
-        // Minimum-Statistics noise PSD floor tracker
-        if learnOnly || frameCounter <= 14 {
+        // v12.29 Unconditional Minimum-Statistics noise PSD floor tracker (NO frameRms < 0.06 blind spot!):
+        // Even if loud music or a fan is ALREADY playing when Krisp/Standard is toggled ON, noisePsd adapts within ~150ms!
+        if learnOnly || frameCounter <= 12 {
             for b in 0..<numBands {
                 let e = smoothPsd[b]
-                if learnOnly || frameRms < 0.06 {
-                    let seed = e * (krispMode ? 1.30 : 1.15)
-                    noisePsd[b] = (frameCounter == 1) ? seed : (noisePsd[b] * 0.72 + seed * 0.28)
-                }
+                let seed = e * (krispMode ? 1.35 : 1.18)
+                noisePsd[b] = (frameCounter == 1) ? seed : (noisePsd[b] * 0.65 + seed * 0.35)
                 if e < minA[b] { minA[b] = e }
                 if e < minB[b] { minB[b] = e }
             }
         } else {
             minAge += 1
-            let minWindow = krispMode ? 65 : 90
+            let minWindow = krispMode ? 32 : 55
             if minAge >= minWindow {
                 minAge = 0
                 for b in 0..<numBands {
                     let mRef = min(minA[b], minB[b])
                     if mRef < 1e8 {
-                        let targetN = mRef * (krispMode ? 1.85 : 1.55)
-                        noisePsd[b] = noisePsd[b] * 0.35 + targetN * 0.65
+                        let targetN = mRef * (krispMode ? 2.10 : 1.65)
+                        noisePsd[b] = noisePsd[b] * 0.30 + targetN * 0.70
                     }
                     minA[b] = minB[b]
                     minB[b] = 1e9
@@ -1910,19 +1913,29 @@ private final class TxSpectralNoiseSuppressor {
         let voiceSnr = voiceCorePow / max(1e-11 as Float, voiceNoisePow)
         let bassToVoiceRatio = subBassPow / max(1e-11 as Float, voiceCorePow)
         let highToVoiceRatio = highBandPow / max(1e-11 as Float, voiceCorePow)
-        // Music/reggaeton typically has strong sub-bass (<180 Hz) AND dense highs (>5.5 kHz) relative to voice formants
-        let musicPenalty: Float = krispMode
-            ? ((bassToVoiceRatio > 1.35 || highToVoiceRatio > 0.65) && sharpPeaks < 3 ? 0.42 : 1.0)
-            : 1.0
+        let isWideMusic = isStereo && (stereoWidth > 0.10)
+        let isFullBandMusic = (bassToVoiceRatio > 0.55 || highToVoiceRatio > 0.32) && sharpPeaks < 4
+        let musicPenalty: Float
+        if krispMode {
+            if isWideMusic && isFullBandMusic {
+                musicPenalty = 0.10
+            } else if isWideMusic || isFullBandMusic {
+                musicPenalty = 0.22
+            } else {
+                musicPenalty = 1.0
+            }
+        } else {
+            musicPenalty = (isWideMusic && isFullBandMusic) ? 0.55 : 1.0
+        }
 
-        let snrThresh: Float = krispMode ? 3.6 : 2.3
+        let snrThresh: Float = krispMode ? 3.8 : 2.3
         var rawProb: Float = 0.0
         if frameRms > (krispMode ? 0.0012 : 0.0005) {
             rawProb = ((voiceSnr * musicPenalty) - snrThresh) / (snrThresh * 1.15)
-            if voicePeakBands >= 3 && (voiceSnr * musicPenalty) > snrThresh * 0.85 {
+            if !isWideMusic && voicePeakBands >= 3 && (voiceSnr * musicPenalty) > snrThresh * 0.85 {
                 rawProb = max(rawProb, 0.82)
             }
-            if sharpPeaks >= 2 && voiceSnr > 2.2 && bassToVoiceRatio < 1.6 {
+            if !isWideMusic && sharpPeaks >= 2 && voiceSnr > 2.2 && bassToVoiceRatio < 0.85 {
                 rawProb = max(rawProb, 0.88)
             }
             rawProb = max(0.0, min(1.0, rawProb))
@@ -1930,15 +1943,15 @@ private final class TxSpectralNoiseSuppressor {
 
         if rawProb > 0.28 {
             speechProb += (rawProb - speechProb) * 0.82
-            speechHang = krispMode ? 24 : 36
+            speechHang = krispMode ? 18 : 30
         } else if speechHang > 0 {
             speechHang -= 1
-            speechProb = max(0.26, speechProb * 0.94)
+            speechProb = max(0.24, speechProb * 0.92)
         } else {
-            speechProb += (rawProb - speechProb) * 0.30
+            speechProb += (rawProb - speechProb) * 0.38
         }
 
-        let silFloor: Float = krispMode ? 0.020 : 0.080 // -34 dB Krisp / -22 dB Standard
+        let silFloor: Float = krispMode ? 0.012 : 0.042 // -38 dB Krisp / -27.5 dB Standard
         let silGain: Float
         if speechProb < 0.28 {
             let u = speechProb / 0.28
@@ -1947,60 +1960,69 @@ private final class TxSpectralNoiseSuppressor {
             silGain = 1.0
         }
 
-        let overSub: Float = krispMode ? 2.85 : 1.65
-        let activeFloor: Float = krispMode ? 0.14 : 0.30
+        let overSub: Float = krispMode ? 4.0 : 2.25
+        let activeFloor: Float = krispMode ? 0.045 : 0.16
 
         for b in 0..<numBands {
             let eb = curBandEnergy[b]
             let se = smoothPsd[b]
             var nb = noisePsd[b] + 1e-11
-            if frameCounter > 14 {
+            if frameCounter > 12 {
                 if se < nb {
-                    noisePsd[b] = nb * 0.76 + se * 0.24
+                    noisePsd[b] = nb * 0.74 + se * 0.26
                     nb = noisePsd[b] + 1e-11
-                } else if speechProb < 0.24 && (se / nb) < (krispMode ? 3.8 : 2.6) {
-                    noisePsd[b] = nb * 0.88 + se * 0.12
+                } else if speechProb < 0.24 && (se / nb) < (krispMode ? 4.2 : 2.8) {
+                    noisePsd[b] = nb * 0.84 + se * 0.16
                     nb = noisePsd[b] + 1e-11
                 }
             }
             let postSnr = min(120.0 as Float, eb / nb)
-            let prio = max(1e-5 as Float, 0.88 * (prevGain[b] * prevGain[b] * prevSnr[b]) + 0.12 * max(0.0 as Float, postSnr - 1.0))
+            let prio = max(1e-5 as Float, 0.86 * (prevGain[b] * prevGain[b] * prevSnr[b]) + 0.14 * max(0.0 as Float, postSnr - 1.0))
             prevSnr[b] = postSnr
 
             let bandBeta: Float
             if b <= 1 {
-                bandBeta = krispMode ? (overSub * 2.2) : (overSub * 1.25)
+                bandBeta = krispMode ? (overSub * 2.5) : (overSub * 1.45)
             } else if b <= 10 {
-                bandBeta = overSub * 0.82
+                bandBeta = overSub * (musicPenalty < 0.5 ? 1.45 : 0.82)
             } else {
-                bandBeta = krispMode ? (overSub * 1.85) : (overSub * 1.15)
+                bandBeta = krispMode ? (overSub * 2.2) : (overSub * 1.35)
             }
             let xiEff = prio / bandBeta
             var gTgt = sqrtf(xiEff / (xiEff + 1.0))
 
-            // Krisp vocal-band shaping: strongly suppress sub-bass (<180 Hz) & cymbals/hiss (>6 kHz)
+            // Krisp vocal-band isolation vs Standard broadband NS shaping:
             if krispMode {
                 if b == 0 {
-                    gTgt *= 0.06 // -24 dB sub-bass / kick-drum killer
+                    gTgt *= 0.025 // -32 dB sub-bass / kick-drum killer
                 } else if b == 1 {
-                    gTgt *= (speechProb > 0.35 ? 0.45 : 0.12)
+                    gTgt *= (speechProb > 0.38 && musicPenalty > 0.7 ? 0.30 : 0.05)
                 } else if b >= 13 {
-                    gTgt *= (speechProb > 0.35 ? 0.55 : 0.15)
+                    gTgt *= (speechProb > 0.38 && musicPenalty > 0.7 ? 0.26 : 0.06)
+                } else if b >= 11 {
+                    gTgt *= (speechProb > 0.38 && musicPenalty > 0.7 ? 0.55 : 0.14)
                 }
-            } else if b == 0 {
-                gTgt *= 0.35 // gentle 90 Hz rumble cut in Standard mode
+                if isWideMusic || isFullBandMusic {
+                    gTgt *= (b >= 2 && b <= 9) ? 0.32 : 0.10
+                }
+            } else {
+                if b == 0 {
+                    gTgt *= 0.18 // -15 dB low rumble cut in Standard mode
+                } else if b >= 14 {
+                    gTgt *= 0.45 // -7 dB broadband hiss cut in Standard mode
+                }
             }
 
-            if speechProb > 0.32 && b >= 2 && b <= 10 && postSnr > 2.0 && musicPenalty > 0.8 {
+            if speechProb > 0.34 && b >= 2 && b <= 10 && postSnr > 2.0 && musicPenalty > 0.8 {
                 let prot = min(1.0 as Float, (postSnr - 1.4) / 2.2)
                 if prot > gTgt { gTgt = prot }
             }
-            if gTgt < activeFloor && b >= 2 && b <= 10 {
+            if gTgt < activeFloor && b >= 2 && b <= 10 && musicPenalty > 0.5 {
                 gTgt = activeFloor
             }
             gTgt = min(1.0, gTgt * silGain)
 
-            let sm: Float = gTgt > prevGain[b] ? 0.78 : 0.30
+            let sm: Float = gTgt > prevGain[b] ? 0.78 : 0.36
             let gSm = prevGain[b] + (gTgt - prevGain[b]) * sm
             prevGain[b] = gSm
             bandGain[b] = gSm
@@ -2025,6 +2047,13 @@ private final class TxSpectralNoiseSuppressor {
         if !isStereo {
             // Apply gain directly to the already-computed mono/L spectrum and IFFT -> outRingL
             applyBinGainAndInverseFFT(setup: setup, targetRing: &outRingL, start: start)
+        } else if krispMode && isWideMusic {
+            // Krisp voice isolation collapses stereo music side-energy so only center vocal energy survives!
+            applyBinGainAndInverseFFT(setup: setup, targetRing: &outRingL, start: start)
+            for n in 0..<N {
+                let idx = (start &+ n) & mask
+                outRingR[idx] = outRingL[idx]
+            }
         } else {
             // True stereo: apply exact same smooth phase-preserving gain to L and R independently
             for n in 0..<N {

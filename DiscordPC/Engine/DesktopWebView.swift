@@ -2602,6 +2602,14 @@ struct DesktopWebView: UIViewRepresentable {
                 DiscordNativeAudioStreamer.shared.resetSession(slot: slot)
                 replyHandler(["ok": true], nil)
 
+            case "seek":
+                let sec = (body["seconds"] as? NSNumber)?.doubleValue ?? 0.0
+                DiscordNativeAudioStreamer.shared.seekSession(slot: slot, toSeconds: sec) { payload in
+                    DispatchQueue.main.async {
+                        replyHandler(payload, nil)
+                    }
+                }
+
             case "stop":
                 if body["slot"] != nil {
                     DiscordNativeAudioStreamer.shared.stopStreaming(slot: slot)

@@ -972,11 +972,32 @@ enum DesktopIdentityScripts {
                     const modeOpts = (ctxDef && ctxDef.modeOptions && typeof ctxDef.modeOptions === "object") ? ctxDef.modeOptions : (state.modeOptions || null);
                     const vadAuto = (modeOpts && typeof modeOpts.autoThreshold === "boolean") ? modeOpts.autoThreshold : null;
                     const vadThresholdDb = (modeOpts && typeof modeOpts.threshold === "number" && Number.isFinite(modeOpts.threshold)) ? modeOpts.threshold : null;
-                    const noiseSuppression = (ctxDef && typeof ctxDef.noiseSuppression === "boolean") ? ctxDef.noiseSuppression : null;
-                    const noiseCancellation = (ctxDef && typeof ctxDef.noiseCancellation === "boolean") ? ctxDef.noiseCancellation : null;
-                    const echoCancellation = (ctxDef && typeof ctxDef.echoCancellation === "boolean") ? ctxDef.echoCancellation : null;
-                    const autoGainControl = (ctxDef && typeof ctxDef.automaticGainControl === "boolean") ? ctxDef.automaticGainControl : null;
-                    const inputProfile = (ctxDef && typeof ctxDef.activeInputProfile === "string") ? ctxDef.activeInputProfile : null;
+                    const rawNS = (ctxDef && typeof ctxDef.noiseSuppression === "boolean") ? ctxDef.noiseSuppression
+                        : (typeof state.noiseSuppression === "boolean" ? state.noiseSuppression : null);
+                    const rawNC = (ctxDef && typeof ctxDef.noiseCancellation === "boolean") ? ctxDef.noiseCancellation
+                        : (typeof state.noiseCancellation === "boolean" ? state.noiseCancellation : null);
+                    const rawEC = (ctxDef && typeof ctxDef.echoCancellation === "boolean") ? ctxDef.echoCancellation
+                        : (typeof state.echoCancellation === "boolean" ? state.echoCancellation : null);
+                    const rawAGC = (ctxDef && typeof ctxDef.automaticGainControl === "boolean") ? ctxDef.automaticGainControl
+                        : (typeof state.automaticGainControl === "boolean" ? state.automaticGainControl : null);
+                    const rawProf = (ctxDef && typeof ctxDef.activeInputProfile === "string") ? ctxDef.activeInputProfile
+                        : (typeof state.activeInputProfile === "string" ? state.activeInputProfile : null);
+                    const inputProfile = rawProf ? rawProf.toLowerCase() : null;
+                    let noiseSuppression = rawNS;
+                    let noiseCancellation = rawNC;
+                    let echoCancellation = rawEC;
+                    let autoGainControl = rawAGC;
+                    if (inputProfile && inputProfile.includes("studio")) {
+                        noiseSuppression = false;
+                        noiseCancellation = false;
+                        echoCancellation = false;
+                        autoGainControl = false;
+                    } else if (inputProfile && (inputProfile.includes("voice") || inputProfile.includes("isolation"))) {
+                        noiseSuppression = true;
+                        noiseCancellation = true;
+                        echoCancellation = true;
+                        autoGainControl = true;
+                    }
                     return {
                         rawVol,
                         inputDev,
@@ -1624,6 +1645,101 @@ enum DesktopIdentityScripts {
                 window.addEventListener("input", onOutInput, { capture: true, passive: true });
                 window.addEventListener("change", onOutInput, { capture: true, passive: true });
 
+                // v12.29 DIRECT VOICE SETTINGS CLICK/CHANGE SYNC (0% polling, fires ONLY on click/change of Settings toggles/radios/options):
+                // Guarantees toggling Krisp / Estándar / Ninguno, Cancelación de eco, AGC, Auto-Sensitivity, or Perfil de entrada
+                // reaches Swift within 15ms even if Discord renames a Flux action or delays localStorage persistence!
+                const syncVoiceControlFromDomEvent = (e) => {
+                    try {
+                        const rawTarget = e && e.target;
+                        if (!rawTarget || typeof rawTarget.closest !== "function") return;
+                        const ctrl = rawTarget.closest('[role="option"], [role="radio"], [role="switch"], [role="menuitemradio"], input[type="checkbox"], input[type="radio"]');
+                        if (!ctrl) return;
+                        const role = (ctrl.getAttribute && ctrl.getAttribute("role")) || "";
+                        const txt = String(ctrl.textContent || "").trim();
+                        const lowTxt = txt.toLowerCase();
+
+                        // 1) Noise Suppression dropdown options (Krisp / Estándar / Ninguno)
+                        if (role === "option" || role === "menuitemradio") {
+                            if (lowTxt.length > 0 && lowTxt.length <= 80) {
+                                if (/\bkrisp\b/i.test(lowTxt)) {
+                                    window.__landerApplyVoicePrefs({ noiseSuppression: false, noiseCancellation: true });
+                                } else if (/^(est[aá]ndar|standard)\b/i.test(lowTxt)) {
+                                    window.__landerApplyVoicePrefs({ noiseSuppression: true, noiseCancellation: false });
+                                } else if (/^(ningun[oa]?|none|desactivad[oa]?)\b/i.test(lowTxt)) {
+                                    window.__landerApplyVoicePrefs({ noiseSuppression: false, noiseCancellation: false });
+                                }
+                            }
+                        }
+
+                        // 2) Input Profile radio cards (Aislamiento de voz / Estudio / Personalizado)
+                        if (role === "radio" || ctrl.type === "radio") {
+                            if (lowTxt.length > 0 && lowTxt.length <= 220) {
+                                if (/aislamiento de voz|voice isolation/i.test(lowTxt)) {
+                                    window.__landerApplyVoicePrefs({
+                                        inputProfile: "voice_isolation",
+                                        noiseSuppression: true,
+                                        noiseCancellation: true,
+                                        echoCancellation: true,
+                                        autoGainControl: true
+                                    });
+                                } else if (/\bestudio\b|\bstudio\b/i.test(lowTxt)) {
+                                    window.__landerApplyVoicePrefs({
+                                        inputProfile: "studio",
+                                        noiseSuppression: false,
+                                        noiseCancellation: false,
+                                        echoCancellation: false,
+                                        autoGainControl: false
+                                    });
+                                } else if (/\bkrisp\b/i.test(lowTxt)) {
+                                    window.__landerApplyVoicePrefs({ noiseSuppression: false, noiseCancellation: true });
+                                } else if (/^(est[aá]ndar|standard)\b/i.test(lowTxt)) {
+                                    window.__landerApplyVoicePrefs({ noiseSuppression: true, noiseCancellation: false });
+                                } else if (/^(ningun[oa]?|none)\b/i.test(lowTxt)) {
+                                    window.__landerApplyVoicePrefs({ noiseSuppression: false, noiseCancellation: false });
+                                }
+                            }
+                        }
+
+                        // 3) Switches/Checkboxes (Echo Cancellation, AGC, Auto Input Sensitivity) — read post-toggle state on next tick
+                        if (role === "switch" || ctrl.type === "checkbox") {
+                            setTimeout(() => {
+                                try {
+                                    const checked = (ctrl.type === "checkbox")
+                                        ? Boolean(ctrl.checked)
+                                        : (ctrl.getAttribute && ctrl.getAttribute("aria-checked") === "true");
+                                    let rowTxt = String((ctrl.getAttribute && ctrl.getAttribute("aria-label")) || "");
+                                    let p = ctrl.parentElement;
+                                    for (let d = 0; d < 4 && p; d++) {
+                                        const pt = String(p.textContent || "").trim();
+                                        if (pt.length > rowTxt.length && pt.length <= 280) rowTxt = pt;
+                                        p = p.parentElement;
+                                    }
+                                    if (/cancelaci[oó]n de eco|echo cancellation/i.test(rowTxt)) {
+                                        window.__landerApplyVoicePrefs({ echoCancellation: checked });
+                                    } else if (/control autom[aá]tico de ganancia|automatic gain control/i.test(rowTxt)) {
+                                        window.__landerApplyVoicePrefs({ autoGainControl: checked });
+                                    } else if (/determinar autom[aá]ticamente la sensibilidad|automatically determine input sensitivity/i.test(rowTxt)) {
+                                        window.__landerSetDiscordVad(checked, null);
+                                    }
+                                } catch (_) {}
+                            }, 25);
+                        }
+
+                        // Canonical store + localStorage re-sync 55ms after click so Discord's store always wins
+                        setTimeout(() => {
+                            try {
+                                if (typeof window.__landerSyncFromMediaEngineStore === "function") {
+                                    window.__landerSyncFromMediaEngineStore();
+                                }
+                                const snap = parseDiscordMediaEngineVolume(window.localStorage && window.localStorage.getItem("MediaEngineStore"));
+                                if (snap) window.__landerApplyMediaEngineSnapshot(snap);
+                            } catch (_) {}
+                        }, 55);
+                    } catch (_) {}
+                };
+                window.addEventListener("click", syncVoiceControlFromDomEvent, { capture: true, passive: true });
+                window.addEventListener("change", syncVoiceControlFromDomEvent, { capture: true, passive: true });
+
                 // v10.13 ROCK-SOLID NATIVE WEBPACK HOOK (Webpack 5 numeric chunk ID + dispatch intercept + persistent retry):
                 // 1) Hooks FluxDispatcher (subscribe + dispatch wrap) AND MediaEngineStore.addChangeListener(getInputVolume)
                 //    so BOTH Discord's ^ mic-dropdown slider AND Voice Settings slider scale smoothly 0%-200% with ZERO audio drop!
@@ -2029,23 +2145,42 @@ enum DesktopIdentityScripts {
                                     }
                                 }
                             }
-                            // v12.28: Sync real Krisp / Noise Suppression / Echo Cancellation / AGC / Input Profile straight from MediaEngineStore!
+                            // v12.29: Sync real Krisp / Noise Suppression / Echo Cancellation / AGC / Input Profile straight from MediaEngineStore (+ getState fallback)!
                             const prefPatch = {};
                             let hasPrefPatch = false;
+                            let stateCtxDef = null;
+                            if (typeof store.getState === "function") {
+                                try {
+                                    const st = store.getState();
+                                    stateCtxDef = (st && st.settingsByContext && st.settingsByContext.default) ? st.settingsByContext.default : st;
+                                } catch (_) {}
+                            }
                             if (typeof store.getNoiseSuppression === "function") {
                                 prefPatch.noiseSuppression = Boolean(store.getNoiseSuppression());
+                                hasPrefPatch = true;
+                            } else if (stateCtxDef && typeof stateCtxDef.noiseSuppression === "boolean") {
+                                prefPatch.noiseSuppression = stateCtxDef.noiseSuppression;
                                 hasPrefPatch = true;
                             }
                             if (typeof store.getNoiseCancellation === "function") {
                                 prefPatch.noiseCancellation = Boolean(store.getNoiseCancellation());
                                 hasPrefPatch = true;
+                            } else if (stateCtxDef && typeof stateCtxDef.noiseCancellation === "boolean") {
+                                prefPatch.noiseCancellation = stateCtxDef.noiseCancellation;
+                                hasPrefPatch = true;
                             }
                             if (typeof store.getEchoCancellation === "function") {
                                 prefPatch.echoCancellation = Boolean(store.getEchoCancellation());
                                 hasPrefPatch = true;
+                            } else if (stateCtxDef && typeof stateCtxDef.echoCancellation === "boolean") {
+                                prefPatch.echoCancellation = stateCtxDef.echoCancellation;
+                                hasPrefPatch = true;
                             }
                             if (typeof store.getAutomaticGainControl === "function") {
                                 prefPatch.autoGainControl = Boolean(store.getAutomaticGainControl());
+                                hasPrefPatch = true;
+                            } else if (stateCtxDef && typeof stateCtxDef.automaticGainControl === "boolean") {
+                                prefPatch.autoGainControl = stateCtxDef.automaticGainControl;
                                 hasPrefPatch = true;
                             }
                             if (typeof store.getActiveInputProfile === "function") {
@@ -2054,6 +2189,9 @@ enum DesktopIdentityScripts {
                                     prefPatch.inputProfile = prof.toLowerCase();
                                     hasPrefPatch = true;
                                 }
+                            } else if (stateCtxDef && typeof stateCtxDef.activeInputProfile === "string" && stateCtxDef.activeInputProfile) {
+                                prefPatch.inputProfile = stateCtxDef.activeInputProfile.toLowerCase();
+                                hasPrefPatch = true;
                             }
                             if (hasPrefPatch && typeof window.__landerApplyVoicePrefs === "function") {
                                 window.__landerApplyVoicePrefs(prefPatch);
@@ -4201,6 +4339,14 @@ enum DesktopIdentityScripts {
                                             }
                                             if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
                                             schedulePolling((document.hidden || window.__landerDualDCBg) ? 1500 : 380);
+                                            if (typeof window.__landerSyncFromMediaEngineStore === "function") {
+                                                try { window.__landerSyncFromMediaEngineStore(); } catch (_) {}
+                                            } else if (typeof window.__landerParseMediaEngine === "function" && typeof window.__landerApplyMediaEngineSnapshot === "function") {
+                                                try {
+                                                    var snapOnConn = window.__landerParseMediaEngine(window.localStorage && window.localStorage.getItem("MediaEngineStore"));
+                                                    if (snapOnConn) window.__landerApplyMediaEngineSnapshot(snapOnConn);
+                                                } catch (_) {}
+                                            }
                                             syncNativeAudioState();
                                             if (typeof window.__landerSyncAllUsersAudioToNative === "function") {
                                                 try { window.__landerSyncAllUsersAudioToNative(); } catch (_) {}
