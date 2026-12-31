@@ -498,10 +498,17 @@ struct StealthHookWebView: UIViewRepresentable {
                             font-weight: 800;
                             letter-spacing: 0.45px;
                             text-transform: uppercase;
-                            background: rgba(239, 68, 68, 0.16);
-                            border: 1px solid rgba(239, 68, 68, 0.48);
-                            color: #fca5a5;
+                            background: rgba(56, 189, 248, 0.16);
+                            border: 1px solid rgba(56, 189, 248, 0.50);
+                            color: #7dd3fc;
                             white-space: nowrap;
+                            cursor: pointer;
+                            -webkit-tap-highlight-color: transparent;
+                        }
+                        #lander-real-meter .lrm-pill.safari {
+                            background: rgba(56, 189, 248, 0.16);
+                            border-color: rgba(56, 189, 248, 0.52);
+                            color: #7dd3fc;
                         }
                         #lander-real-meter .lrm-pill.live {
                             background: rgba(34, 197, 94, 0.18);
@@ -1139,16 +1146,16 @@ struct StealthHookWebView: UIViewRepresentable {
                     box.id = "lander-real-meter";
                     box.innerHTML = `
                         <div class="lrm-top">
-                            <span class="lrm-pill" id="lrm-pill"><span class="lrm-dot"></span><span id="lrm-status">LIMITADO 0 dB</span></span>
+                            <button type="button" class="lrm-pill safari" id="lrm-pill"><span class="lrm-dot"></span><span id="lrm-status">SAFARI REAL · 0 dB ⇄</span></button>
                             <div class="lrm-chips">
-                                <span class="lrm-chip ok">510k</span>
+                                <span class="lrm-chip ok" id="lrm-rate">WEBRTC</span>
                                 <span class="lrm-chip" id="lrm-dave">DAVE</span>
                                 <button type="button" class="lrm-rst" id="lrm-rst">RST</button>
                             </div>
                         </div>
                         <div class="lrm-nums">
                             <span class="lrm-tx" id="lrm-tx">-inf dB</span>
-                            <span class="lrm-sub" id="lrm-sub">PEAK -inf dB · TX 0</span>
+                            <span class="lrm-sub" id="lrm-sub">Voz limpia · Toca para Shakaz >0 dB</span>
                         </div>
                         <div class="lrm-track">
                             <div class="lrm-fill-lo" id="lrm-lo"></div>
@@ -1165,6 +1172,17 @@ struct StealthHookWebView: UIViewRepresentable {
                     placeMeterAfterHeader(root, box);
                     mountSpotifyCard(root, box);
                     ensureMinClearOfTopPills(root);
+
+                    const modePill = document.getElementById("lrm-pill");
+                    if (modePill) {
+                        const stopProp = (e) => { e.stopPropagation(); };
+                        modePill.addEventListener("pointerdown", stopProp);
+                        modePill.addEventListener("touchstart", stopProp, { passive: true });
+                        modePill.addEventListener("click", (e) => {
+                            e.stopPropagation();
+                            postStealthBridge({ action: "toggleShakazUdp" });
+                        });
+                    }
 
                     const rstBtn = document.getElementById("lrm-rst");
                     if (rstBtn) {
@@ -1268,10 +1286,11 @@ struct StealthHookWebView: UIViewRepresentable {
                 }
                 window.__landerUpdateSpotifySnapV1230 = updateSpotifySnap;
 
-                window.__landerUpdateRealMeterV123 = function (nativeJson, nativeReady, nativeActive, hookMeterJson, nativeDiag, mp3SnapJson) {
+                window.__landerUpdateRealMeterV123 = function (nativeJson, nativeReady, nativeActive, hookMeterJson, nativeDiag, mp3SnapJson, shakazEnabled) {
                     updateSpotifySnap(mp3SnapJson, hookMeterJson);
                     const pill = document.getElementById("lrm-pill");
                     const stEl = document.getElementById("lrm-status");
+                    const rateEl = document.getElementById("lrm-rate");
                     const daveEl = document.getElementById("lrm-dave");
                     const txEl = document.getElementById("lrm-tx");
                     const subEl = document.getElementById("lrm-sub");
@@ -1285,15 +1304,13 @@ struct StealthHookWebView: UIViewRepresentable {
                     let h = {};
                     try { h = JSON.parse(hookMeterJson || "{}"); } catch (_) {}
 
-                    const isLiveUDP = Boolean(nativeReady);
-                    const isConnecting = !isLiveUDP && Boolean(nativeActive);
+                    const wantShakaz = Boolean(shakazEnabled);
+                    const isLiveUDP = Boolean(wantShakaz && nativeReady);
+                    const isConnecting = Boolean(wantShakaz && !isLiveUDP && nativeActive);
                     const daveReady = Boolean(n.daveReady);
                     const txPkts = Number(n.txPackets || 0);
                     const rxPkts = Number(n.rxPackets || 0);
 
-                    // 100% HONEST REAL WIRE LEVEL:
-                    // - On Shakaz UDP v8: real Float32 peak measured in Rust right before opus_encode_float -> UDP (up to +30.1 dBFS).
-                    // - On WebKit: reads Hook's live `txDb` (or `shakazPeakDb`) and clamps honestly at 0.0 dBFS because WebKit clips >0 dB!
                     const rawNativeDb = readFiniteNum(n.txPeakDb);
                     const rawHookDb = readFiniteNum(h.txDb, h.shakazPeakDb, h.db, h.rmsDb);
                     const realDb = isLiveUDP
@@ -1306,15 +1323,24 @@ struct StealthHookWebView: UIViewRepresentable {
                         peakHoldAt = now;
                     }
 
-                    pill.className = "lrm-pill" + (isLiveUDP ? " live" : (isConnecting ? " wait" : ""));
+                    pill.className = "lrm-pill " + (isLiveUDP ? "live" : (wantShakaz ? "wait" : "safari"));
                     if (stEl) {
-                        stEl.textContent = isLiveUDP
-                            ? "SHAKAZ UDP · SIN LÍMITE"
-                            : (isConnecting ? "CONECTANDO SHAKAZ..." : "LIMITADO 0 dB · WEBKIT");
+                        if (isLiveUDP) {
+                            stEl.textContent = "SHAKAZ UDP · SIN LÍMITE ⇄";
+                        } else if (isConnecting) {
+                            stEl.textContent = "CONECTANDO SHAKAZ...";
+                        } else if (wantShakaz) {
+                            stEl.textContent = "SHAKAZ UDP · LISTO ⇄";
+                        } else {
+                            stEl.textContent = "SAFARI REAL · 0 dB ⇄";
+                        }
+                    }
+                    if (rateEl) {
+                        rateEl.textContent = wantShakaz ? "510k" : "WEBRTC";
                     }
                     if (daveEl) {
-                        daveEl.className = "lrm-chip" + (daveReady ? " ok" : "");
-                        daveEl.textContent = daveReady ? "DAVE OK" : "DAVE";
+                        daveEl.className = "lrm-chip" + ((isLiveUDP && daveReady) || !wantShakaz ? " ok" : "");
+                        daveEl.textContent = isLiveUDP ? (daveReady ? "DAVE OK" : "DAVE") : (wantShakaz ? "UDP" : "KRISP");
                     }
 
                     const fmtDb = (v) => (v <= -59.5) ? "-inf dB" : ((v > 0.05 ? "+" : "") + v.toFixed(1) + " dB");
@@ -1327,14 +1353,15 @@ struct StealthHookWebView: UIViewRepresentable {
                         const diagStr = String(nativeDiag || h.nativeFallback || n.lastError || "").trim();
                         if (isLiveUDP) {
                             subEl.textContent = "PEAK " + fmtPk(peakHoldDb) + " dB · TX " + txPkts + " / RX " + rxPkts;
+                        } else if (!wantShakaz) {
+                            subEl.textContent = "PEAK " + fmtPk(peakHoldDb) + " dB · Voz Safari (Toca: Shakaz)";
                         } else if (diagStr) {
                             subEl.textContent = "PK " + fmtPk(peakHoldDb) + " · " + diagStr.slice(0, 28);
                         } else {
-                            subEl.textContent = "PEAK " + fmtPk(peakHoldDb) + " dB · TECHO 0.0 dB";
+                            subEl.textContent = "Entra a voz para activar +30 dB";
                         }
                     }
 
-                    // Scale: -60..0 dB = 0%..66.67%; 0..+30 dB = 66.67%..100% (ONLY lit if isLiveUDP!)
                     const loPct = Math.max(0, Math.min(66.67, ((Math.min(0, realDb) + 60.0) / 60.0) * 66.67));
                     const hiPct = (isLiveUDP && realDb > 0) ? Math.max(0, Math.min(33.33, (realDb / 30.0) * 33.33)) : 0;
                     loEl.style.width = loPct.toFixed(1) + "%";
@@ -1446,6 +1473,7 @@ struct StealthHookWebView: UIViewRepresentable {
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
                     let nativeActive = DiscordNativeVoiceEngine.shared.isActive
                     let voiceCallActive = DiscordVoiceModule.shared.isCallActive
+                    let shakazEnabledNow = DiscordPreferences.shared.shakazNativeUDPEnabled
                     let hasMp3Loaded = DiscordNativeAudioStreamer.shared.hasLoadedTrack(slot: 1)
                         || DiscordNativeAudioStreamer.shared.hasLoadedTrack(slot: 2)
                     if !self.isVisibleState
@@ -1456,8 +1484,21 @@ struct StealthHookWebView: UIViewRepresentable {
                         || self.controller.isScreenSharing
                         || UIApplication.shared.applicationState != .active
                         || CFAbsoluteTimeGetCurrent() < self.memoryWarningPauseUntil
-                        || self.isMeterInFlight
-                        || (!nativeActive && !voiceCallActive && !hasMp3Loaded) {
+                        || self.isMeterInFlight {
+                        continue
+                    }
+                    if !nativeActive && !voiceCallActive && !hasMp3Loaded {
+                        let idleKey = "idle|\(shakazEnabledNow)"
+                        if idleKey != lastRealKey {
+                            lastRealKey = idleKey
+                            hookWV.callAsyncJavaScript(
+                                "if(window.__landerUpdateRealMeterV123)window.__landerUpdateRealMeterV123('{}',false,false,'{}','','{}',sEn);",
+                                arguments: ["sEn": shakazEnabledNow],
+                                in: nil,
+                                in: .page,
+                                completionHandler: nil
+                            )
+                        }
                         continue
                     }
                     self.isMeterInFlight = true
@@ -1475,18 +1516,19 @@ struct StealthHookWebView: UIViewRepresentable {
                               let currentHookWV = self.hookWebView,
                               !currentHookWV.isHidden else { return }
                         let jsonStr = (raw as? String) ?? "{}"
-                        let realKey = "\(nativeReady)|\(nativeActive)|\(nativeDiag)|\(nativeStats)|\(mp3Snap)|\(jsonStr)"
+                        let realKey = "\(shakazEnabledNow)|\(nativeReady)|\(nativeActive)|\(nativeDiag)|\(nativeStats)|\(mp3Snap)|\(jsonStr)"
                         if realKey != lastRealKey {
                             lastRealKey = realKey
                             currentHookWV.callAsyncJavaScript(
-                                "if(window.__landerUpdateRealMeterV123)window.__landerUpdateRealMeterV123(nJson,nReady,nAct,hJson,nDiag,mSnap);",
+                                "if(window.__landerUpdateRealMeterV123)window.__landerUpdateRealMeterV123(nJson,nReady,nAct,hJson,nDiag,mSnap,sEn);",
                                 arguments: [
                                     "nJson": nativeStats,
                                     "nReady": nativeReady,
                                     "nAct": nativeActive,
                                     "hJson": jsonStr,
                                     "nDiag": nativeDiag,
-                                    "mSnap": mp3Snap
+                                    "mSnap": mp3Snap,
+                                    "sEn": shakazEnabledNow
                                 ],
                                 in: nil,
                                 in: .page,
@@ -1541,6 +1583,26 @@ struct StealthHookWebView: UIViewRepresentable {
                 }
                 if action == "minimizedState" {
                     isHookMinimized = (payload["minimized"] as? Bool) ?? false
+                    return
+                }
+                if action == "toggleShakazUdp" {
+                    DiscordUtilsModule.shared.triggerLightHaptic()
+                    let nextVal = !DiscordPreferences.shared.shakazNativeUDPEnabled
+                    DiscordPreferences.shared.shakazNativeUDPEnabled = nextVal
+                    if let hookWV = hookWebView {
+                        let mp3Snap = DiscordNativeAudioStreamer.shared.playerSnapshotJSON()
+                        hookWV.callAsyncJavaScript(
+                            "if(window.__landerUpdateRealMeterV123)window.__landerUpdateRealMeterV123('{}',false,nAct,'{}','',mSnap,sEn);",
+                            arguments: [
+                                "nAct": nextVal && DiscordVoiceModule.shared.isCallActive,
+                                "mSnap": mp3Snap,
+                                "sEn": nextVal
+                            ],
+                            in: nil,
+                            in: .page,
+                            completionHandler: nil
+                        )
+                    }
                     return
                 }
                 if action == "pickNativeAudio" {

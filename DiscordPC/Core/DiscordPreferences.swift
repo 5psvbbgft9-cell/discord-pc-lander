@@ -353,6 +353,8 @@ final class DiscordPreferences: ObservableObject {
         static let migratedV1011ZeroCrash = "v1011.migratedZeroCrash"
         static let migratedV1012CleanAudio = "v1012.migratedCleanAudio"
         static let migratedV1218SafariCleanMic = "v1218.migratedSafariCleanMic"
+        static let shakazNativeUDPEnabled = "v1231.shakazNativeUDPEnabled"
+        static let migratedV1231SafariWebRTCDefault = "v1231.migratedSafariWebRTCDefault"
         static let bgDisplayMode = "v1034.bgDisplayMode"
         static let bgMediaKind = "v1034.bgMediaKind"
         static let bgLocalFileName = "v1034.bgLocalFileName"
@@ -795,6 +797,18 @@ final class DiscordPreferences: ObservableObject {
         }
     }
 
+    @Published var shakazNativeUDPEnabled: Bool {
+        didSet {
+            defaults.set(shakazNativeUDPEnabled, forKey: Keys.shakazNativeUDPEnabled)
+            if !shakazNativeUDPEnabled {
+                DiscordNativeVoiceEngine.shared.stop()
+            }
+            NotificationCenter.default.post(name: .discordVoiceX10DidChange, object: nil)
+            DiscordVoiceModule.shared.applyCurrentRoutePreferences()
+            DiscordVoiceModule.shared.syncX10ModuleStatus()
+        }
+    }
+
     @Published var voiceX10Enabled: Bool {
         didSet {
             defaults.set(voiceX10Enabled, forKey: Keys.voiceX10Enabled)
@@ -972,6 +986,7 @@ final class DiscordPreferences: ObservableObject {
         let needsV1011Migration = !defaults.bool(forKey: Keys.migratedV1011ZeroCrash)
         let needsV1012Migration = !defaults.bool(forKey: Keys.migratedV1012CleanAudio)
         let needsV1218SafariMicMigration = !defaults.bool(forKey: Keys.migratedV1218SafariCleanMic)
+        let needsV1231SafariWebRTCMigration = !defaults.bool(forKey: Keys.migratedV1231SafariWebRTCDefault)
 
         let savedScale = defaults.string(forKey: Keys.scaleMode) ?? ScaleMode.auto.rawValue
         let parsedScale = ScaleMode(rawValue: savedScale) ?? .auto
@@ -1116,6 +1131,23 @@ final class DiscordPreferences: ObservableObject {
             }
             self.voiceX10Overdrive = defaults.object(forKey: Keys.voiceX10Overdrive) as? Bool ?? false
             self.hookNativeStealthUI = defaults.object(forKey: Keys.hookNativeStealthUI) as? Bool ?? true
+        }
+
+        if needsV1231SafariWebRTCMigration {
+            // v12.31 SAFARI-REAL WEBRTC DEFAULT:
+            // Talk normally via real Discord WebRTC (real Krisp, real Echo Cancellation, real Input Sensitivity).
+            // Users can toggle Shakaz UDP (>0 dBFS) on-demand in one tap from Hook HUD or Control Center!
+            self.shakazNativeUDPEnabled = false
+            self.voiceX10BypassProcessing = false
+            self.voiceX10Overdrive = false
+            self.voiceX10Gain = 1.0
+            defaults.set(false, forKey: Keys.shakazNativeUDPEnabled)
+            defaults.set(false, forKey: Keys.voiceX10BypassProcessing)
+            defaults.set(false, forKey: Keys.voiceX10Overdrive)
+            defaults.set(1.0, forKey: Keys.voiceX10Gain)
+            defaults.set(true, forKey: Keys.migratedV1231SafariWebRTCDefault)
+        } else {
+            self.shakazNativeUDPEnabled = defaults.object(forKey: Keys.shakazNativeUDPEnabled) as? Bool ?? false
         }
 
         self.krispEnabled = defaults.object(forKey: Keys.krispEnabled) as? Bool ?? false
@@ -1266,6 +1298,7 @@ final class DiscordPreferences: ObservableObject {
     func voiceX10ConfigJSON() -> String {
         let payload: [String: Any] = [
             "enabled": voiceX10Enabled,
+            "nativeUdpEnabled": shakazNativeUDPEnabled,
             "gain": min(max(voiceX10Gain, 1.0), 10.0),
             "stereo": voiceX10Stereo,
             "bypassProcessing": voiceX10BypassProcessing,
@@ -1277,7 +1310,7 @@ final class DiscordPreferences: ObservableObject {
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8) else {
-            return "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":false,\"overdrive\":false,\"bitrateKbps\":510,\"baseBitratePerChKbps\":192,\"engineProfile\":\"shakaz\",\"moduleName\":\"Shakaz Voice Engine 510k\"}"
+            return "{\"enabled\":true,\"nativeUdpEnabled\":false,\"gain\":1,\"stereo\":true,\"bypassProcessing\":false,\"overdrive\":false,\"bitrateKbps\":510,\"baseBitratePerChKbps\":192,\"engineProfile\":\"shakaz\",\"moduleName\":\"Shakaz Voice Engine 510k\"}"
         }
         return json
     }
@@ -1320,6 +1353,7 @@ final class DiscordPreferences: ObservableObject {
         callAudioMode = .rawMeasurement
         audioInputRoute = .builtInMic
         audioOutputRoute = .auto
+        shakazNativeUDPEnabled = false
         voiceX10Enabled = true
         voiceX10Gain = 1.0
         voiceX10Stereo = true

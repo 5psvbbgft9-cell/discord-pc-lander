@@ -3588,13 +3588,18 @@ if(C._dspEngaged&&wantNativeBT===curIsNativeBT){
     }
     try{
       if(constraints&&constraints.audio&&typeof constraints.audio==='object'&&C._rawStream&&!C._rawStream.__landerIsNativeMicStream){
-        var rawTk=C._rawStream.getAudioTracks&&C._rawStream.getAudioTracks()[0];
-        if(rawTk&&typeof rawTk.applyConstraints==='function'){
-          var fwdC={};
-          if(typeof constraints.audio.echoCancellation==='boolean')fwdC.echoCancellation=constraints.audio.echoCancellation;
-          if(typeof constraints.audio.noiseSuppression==='boolean')fwdC.noiseSuppression=constraints.audio.noiseSuppression;
-          if(typeof constraints.audio.autoGainControl==='boolean')fwdC.autoGainControl=constraints.audio.autoGainControl;
-          if(Object.keys(fwdC).length>0){rawTk.applyConstraints(fwdC).catch(function(){});}
+        var fwdC={};
+        if(typeof constraints.audio.echoCancellation==='boolean')fwdC.echoCancellation=constraints.audio.echoCancellation;
+        if(typeof constraints.audio.noiseSuppression==='boolean')fwdC.noiseSuppression=constraints.audio.noiseSuppression;
+        if(typeof constraints.audio.autoGainControl==='boolean')fwdC.autoGainControl=constraints.audio.autoGainControl;
+        if(Object.keys(fwdC).length>0){
+          if(typeof window.__landerHotSwapWebKitConstraints==='function'){
+            window.__landerHotSwapWebKitConstraints(fwdC);
+          }
+          var rawTk=C._rawStream.getAudioTracks&&C._rawStream.getAudioTracks()[0];
+          if(rawTk&&typeof rawTk.applyConstraints==='function'){
+            rawTk.applyConstraints(fwdC).catch(function(){});
+          }
         }
       }
     }catch(_){}

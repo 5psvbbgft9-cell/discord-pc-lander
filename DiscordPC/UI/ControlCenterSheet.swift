@@ -201,7 +201,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v12.30 Pro")
+                                Text("v12.31 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -1047,6 +1047,29 @@ struct ControlCenterSheet: View {
                             .foregroundColor(.secondary)
                     }
                     .padding(.vertical, 2)
+
+                    Toggle(isOn: $preferences.shakazNativeUDPEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("Motor Shakaz UDP (>0 dB)")
+                                    .fontWeight(.semibold)
+                                Text(preferences.shakazNativeUDPEnabled ? "UDP ACTIVO" : "SAFARI REAL")
+                                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule().fill(preferences.shakazNativeUDPEnabled ? discordGreen : discordBlurple)
+                                    )
+                            }
+                            Text(preferences.shakazNativeUDPEnabled
+                                ? "Sin límite +30 dB · 510k Stereo (apágalo para hablar normal igual que Safari)"
+                                : "Apagado = WebRTC real igual que Safari (Krisp, Eco y Sensibilidad 100% reales)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(discordGreen)
 
                     Toggle(isOn: $preferences.voiceX10Enabled) {
                         VStack(alignment: .leading, spacing: 2) {

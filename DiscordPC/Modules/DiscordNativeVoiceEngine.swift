@@ -1173,62 +1173,23 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             }
         }
 
-        // v12.29 REAL TX VOICE PROCESSING (applied directly to ACTUAL UDP TX PCM for the ENTIRE virtual mic bus: Mic + MP3!):
-        // 1) Delay-Aware Acoustic Echo Suppressor (honors Discord's "Cancelación de eco" toggle 1:1)
-        var echoThresholdBoostDb: Float = 0.0
-        if vad.echoCancellation && vad.farEndRms > 0.0020 {
-            // Double-talk ratio against 220ms far-end room reverb envelope: suppress acoustic echo cleanly!
-            let echoCeiling = vad.farEndRms * 1.65
-            if txRmsLinear < echoCeiling {
-                let ratio = max(0.0 as Float, min(1.0 as Float, txRmsLinear / max(0.0001 as Float, echoCeiling)))
-                let targetEchoGain: Float = ratio < 0.58 ? 0.0 : (ratio - 0.58) * 0.42
-                txEchoGain = txEchoGain * 0.40 + targetEchoGain * 0.60
-                echoThresholdBoostDb = 16.0
-            } else {
-                // Strong near-end double-talk -> open smoothly
-                txEchoGain = txEchoGain * 0.35 + 1.0 * 0.65
-                echoThresholdBoostDb = 4.0
-            }
-        } else {
-            txEchoGain = txEchoGain * 0.30 + 1.0 * 0.70
-        }
-        if txEchoGain < 0.005 { txEchoGain = 0.0 }
-
-        // 2) v12.30 REAL 512-PT vDSP SPECTRAL NOISE SUPPRESSOR & KRISP VOICE ISOLATION — RUNS BEFORE VAD!
-        //    - Ninguno / Estudio (!noiseSuppression && !noiseCancellation): 100% BIT-EXACT STUDIO BYPASS!
-        //    - Estándar (noiseSuppression && !noiseCancellation): 20-band Minimum-Statistics Wiener NS
-        //    - Krisp (noiseCancellation): Aggressive sub-bass/music/stereo/hiss killer + vocal formant isolator
-        //    Running spectral NS BEFORE VAD ensures suppressed noise/music drops postRmsDb BELOW the gate
-        //    so Krisp & Standard NS stop false green-ring triggers and ghost audio on DC 2!
-        let spectralActive = vad.noiseSuppression || vad.noiseCancellation
-        let krispMode = vad.noiseCancellation
-        if !spectralActive {
-            if txSpectralWasActive {
-                txSpectralNS.reset()
-                txSpectralWasActive = false
-            }
-            txNsGain = 1.0
-        } else {
-            if !txSpectralWasActive || txSpectralLastKrisp != krispMode {
-                txSpectralNS.reset()
-                txSpectralWasActive = true
-                txSpectralLastKrisp = krispMode
-            }
-            txNsGain = 1.0
+        // v12.31 FLAT FULLBAND 48 kHz PASSTHROUGH (ZERO MUFFLING, ZERO SOFTWARE DUCKING!):
+        // Never run homemade spectral shelf/band cuts (<375 Hz / >4.2 kHz) or software far-end ducking
+        // that sink/muffle the user's voice on speaker or headphones! Hardware VoiceProcessingIO / WebKit
+        // handles mic cleanliness upstream; Shakaz UDP encodes clean flat Float32 48 kHz directly.
+        txEchoGain = 1.0
+        txNsGain = 1.0
+        if txSpectralWasActive {
+            txSpectralNS.reset()
+            txSpectralWasActive = false
         }
 
         if txDspScratch.count < floatCount {
             txDspScratch = [Float](repeating: 0.0, count: floatCount)
         }
 
-        // Fast-path HARD 0 dB sensitivity cutoff: ALWAYS 100% silent (0 packets, 0 hang) for Mic AND MP3!
+        // Fast-path HARD 0 dB manual sensitivity cutoff: ALWAYS 100% silent (0 packets, 0 hang) for Mic AND MP3!
         if !vad.vadAuto && vad.vadThresholdDb >= -0.5 {
-            if spectralActive {
-                item.pcm.withUnsafeBytes { rawBuf in
-                    guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return }
-                    txSpectralNS.observeNoiseOnly(interleaved: fPtr, floatCount: floatCount, krispMode: krispMode)
-                }
-            }
             if lastSpeakingState {
                 emitSilenceTailAndStopSpeakingLocked(conn: conn)
             }
@@ -1237,67 +1198,29 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             return
         }
 
-        var postRmsDb: Float = rmsDb
-        var postRmsLinear: Float = txRmsLinear
-        var spectralProcessed = false
-        if spectralActive {
-            if rmsDb > -68.0 || lastSpeakingState {
-                item.pcm.withUnsafeBytes { rawBuf in
-                    guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return }
-                    txSpectralNS.processInterleaved(
-                        input: fPtr,
-                        output: &txDspScratch,
-                        floatCount: floatCount,
-                        postGain: 1.0,
-                        krispMode: krispMode
-                    )
-                }
-                spectralProcessed = true
-                var postSq: Float = 0.0
-                var pIdx = 0
-                while pIdx < floatCount {
-                    let pv = txDspScratch[pIdx] * baseG
-                    postSq += pv * pv
-                    pIdx += 2
-                }
-                let pCnt = max(1, (floatCount + 1) / 2)
-                let pRms = sqrtf(postSq / Float(pCnt))
-                postRmsLinear = pRms
-                postRmsDb = pRms > 0.00001 ? max(-80.0, min(20.0, 20.0 * log10f(pRms))) : -80.0
-            } else {
-                item.pcm.withUnsafeBytes { rawBuf in
-                    guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return }
-                    txSpectralNS.observeNoiseOnly(interleaved: fPtr, floatCount: floatCount, krispMode: krispMode)
-                }
-                postRmsLinear = 0.0
-                postRmsDb = -80.0
-            }
-        }
+        let postRmsDb: Float = rmsDb
+        let postRmsLinear: Float = txRmsLinear
 
-        // 3) v12.30 AUTHORITATIVE MANUAL SENSITIVITY GATE + POST-KRISP AUTO VAD:
-        //    - Manual Sensitivity (!vad.vadAuto): Swift threshold ALWAYS governs 100% (NEVER bypassed by stale discordWebSpeaking!)
-        //      * >= -0.5 dB: hard silent (handled above)
-        //      * <= -99.5 dB: fully open whenever signal > -74 dB
-        //      * -99.5..-0.5 dB: exact dB gate on post-Krisp signal with 4 dB hysteresis & 200ms hang
-        //    - Auto Sensitivity (vad.vadAuto): 1:1 with Discord Web's speaking state (+ post-Krisp floor check),
-        //      or sliding-window Auto VAD fallback when DC 1 is backgrounded.
+        // Clean unified Sensitivity Gate / Auto VAD (for when Shakaz UDP is explicitly toggled ON):
+        // - Manual Sensitivity (!vad.vadAuto): exact dB threshold with 3.5 dB hysteresis & 180 ms hang
+        // - Auto Sensitivity (vad.vadAuto): follows Discord Web's speaking state 1:1 when known,
+        //   or sliding-window Auto VAD fallback when DC 1 is backgrounded.
         let vadLevelDb: Float = max(-100.0, postRmsDb - 4.0)
         let isActiveSpeech: Bool
         let hangFrames: Int
         if !vad.vadAuto {
             if vad.vadThresholdDb <= -99.5 {
-                hangFrames = 10
-                isActiveSpeech = (postRmsDb > -74.0) && (txEchoGain >= 0.05)
+                hangFrames = 9
+                isActiveSpeech = postRmsDb > -74.0
             } else {
-                let openDb = max(-100.0, min(0.0, vad.vadThresholdDb)) + echoThresholdBoostDb
-                let closeDb = openDb - 4.0
-                hangFrames = 10
-                isActiveSpeech = (lastSpeakingState ? (vadLevelDb > closeDb) : (vadLevelDb > openDb)) && (txEchoGain >= 0.05)
+                let openDb = max(-100.0, min(0.0, vad.vadThresholdDb))
+                let closeDb = openDb - 3.5
+                hangFrames = 9
+                isActiveSpeech = lastSpeakingState ? (vadLevelDb > closeDb) : (vadLevelDb > openDb)
             }
         } else if vad.discordWebSpeakingKnown {
             hangFrames = 2
-            let postSpectralPass = !spectralActive || (postRmsDb > (krispMode ? -48.0 : -56.0))
-            isActiveSpeech = vad.discordWebSpeaking && postSpectralPass && (txEchoGain >= 0.05)
+            isActiveSpeech = vad.discordWebSpeaking
         } else {
             let clampedSampleDb = max(-76.0 as Float, vadLevelDb)
             if clampedSampleDb < autoVadMinA { autoVadMinA = clampedSampleDb }
@@ -1324,18 +1247,16 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 autoVadMinA = autoVadMinB
                 autoVadMinB = 0.0
             }
-            let marginDb: Float = spectralActive ? (krispMode ? 11.5 : 9.5) : 6.5
-            let minFloorDb: Float = -58.0
-            let openDb = max(minFloorDb, min(-14.0 as Float, autoVadFloorDb + marginDb)) + echoThresholdBoostDb
-            let closeDb = openDb - 5.5
-            hangFrames = 18
+            let openDb = max(-58.0 as Float, min(-14.0 as Float, autoVadFloorDb + 7.5))
+            let closeDb = openDb - 5.0
+            hangFrames = 16
             if lastSpeakingState {
-                isActiveSpeech = (vadLevelDb > closeDb) && (txEchoGain >= 0.05)
+                isActiveSpeech = vadLevelDb > closeDb
                 if !isActiveSpeech { autoVadSpeechStreak = 0 }
-            } else if vadLevelDb > (openDb + 3.0) && txEchoGain >= 0.05 {
+            } else if vadLevelDb > (openDb + 3.0) {
                 autoVadSpeechStreak = 2
                 isActiveSpeech = true
-            } else if vadLevelDb > openDb && txEchoGain >= 0.05 {
+            } else if vadLevelDb > openDb {
                 autoVadSpeechStreak = min(10, autoVadSpeechStreak + 1)
                 isActiveSpeech = (autoVadSpeechStreak >= 2)
             } else {
@@ -1350,42 +1271,24 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             return
         }
 
-        // 4) Vocal Automatic Gain Control (honors Discord's "Control automático de ganancia" toggle)
-        if vad.autoGainControl && isActiveSpeech && postRmsLinear > 0.008 && postRmsLinear < 0.85 {
-            // Target ~ -16 dBFS (0.158 linear), gentle 0.7x..1.65x so speech stays clear without pumping
-            let desired = max(0.70 as Float, min(1.65 as Float, 0.158 / max(0.015 as Float, postRmsLinear)))
-            let agcCoeff: Float = desired < txAgcGain ? 0.18 : 0.04
+        // Gentle optional AGC ONLY when autoGainControl is ON AND Shakaz boost is unity (<= 1.05x)
+        if vad.autoGainControl && baseG <= 1.05 && isActiveSpeech && postRmsLinear > 0.008 && postRmsLinear < 0.85 {
+            let desired = max(0.80 as Float, min(1.50 as Float, 0.158 / max(0.015 as Float, postRmsLinear)))
+            let agcCoeff: Float = desired < txAgcGain ? 0.16 : 0.04
             txAgcGain += agcCoeff * (desired - txAgcGain)
-        } else if !vad.autoGainControl {
+        } else {
             txAgcGain = 1.0
         }
 
-        let sampleDspGain: Float = txEchoGain * txAgcGain
-        let effGain = baseG * sampleDspGain
-        if spectralProcessed {
-            if abs(sampleDspGain - 1.0) > 0.001 {
-                for i in 0..<floatCount {
-                    txDspScratch[i] *= sampleDspGain
-                }
-            }
-        } else {
-            item.pcm.withUnsafeBytes { rawBuf in
-                guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return }
-                for i in 0..<floatCount {
-                    txDspScratch[i] = fPtr[i] * sampleDspGain
-                }
-            }
-        }
-        let dspGain = sampleDspGain
-
-        let pktLen: Int = txDspScratch.withUnsafeBufferPointer { srcBuf in
-            guard let fPtr = srcBuf.baseAddress else { return 0 }
+        let effGain = baseG * txAgcGain
+        let pktLen: Int = item.pcm.withUnsafeBytes { rawBuf in
+            guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return 0 }
             return outPkt.withUnsafeMutableBytes { outBuf in
                 guard let oPtr = outBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
                 return discord_rs_voice_encode_tx_packet(
                     fPtr,
                     floatCount,
-                    baseG,
+                    effGain,
                     item.bitrateBps,
                     oPtr,
                     outBuf.count,
@@ -1644,11 +1547,24 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 NotificationCenter.default.removeObserver(obs)
                 self.engineConfigObserver = nil
             }
+            let hadStandaloneEngine = (self.audioEngine != nil)
             if let eng = self.audioEngine {
                 eng.stop()
                 self.audioEngine = nil
             }
             self.sourceNode = nil
+            if hadStandaloneEngine && !self.isActive && !self.isUnifiedHostActive && !DiscordVoiceModule.shared.isBluetoothConnected {
+                // v12.31: Hand AVAudioSession cleanly back to iOS WebKit hardware VoiceProcessingIO (.voiceChat)
+                // when switching from Shakaz UDP back to Safari Real WebRTC on speaker/wired headphones!
+                let session = AVAudioSession.sharedInstance()
+                if session.mode == .default {
+                    var restoreOpts: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
+                    if DiscordPreferences.shared.speakerRoutePreferred && DiscordPreferences.shared.audioOutputRoute != .receiver {
+                        restoreOpts.insert(.defaultToSpeaker)
+                    }
+                    try? session.setCategory(.playAndRecord, mode: .voiceChat, options: restoreOpts)
+                }
+            }
         }
         if Thread.isMainThread {
             teardown()

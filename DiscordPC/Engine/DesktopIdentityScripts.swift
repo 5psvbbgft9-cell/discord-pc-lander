@@ -115,9 +115,10 @@ enum DesktopIdentityScripts {
             const INITIAL_RPC = \##(safeInitialRPC);
             let VOICE_X10_CONFIG = Object.assign({
                 enabled: true,
+                nativeUdpEnabled: false,
                 gain: 1.0,
                 stereo: true,
-                bypassProcessing: true,
+                bypassProcessing: false,
                 overdrive: false,
                 bitrateKbps: 510,
                 moduleName: "Shakaz Voice Engine 510k"
@@ -745,13 +746,18 @@ enum DesktopIdentityScripts {
                                     VOICE_X10_CONFIG.enabled &&
                                     (VOICE_X10_CONFIG.bypassProcessing || x10Overdrive || x10Gain > 1.05)
                                 );
-                                if (origApply && !shakazBypass && !track.__landerIsVirtualOutTrack) {
+                                if (!shakazBypass) {
                                     const safeC = {};
                                     if (typeof nextC.echoCancellation === "boolean") safeC.echoCancellation = nextC.echoCancellation;
                                     if (typeof nextC.noiseSuppression === "boolean") safeC.noiseSuppression = nextC.noiseSuppression;
                                     if (typeof nextC.autoGainControl === "boolean") safeC.autoGainControl = nextC.autoGainControl;
                                     if (Object.keys(safeC).length > 0) {
-                                        return Promise.resolve(origApply(safeC)).catch(() => {});
+                                        if (typeof window.__landerHotSwapWebKitConstraints === "function") {
+                                            try { window.__landerHotSwapWebKitConstraints(safeC); } catch (_) {}
+                                        }
+                                        if (origApply && !track.__landerIsVirtualOutTrack) {
+                                            return Promise.resolve(origApply(safeC)).catch(() => {});
+                                        }
                                     }
                                 }
                             }
@@ -1603,6 +1609,7 @@ enum DesktopIdentityScripts {
                     if (!slider) return;
                     const dbVal = readSensitivityDb(slider);
                     if (dbVal !== null) {
+                        window.__landerLastDomSensAt = Date.now();
                         window.__landerSetDiscordVad(false, dbVal, "dom");
                         return;
                     }
@@ -2292,7 +2299,8 @@ enum DesktopIdentityScripts {
                                         ? mOpts.threshold
                                         : ((typeof mOpts.vadThreshold === "number" && Number.isFinite(mOpts.vadThreshold)) ? mOpts.vadThreshold : null);
                                     const curProf = (typeof store.getActiveInputProfile === "function" ? String(store.getActiveInputProfile() || "").toLowerCase() : "");
-                                    const effVa = (curProf.includes("custom") && vt !== null && vt >= -0.5) ? false : va;
+                                    const recentDomSens = Boolean(window.__landerLastDomSensAt && (Date.now() - window.__landerLastDomSensAt) < 10000);
+                                    const effVa = (va === false || (curProf.includes("custom") && (recentDomSens || (vt !== null && vt >= -0.5)))) ? false : va;
                                     if (effVa !== null || vt !== null) {
                                         window.__landerSetDiscordVad(effVa, vt, "store");
                                     }
@@ -3118,8 +3126,14 @@ enum DesktopIdentityScripts {
 
             window.__landerUpdateVoiceX10 = function (nextCfg) {
                 if (nextCfg && typeof nextCfg === "object") {
+                    const prevNativeUdp = Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.nativeUdpEnabled);
                     VOICE_X10_CONFIG = Object.assign({}, VOICE_X10_CONFIG, nextCfg);
                     window.__landerVoiceX10Config = VOICE_X10_CONFIG;
+                    if (typeof nextCfg.nativeUdpEnabled === "boolean" && nextCfg.nativeUdpEnabled !== prevNativeUdp) {
+                        if (typeof window.__landerSetNativeVoiceEnabled === "function") {
+                            try { window.__landerSetNativeVoiceEnabled(nextCfg.nativeUdpEnabled, true); } catch (_) {}
+                        }
+                    }
                     for (const pipe of Array.from(activeX10Pipelines)) {
                         applyX10ToPipeline(pipe);
                     }
@@ -3278,19 +3292,31 @@ enum DesktopIdentityScripts {
                     }
                 }
 
+                // v12.31 ZERO-DROPOUT SAFARI SDP:
+                // In default Safari Real WebRTC mode (Shakaz UDP OFF & Gain <= 1x & Overdrive OFF),
+                // NEVER force 510 kbps CBR / DTX-OFF / strip b=AS: caps (which chokes mobile Wi-Fi/LTE uplink
+                // and causes voice cutouts!). Preserve Discord's native Safari Opus negotiation + FEC!
+                const wantHighBitrateShakaz = Boolean(
+                    window.__landerNativeVoiceEnabled === true ||
+                    (VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && (VOICE_X10_CONFIG.overdrive || Number(VOICE_X10_CONFIG.gain || 1.0) > 1.05))
+                );
                 const bitrateKbps = Math.max(64, Math.min(510, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510))));
                 const bitrateBps = bitrateKbps * 1000;
                 const wantStereo = VOICE_X10_CONFIG.stereo !== false;
-                // Shakaz Patch #3 (192k/ch base) + Patch #4 (locked 510,000 bps TX ceiling, no drop)
-                const desiredParams = {
-                    "useinbandfec": "1",
-                    "usedtx": VOICE_X10_CONFIG.enabled ? "0" : "1",
-                    "cbr": VOICE_X10_CONFIG.enabled ? "1" : "0",
-                    "stereo": wantStereo ? "1" : "0",
-                    "sprop-stereo": wantStereo ? "1" : "0",
-                    "maxaveragebitrate": String(bitrateBps),
-                    "maxplaybackrate": "48000"
-                };
+                const desiredParams = wantHighBitrateShakaz
+                    ? {
+                        "useinbandfec": "1",
+                        "usedtx": "0",
+                        "cbr": "1",
+                        "stereo": wantStereo ? "1" : "0",
+                        "sprop-stereo": wantStereo ? "1" : "0",
+                        "maxaveragebitrate": String(bitrateBps),
+                        "maxplaybackrate": "48000"
+                    }
+                    : {
+                        "useinbandfec": "1",
+                        "maxplaybackrate": "48000"
+                    };
 
                 for (const opusPayload of opusPayloads) {
                     let foundFmtp = false;
@@ -3306,7 +3332,9 @@ enum DesktopIdentityScripts {
                                     map[kv.slice(0, idx).trim()] = kv.slice(idx + 1).trim();
                                 }
                             }
-                            delete map["minptime"];
+                            if (wantHighBitrateShakaz) {
+                                delete map["minptime"];
+                            }
                             Object.assign(map, desiredParams);
                             lines[i] = fmtpPrefix + Object.entries(map).map(([k, v]) => k + "=" + v).join(";");
                             break;
@@ -3324,8 +3352,8 @@ enum DesktopIdentityScripts {
                     }
                 }
 
-                // Strip audio-section b=AS:/b=TIAS: uplink caps so WebRTC never throttles Opus below 510 kbps
-                if (VOICE_X10_CONFIG.enabled) {
+                // Strip audio-section b=AS:/b=TIAS: uplink caps ONLY when Shakaz 510k high-bitrate mode is explicitly active
+                if (wantHighBitrateShakaz) {
                     const outLines = [];
                     let inAudio = false;
                     for (let i = 0; i < lines.length; i++) {
@@ -3455,19 +3483,14 @@ enum DesktopIdentityScripts {
             (function installNativeVoiceBypass() {
                 if (window.__landerNativeVoiceInstalled) return;
                 window.__landerNativeVoiceInstalled = true;
-                // v12.5: PERMANENTLY ON BY DEFAULT like PC discord_voice.node (locked so legacy Lander Guard hooks can NEVER disable it!)
+                // v12.31 SAFARI-REAL WEBRTC DEFAULT + ON-DEMAND SHAKAZ UDP TOGGLE:
+                // Default OFF (false) so normal calls use 100% real Discord WebRTC (real Krisp, real Echo Cancellation,
+                // real Input Sensitivity, 100% Safari-identical voice on speaker & headphones).
+                // User can switch live to SHAKAZ UDP (>0 dBFS) in one tap from Hook HUD or Control Center!
                 var STORAGE_KEY = "lander_native_voice_v1";
-                try { localStorage.setItem(STORAGE_KEY, "1"); } catch (_) {}
-                try {
-                    Object.defineProperty(window, "__landerNativeVoiceEnabled", {
-                        configurable: false,
-                        writable: false,
-                        enumerable: true,
-                        value: true
-                    });
-                } catch (_) {
-                    window.__landerNativeVoiceEnabled = true;
-                }
+                var initialNativeUdp = Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.nativeUdpEnabled === true);
+                window.__landerNativeVoiceEnabled = initialNativeUdp;
+                try { localStorage.setItem(STORAGE_KEY, initialNativeUdp ? "1" : "0"); } catch (_) {}
                 window.__landerNativeVoiceFallback = false;
                 window.__landerNativeVoiceFallbackAt = 0;
                 window.__landerVoiceChannelId = window.__landerVoiceChannelId || "";
@@ -3550,11 +3573,30 @@ enum DesktopIdentityScripts {
                 }
                 window.__landerSyncNativeAudioState = syncNativeAudioState;
 
-                window.__landerSetNativeVoiceEnabled = function (_on) {
+                var activeRealVoiceWS = null;
+                window.__landerSetNativeVoiceEnabled = function (on, reconnectIfInCall) {
+                    var nextVal = Boolean(on);
+                    var prevVal = Boolean(window.__landerNativeVoiceEnabled);
+                    window.__landerNativeVoiceEnabled = nextVal;
                     window.__landerNativeVoiceFallback = false;
                     window.__landerNativeVoiceFallbackAt = 0;
-                    try { localStorage.setItem(STORAGE_KEY, "1"); } catch (_) {}
-                    return true;
+                    try { localStorage.setItem(STORAGE_KEY, nextVal ? "1" : "0"); } catch (_) {}
+                    if (reconnectIfInCall && prevVal !== nextVal) {
+                        if (!nextVal) {
+                            // Switching SHAKAZ UDP -> SAFARI REAL WEBRTC: close virtual proxy with 4006 so Discord reconnects cleanly on real WebRTC!
+                            if (activeProxy && activeProxy.readyState < 2) {
+                                try { activeProxy.close(4006, "switch_to_safari_webrtc"); } catch (_) {}
+                            }
+                        } else {
+                            // Switching SAFARI REAL WEBRTC -> SHAKAZ UDP: close real voice WS with 4006 so Discord reconnects into Shakaz UDP!
+                            if (activeRealVoiceWS && activeRealVoiceWS.readyState === 1) {
+                                var wsToClose = activeRealVoiceWS;
+                                activeRealVoiceWS = null;
+                                try { wsToClose.close(4006, "switch_to_shakaz_udp"); } catch (_) {}
+                            }
+                        }
+                    }
+                    return nextVal;
                 };
 
                 var NativeWS = window.WebSocket;
@@ -3683,6 +3725,12 @@ enum DesktopIdentityScripts {
                     AnalyserNode.prototype.getFloatFrequencyData = function (arr) {
                         origGetFloatFreq.call(this, arr);
                         if (!arr || !arr.length) return;
+                        // v12.31 SAFARI REAL WEBRTC PASSTHROUGH:
+                        // When Shakaz UDP is NOT active, NEVER touch or tamper with Discord Web's AnalyserNode!
+                        // Let Discord's native WebRTC mic/Krisp/Sensitivity meter run 100% identically to Safari.
+                        if (!window.__landerNativeVoiceStats || !window.__landerNativeVoiceStats.ready) {
+                            return;
+                        }
                         try {
                             var isMicAn = Boolean(this.__landerIsDiscordMicAnalyser);
                             if (isMicAn) {
@@ -3701,12 +3749,9 @@ enum DesktopIdentityScripts {
                             );
                             var manualGateClosed = Boolean(
                                 window.__landerDiscordVadAuto === false &&
-                                window.__landerNativeVoiceStats &&
-                                window.__landerNativeVoiceStats.ready &&
                                 (Number(window.__landerDiscordVadThresholdDb) >= -0.5 || window.__landerNativeSelfSpeaking === false)
                             );
                             if (isMicAn && (hardMuted || manualGateClosed)) {
-                                // v12.30: Zero EVERY bin so DC 1's Input Sensitivity bar & green ring stay 1:1 with manual sensitivity gate!
                                 for (var mi = 0; mi < arr.length; mi++) arr[mi] = -100;
                                 return;
                             }
@@ -3715,33 +3760,26 @@ enum DesktopIdentityScripts {
                             var liveRmsDb = fresh ? Number(window.__landerLiveTxRmsDb) : -80;
                             var allowHotClamp = Boolean(fresh && isFinite(liveRmsDb) && liveRmsDb > -42 && !hardMuted);
 
-                            // 1) Sanitize non-finite / DC / Krisp rail overflow bins so Input Sensitivity NEVER pegs 100% green on silence!
                             for (var fi = 0; fi < arr.length; fi++) {
                                 var v = arr[fi];
                                 if (!isFinite(v)) {
                                     arr[fi] = -100;
                                 } else if (isMicAn && fi < 2) {
-                                    // Suppress DC / sub-25Hz bin offset from pinning Discord's sensitivity meter
                                     if (v > -65) arr[fi] = -65;
                                 } else if (v >= 0) {
-                                    // Only clamp genuine live >0 dBFS Shakaz speech peaks; treat overflow/DC rail as -100 dB!
                                     arr[fi] = (allowHotClamp && v < 36) ? -0.5 : -100;
                                 }
                             }
 
-                            // 2) For Discord Web's local mic VAD & Sensitivity AnalyserNode while Native UDP is active:
-                            if (isMicAn && window.__landerNativeVoiceStats && window.__landerNativeVoiceStats.ready) {
+                            if (isMicAn) {
                                 var maxExisting = -100;
                                 var hiCheck = Math.min(arr.length, 32);
                                 for (var ci = 2; ci < hiCheck; ci++) {
                                     if (arr[ci] > maxExisting) maxExisting = arr[ci];
                                 }
-                                // If calibrated live mic RMS is truly silent (<= -68 dB) while FFT is stuck hot (e.g. Krisp rail),
-                                // drop bins cleanly to -100 dB so the bar & green ring NEVER lock at max!
                                 if (fresh && isFinite(liveRmsDb) && liveRmsDb <= -68 && maxExisting > -35) {
                                     for (var si = 0; si < arr.length; si++) arr[si] = -100;
                                 } else if (maxExisting <= -92 && fresh && isFinite(liveRmsDb) && liveRmsDb > -52) {
-                                    // Fallback ONLY when WebKit's cloned AnalyserNode stalled silent during real speech
                                     var injectDb = Math.min(-12.0, Math.max(-72, liveRmsDb - 10.0));
                                     var hi = Math.min(arr.length, 24);
                                     for (var bi = 4; bi < hi; bi++) {
@@ -4708,25 +4746,38 @@ enum DesktopIdentityScripts {
                         window.__landerNativeVoiceFallbackAt = 0;
                     }
                     if (isVoiceMedia) {
-                        // v12.21: Only skip interception for a secondary Go Live stream WS when the primary
-                        // SHAKAZ UDP voice session is genuinely CONNECTED & READY. Any zombie/reconnecting
-                        // proxy is immediately replaced by a fresh SHAKAZ UDP proxy (never drops to WebKit!).
-                        var hasLiveVoiceProxy = Boolean(
-                            activeProxy &&
-                            activeProxy.readyState === 1 &&
-                            activeProxy.__landerNativeConnected === true &&
-                            window.__landerNativeVoiceStats &&
-                            window.__landerNativeVoiceStats.ready === true &&
-                            window.__landerNativeVoiceStats.active === true
-                        );
-                        var hasHandlerNow = Boolean(getHandler());
-                        if (!hasLiveVoiceProxy && hasHandlerNow && window.__landerNativeVoiceFallback !== true) {
-                            sendNativeTrace("ws_intercept", "Interceptando " + u.replace(/^wss:\/\//i, "").split("/")[0], false);
-                            return createVoiceProxy(url, protocols);
-                        }
-                        // Never overwrite Swift's real fallback error with "fallback_cooldown"!
-                        if (!hasHandlerNow) {
-                            sendNativeTrace("ws_skip", "Omitido (no_handler)", true);
+                        if (window.__landerNativeVoiceEnabled === true) {
+                            // v12.21: Only skip interception for a secondary Go Live stream WS when the primary
+                            // SHAKAZ UDP voice session is genuinely CONNECTED & READY.
+                            var hasLiveVoiceProxy = Boolean(
+                                activeProxy &&
+                                activeProxy.readyState === 1 &&
+                                activeProxy.__landerNativeConnected === true &&
+                                window.__landerNativeVoiceStats &&
+                                window.__landerNativeVoiceStats.ready === true &&
+                                window.__landerNativeVoiceStats.active === true
+                            );
+                            var hasHandlerNow = Boolean(getHandler());
+                            if (!hasLiveVoiceProxy && hasHandlerNow && window.__landerNativeVoiceFallback !== true) {
+                                sendNativeTrace("ws_intercept", "Interceptando " + u.replace(/^wss:\/\//i, "").split("/")[0], false);
+                                return createVoiceProxy(url, protocols);
+                            }
+                            if (!hasHandlerNow) {
+                                sendNativeTrace("ws_skip", "Omitido (no_handler)", true);
+                            }
+                        } else {
+                            // v12.31 SAFARI REAL WEBRTC MODE: pass voice WS 100% natively to Discord WebRTC,
+                            // tracking the primary voice socket only so toggling Shakaz UDP ON mid-call can reconnect cleanly!
+                            var realWs = protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
+                            if (!activeRealVoiceWS || activeRealVoiceWS.readyState >= 2) {
+                                activeRealVoiceWS = realWs;
+                                try {
+                                    realWs.addEventListener("close", function () {
+                                        if (activeRealVoiceWS === realWs) activeRealVoiceWS = null;
+                                    }, { once: true });
+                                } catch (_) {}
+                            }
+                            return realWs;
                         }
                     }
                     return protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
@@ -5038,8 +5089,8 @@ enum DesktopIdentityScripts {
                     VOICE_X10_CONFIG.enabled &&
                     (VOICE_X10_CONFIG.bypassProcessing || x10Overdrive || x10Gain > 1.05)
                 );
-                const rawAudio = typeof constraints.audio === "object" ? Object.assign({}, constraints.audio) : {};
                 if (shakazBypass) {
+                    const rawAudio = typeof constraints.audio === "object" ? Object.assign({}, constraints.audio) : {};
                     rawAudio.echoCancellation = false;
                     rawAudio.noiseSuppression = false;
                     rawAudio.autoGainControl = false;
@@ -5050,26 +5101,14 @@ enum DesktopIdentityScripts {
                     delete rawAudio.channelCount;
                     delete rawAudio.sampleRate;
                     delete rawAudio.sampleSize;
-                } else {
-                    // v12.25: Respect Discord's real Voice Settings (Noise Suppression / Krisp, Echo Cancellation, AGC)!
-                    const vp = window.__landerDiscordVoicePrefs || {};
-                    const vpNS = (vp.noiseSuppression === undefined && vp.noiseCancellation === undefined)
-                        ? true
-                        : Boolean(vp.noiseSuppression || vp.noiseCancellation);
-                    const reqNS = typeof rawAudio.noiseSuppression === "boolean"
-                        ? rawAudio.noiseSuppression
-                        : vpNS;
-                    const reqEC = typeof rawAudio.echoCancellation === "boolean"
-                        ? rawAudio.echoCancellation
-                        : (vp.echoCancellation !== false);
-                    const reqAGC = typeof rawAudio.autoGainControl === "boolean"
-                        ? rawAudio.autoGainControl
-                        : (vp.autoGainControl !== false);
-                    rawAudio.noiseSuppression = reqNS;
-                    rawAudio.echoCancellation = reqEC;
-                    rawAudio.autoGainControl = reqAGC;
+                    return Object.assign({}, constraints, { audio: rawAudio });
                 }
-                return Object.assign({}, constraints, { audio: rawAudio });
+                // v12.31 SAFARI REAL WEBRTC MODE: Forward Discord's EXACT audio constraints untouched!
+                // Never overwrite Discord's booleans with stale cached prefs.
+                if (typeof constraints.audio === "object") {
+                    return Object.assign({}, constraints, { audio: Object.assign({}, constraints.audio) });
+                }
+                return Object.assign({}, constraints, { audio: true });
             }
 
             if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
@@ -5656,7 +5695,17 @@ enum DesktopIdentityScripts {
                         baseConstraints.audio = cleanAudio;
                     }
                     try {
-                        return markLocalMicStream(await origGetUserMedia(baseConstraints));
+                        const gotStream = markLocalMicStream(await origGetUserMedia(baseConstraints));
+                        try {
+                            const reqA = (baseConstraints && typeof baseConstraints.audio === "object") ? baseConstraints.audio : {};
+                            gotStream.__landerAudioConstraints = {
+                                echoCancellation: typeof reqA.echoCancellation === "boolean" ? reqA.echoCancellation : true,
+                                noiseSuppression: typeof reqA.noiseSuppression === "boolean" ? reqA.noiseSuppression : true,
+                                autoGainControl: typeof reqA.autoGainControl === "boolean" ? reqA.autoGainControl : true
+                            };
+                            window.__landerLastWebKitAudioConstraints = Object.assign({}, gotStream.__landerAudioConstraints);
+                        } catch (_) {}
+                        return gotStream;
                     } catch (err1) {
                         // Fallback 1: plain uncapped audio without any deviceId/channel constraints
                         try {
@@ -5854,6 +5903,60 @@ enum DesktopIdentityScripts {
                             isSwitchingMicRoute = false;
                         }, 450);
                     }
+                };
+
+                // v12.31 OTA-PROOF iOS WEBKIT CONSTRAINT HOT-SWAP:
+                // On iOS WKWebView, MediaStreamTrack.applyConstraints({ echoCancellation/noiseSuppression/autoGainControl })
+                // is a silent no-op for Apple VoiceProcessingIO! When Discord toggles EC/NS/AGC or switches
+                // Aislamiento de voz <-> Estudio <-> Personalizado on speaker/wired mic, re-acquire a fresh
+                // hardware WebKit track and swap ONLY the source node inside Hook's persistent master.bus
+                // so the WebRTC sender track NEVER stops and audio NEVER cuts out!
+                let constraintHotSwapTimer = null;
+                let constraintHotSwapTarget = null;
+                window.__landerHotSwapWebKitConstraints = function (partial) {
+                    try {
+                        if (!partial || typeof partial !== "object") return;
+                        if (nativeMicRunning || isSwitchingMicRoute) return;
+                        const routeCfg = window.__landerAudioRouteConfig || {};
+                        const wantsNativeSplit = routeCfg.bluetoothConnected === true
+                            && routeCfg.inputRoute !== "bluetoothHFP"
+                            && routeCfg.outputRoute !== "speaker"
+                            && routeCfg.outputRoute !== "receiver";
+                        if (wantsNativeSplit) return;
+                        const cur = window.__landerLastWebKitAudioConstraints || {
+                            echoCancellation: true,
+                            noiseSuppression: true,
+                            autoGainControl: true
+                        };
+                        const next = {
+                            echoCancellation: typeof partial.echoCancellation === "boolean" ? partial.echoCancellation : cur.echoCancellation,
+                            noiseSuppression: typeof partial.noiseSuppression === "boolean" ? partial.noiseSuppression : cur.noiseSuppression,
+                            autoGainControl: typeof partial.autoGainControl === "boolean" ? partial.autoGainControl : cur.autoGainControl
+                        };
+                        if (
+                            next.echoCancellation === cur.echoCancellation &&
+                            next.noiseSuppression === cur.noiseSuppression &&
+                            next.autoGainControl === cur.autoGainControl
+                        ) {
+                            return;
+                        }
+                        constraintHotSwapTarget = next;
+                        if (constraintHotSwapTimer) clearTimeout(constraintHotSwapTimer);
+                        constraintHotSwapTimer = setTimeout(async () => {
+                            constraintHotSwapTimer = null;
+                            const target = constraintHotSwapTarget;
+                            constraintHotSwapTarget = null;
+                            if (!target || nativeMicRunning || isSwitchingMicRoute) return;
+                            const hasLiveHook = Boolean(window.__landerHookBridge && typeof window.__landerHookBridge.switchMicStream === "function");
+                            if (!hasLiveHook) return;
+                            try {
+                                const fresh = await acquireRawUncappedMedia({ audio: Object.assign({}, target) });
+                                if (fresh && !fresh.__landerIsNativeMicStream) {
+                                    window.__landerHookBridge.switchMicStream(fresh);
+                                }
+                            } catch (_) {}
+                        }, 160);
+                    } catch (_) {}
                 };
 
                 // Expose uncapped raw getUserMedia so the bundled Safari WebKit Hook builds ONE unified AudioContext
@@ -8867,7 +8970,7 @@ enum DesktopIdentityScripts {
         let safeJSON = sanitizedJSONLiteral(
             configJSON,
             requireObject: true,
-            fallback: "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":false,\"bitrateKbps\":510}"
+            fallback: "{\"enabled\":true,\"nativeUdpEnabled\":false,\"gain\":1,\"stereo\":true,\"bypassProcessing\":false,\"overdrive\":false,\"bitrateKbps\":510}"
         )
         return """
         (() => {
