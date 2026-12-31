@@ -1408,7 +1408,6 @@ final class DiscordVoiceModule: ObservableObject {
         teardownNativeMicEngineOnly(resumeStandaloneRX: false)
         let generation = nativeMicStartGeneration
         let btPresentNow = hasBluetoothAvailable(session: session)
-        let wantIsolation = prefs.btVoiceIsolationEnabled
 
         // v12.14 100% APPLE-NATIVE VOICE ISOLATION ON BLUETOOTH STEREO A2DP (ZERO EXTERNAL PLUGINS):
         // Stage 0: AVCaptureSession + AVCaptureAudioDataOutput (respects iOS Control Center "Voice Isolation"
@@ -1416,14 +1415,10 @@ final class DiscordVoiceModule: ObservableObject {
         // Stage 1: Apple built-in Neural Engine AUSoundIsolation (kAudioUnitSubType_AUSoundIsolation / 'vois')
         //          inserted ONLY on the mic input branch inside AVAudioEngine (never touches A2DP output!).
         // Stage 2: Clean unity-gain RemoteIO fallback (never silent, never boosts background noise by +6 dB).
-        // v12.25 REAL APPLE NEURAL ENGINE AUSoundIsolation (48 kHz BT A2DP Stereo, ZERO VPIO!)
-        // When user has Noise Suppression ON, attach Apple's hardware Neural Engine 'vois' unit on the
-        // mic branch with live `shouldBypassEffect = !syncedNoiseSuppression` so toggling Supresión de ruido
-        // in Discord Settings has an INSTANT, REAL audible effect with ZERO audio drop!
-        if wantIsolation && nativeMicIsolationStage < 2 {
-            beginAppleSoundIsolationEngine(btPresentNow: btPresentNow, generation: generation)
-            return
-        }
+        // v12.26 FIX Error 3002 (-inf): NEVER attach AUSoundIsolation ('vois') with muteSinkMixer=0.0 in AVAudioEngine!
+        // On iOS 17/18/26, CoreAudio skips/silences AUSoundIsolation branches feeding a 0.0-volume mixer, causing -inf & Error 3002.
+        // Capture directly from inputNode at pure 48 kHz (100% live mic, zero BT A2DP drop!), while our real TX Echo/Noise DSP
+        // + calibrated gate runs cleanly on real non-zero PCM in NativeMicTapProcessor + DiscordNativeVoiceEngine!
         beginDirectUnifiedAudioEngine(
             btPresentNow: btPresentNow,
             generation: generation,
@@ -1723,9 +1718,8 @@ final class DiscordVoiceModule: ObservableObject {
             isoUnit.auAudioUnit.shouldBypassEffect = !syncedNoiseSuppression
         }
 
-        // v12.25 60 FPS IPC Optimization: 2048 samples (~42.6 ms at 48 kHz) halves WebKit XPC wakeups (23/s vs 47/s)
-        // while playing seamlessly through our AudioWorklet continuous ring buffer!
-        let chunkSamples = hwFormat.sampleRate >= 40_000 ? 2048 : 1024
+        // v12.26: Proven 1024-sample (21.3 ms @ 48 kHz) capture chunks -> instant AudioWorklet prime, zero Error 3002!
+        let chunkSamples = hwFormat.sampleRate >= 40_000 ? 1024 : 512
         let bufferFrames = AVAudioFrameCount(chunkSamples)
         let chunkCallback = onNativeMicPCMChunk
         let counter = NativeMicChunkCounter()

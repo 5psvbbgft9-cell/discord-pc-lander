@@ -3473,8 +3473,8 @@ enum DesktopIdentityScripts {
                             window.__landerShakazTapStats.peakDb = inDb;
                             window.__landerShakazTapStats.peakAt = nowPeakMs;
                         }
-                        if (pk >= 0.0008 || window.__landerHookMp3Playing) { quietBatches = 0; }
-                        else { quietBatches++; if (quietBatches > 12) return; }
+                        if (pk >= 0.00025 || window.__landerHookMp3Playing) { quietBatches = 0; }
+                        else { quietBatches++; if (quietBatches > 15) return; }
                         if (inFlight >= 6) return;
                         inFlight++;
                         try {
@@ -4599,8 +4599,8 @@ enum DesktopIdentityScripts {
                     "    this.primed = false;",
                     "    this.lastOut = 0.0;",
                     "    this.muted = false;",
-                    "    this.targetPre = Math.max(2560, Math.round((sampleRate || 48000) * 0.056));",
-                    "    this.maxLag = Math.max(6144, Math.round((sampleRate || 48000) * 0.180));",
+                    "    this.targetPre = Math.max(512, Math.round((sampleRate || 48000) * 0.032));",
+                    "    this.maxLag = Math.max(4096, Math.round((sampleRate || 48000) * 0.140));",
                     "    this.port.onmessage = (e) => {",
                     "      const d = e.data;",
                     "      if (!d) return;",
