@@ -998,8 +998,8 @@ struct StealthHookWebView: UIViewRepresentable {
                 var lastPayload = ""
                 var lastRealKey = ""
                 while !Task.isCancelled {
-                    // v12.25 FPS Diet: 500ms active / 1200ms minimized, and skip JS bridge entirely when idle outside VC!
-                    let sleepNs: UInt64 = (self?.isHookMinimized == true) ? 1_200_000_000 : 500_000_000
+                    // v12.28 4GB RAM Turbo: 650ms active / 1400ms minimized, and skip JS bridge entirely when idle outside VC!
+                    let sleepNs: UInt64 = (self?.isHookMinimized == true) ? 1_400_000_000 : 650_000_000
                     try? await Task.sleep(nanoseconds: sleepNs)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
                     let nativeActive = DiscordNativeVoiceEngine.shared.isActive

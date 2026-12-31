@@ -543,44 +543,70 @@ enum DesktopIdentityScripts {
                 return { isBT, isBuiltIn };
             }
 
-            async function refreshAudioDeviceCache() {
+            let cachedDeviceList = null;
+            let cachedDeviceListAt = 0;
+            let deviceCacheInFlight = null;
+
+            async function refreshAudioDeviceCache(forceRefresh) {
                 if (!origEnumerateDevicesFn) return [];
-                try {
-                    const list = await origEnumerateDevicesFn();
-                    if (!Array.isArray(list)) return [];
-                    let foundBuiltIn = null;
-                    let foundBT = null;
-                    let fallbackFirst = null;
-                    for (const dev of list) {
-                        if (!dev || (dev.kind !== "audioinput" && dev.kind !== "audiooutput")) continue;
-                        const id = dev.deviceId || "default";
-                        const rawLabel = String(dev.label || "");
-                        const cls = classifyMicLabel(rawLabel);
-                        knownAudioDevices.set(id, {
-                            kind: dev.kind,
-                            realLabel: rawLabel,
-                            isBT: cls.isBT,
-                            isBuiltIn: cls.isBuiltIn
-                        });
-                        if (dev.kind === "audioinput") {
-                            if (!fallbackFirst && id) fallbackFirst = id;
-                            if (cls.isBT && !foundBT) foundBT = id;
-                            else if (cls.isBuiltIn && !foundBuiltIn) foundBuiltIn = id;
-                        }
-                    }
-                    window.__landerBuiltInMicDeviceId = foundBuiltIn || (!foundBT ? fallbackFirst : null);
-                    window.__landerBtMicDeviceId = foundBT;
-                    return list;
-                } catch (_) {
-                    return [];
+                const nowMs = Date.now();
+                if (!forceRefresh && cachedDeviceList && (nowMs - cachedDeviceListAt) < 3000) {
+                    return cachedDeviceList;
                 }
+                if (deviceCacheInFlight) {
+                    return deviceCacheInFlight;
+                }
+                deviceCacheInFlight = (async () => {
+                    try {
+                        const list = await Promise.race([
+                            origEnumerateDevicesFn(),
+                            new Promise((resolve) => setTimeout(() => resolve(cachedDeviceList || []), 1400))
+                        ]);
+                        if (!Array.isArray(list)) return cachedDeviceList || [];
+                        let foundBuiltIn = null;
+                        let foundBT = null;
+                        let fallbackFirst = null;
+                        for (const dev of list) {
+                            if (!dev || (dev.kind !== "audioinput" && dev.kind !== "audiooutput")) continue;
+                            const id = dev.deviceId || "default";
+                            const rawLabel = String(dev.label || "");
+                            const cls = classifyMicLabel(rawLabel);
+                            knownAudioDevices.set(id, {
+                                kind: dev.kind,
+                                realLabel: rawLabel,
+                                isBT: cls.isBT,
+                                isBuiltIn: cls.isBuiltIn
+                            });
+                            if (dev.kind === "audioinput") {
+                                if (!fallbackFirst && id) fallbackFirst = id;
+                                if (cls.isBT && !foundBT) foundBT = id;
+                                else if (cls.isBuiltIn && !foundBuiltIn) foundBuiltIn = id;
+                            }
+                        }
+                        window.__landerBuiltInMicDeviceId = foundBuiltIn || (!foundBT ? fallbackFirst : null);
+                        window.__landerBtMicDeviceId = foundBT;
+                        cachedDeviceList = list;
+                        cachedDeviceListAt = Date.now();
+                        return list;
+                    } catch (_) {
+                        return cachedDeviceList || [];
+                    } finally {
+                        deviceCacheInFlight = null;
+                    }
+                })();
+                return deviceCacheInFlight;
             }
 
             try {
                 if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function") {
                     origEnumerateDevicesFn = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+                    try {
+                        if (typeof navigator.mediaDevices.addEventListener === "function") {
+                            navigator.mediaDevices.addEventListener("devicechange", () => { cachedDeviceListAt = 0; });
+                        }
+                    } catch (_) {}
                     navigator.mediaDevices.enumerateDevices = async function () {
-                        const list = await refreshAudioDeviceCache();
+                        const list = await refreshAudioDeviceCache(false);
                         const srcList = Array.isArray(list) ? list : [];
                         let builtInCount = 0;
                         let hasAudioInput = false;
@@ -1769,10 +1795,28 @@ enum DesktopIdentityScripts {
                     } catch (_) {}
                 };
 
+                function scheduleCanonicalStoreResync() {
+                    if (typeof window.__landerSyncFromMediaEngineStore === "function") {
+                        setTimeout(() => {
+                            try { window.__landerSyncFromMediaEngineStore(); } catch (_) {}
+                        }, 30);
+                    }
+                }
+
                 function handleFluxAudioAction(action) {
                     if (!action || typeof action !== "object") return;
                     const t = action.type;
-                    if (t === "AUDIO_SET_MODE") {
+                    if (t === "SPEAKING") {
+                        if (window.__landerSelfUserId && action.userId && String(action.userId) === String(window.__landerSelfUserId)) {
+                            const spkBool = Boolean(action.speakingFlags);
+                            const changed = (window.__landerDiscordWebSpeaking !== spkBool) || !window.__landerDiscordWebSpeakingKnown;
+                            window.__landerDiscordWebSpeaking = spkBool;
+                            window.__landerDiscordWebSpeakingKnown = true;
+                            if (changed && typeof window.__landerSyncNativeAudioState === "function") {
+                                try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                            }
+                        }
+                    } else if (t === "AUDIO_SET_MODE") {
                         const opts = action.options && typeof action.options === "object" ? action.options : null;
                         if (opts) {
                             const autoFlag = (typeof opts.autoThreshold === "boolean") ? opts.autoThreshold : null;
@@ -1781,6 +1825,7 @@ enum DesktopIdentityScripts {
                                 window.__landerSetDiscordVad(autoFlag, threshDb);
                             }
                         }
+                        scheduleCanonicalStoreResync();
                     } else if (t === "AUDIO_SET_INPUT_VOLUME") {
                         const vol = typeof action.volume === "number" ? action.volume : null;
                         if (vol !== null && Number.isFinite(vol) && vol >= 0 && vol <= 200) {
@@ -1825,25 +1870,41 @@ enum DesktopIdentityScripts {
                             notifyHookTxGate();
                         }
                     } else if (t === "AUDIO_SET_NOISE_SUPPRESSION") {
-                        if (typeof action.enabled === "boolean") {
-                            window.__landerApplyVoicePrefs({ noiseSuppression: action.enabled });
+                        const flag = (typeof action.enabled === "boolean") ? action.enabled
+                            : (typeof action.noiseSuppression === "boolean") ? action.noiseSuppression
+                            : (typeof action.value === "boolean") ? action.value : null;
+                        if (flag !== null) {
+                            window.__landerApplyVoicePrefs({ noiseSuppression: flag });
                         }
+                        scheduleCanonicalStoreResync();
                     } else if (t === "AUDIO_SET_NOISE_CANCELLATION") {
-                        if (typeof action.enabled === "boolean") {
-                            window.__landerApplyVoicePrefs({ noiseCancellation: action.enabled });
-                            if (action.enabled) {
+                        const flag = (typeof action.enabled === "boolean") ? action.enabled
+                            : (typeof action.noiseCancellation === "boolean") ? action.noiseCancellation
+                            : (typeof action.value === "boolean") ? action.value : null;
+                        if (flag !== null) {
+                            window.__landerApplyVoicePrefs({ noiseCancellation: flag });
+                            if (flag) {
                                 // v12.23 Jetsam guard: shed cached chat bitmaps before Krisp WASM AudioWorklet allocates RAM
                                 try { postNative(NATIVE_HANDLER, { event: "chatNavInVC" }); } catch (_) {}
                             }
                         }
+                        scheduleCanonicalStoreResync();
                     } else if (t === "AUDIO_SET_ECHO_CANCELLATION") {
-                        if (typeof action.enabled === "boolean") {
-                            window.__landerApplyVoicePrefs({ echoCancellation: action.enabled });
+                        const flag = (typeof action.enabled === "boolean") ? action.enabled
+                            : (typeof action.echoCancellation === "boolean") ? action.echoCancellation
+                            : (typeof action.value === "boolean") ? action.value : null;
+                        if (flag !== null) {
+                            window.__landerApplyVoicePrefs({ echoCancellation: flag });
                         }
+                        scheduleCanonicalStoreResync();
                     } else if (t === "AUDIO_SET_AUTOMATIC_GAIN_CONTROL") {
-                        if (typeof action.enabled === "boolean") {
-                            window.__landerApplyVoicePrefs({ autoGainControl: action.enabled });
+                        const flag = (typeof action.enabled === "boolean") ? action.enabled
+                            : (typeof action.automaticGainControl === "boolean") ? action.automaticGainControl
+                            : (typeof action.value === "boolean") ? action.value : null;
+                        if (flag !== null) {
+                            window.__landerApplyVoicePrefs({ autoGainControl: flag });
                         }
+                        scheduleCanonicalStoreResync();
                     } else if (t === "AUDIO_SET_ACTIVE_INPUT_PROFILE" || t === "AUDIO_SET_INPUT_PROFILE") {
                         const prof = String(action.inputProfile || action.profile || "").toLowerCase();
                         if (prof) {
@@ -1864,6 +1925,7 @@ enum DesktopIdentityScripts {
                                 });
                             }
                         }
+                        scheduleCanonicalStoreResync();
                         // v12.23 Jetsam guard: flush bitmap cache proactively on Input Profile transitions
                         try { postNative(NATIVE_HANDLER, { event: "chatNavInVC" }); } catch (_) {}
                     } else if (t === "AUDIO_TOGGLE_SELF_MUTE" || t === "AUDIO_TOGGLE_SELF_DEAF") {
@@ -1894,6 +1956,7 @@ enum DesktopIdentityScripts {
                     if (disp.__landerInputVolSubscribed) return true;
                     disp.__landerInputVolSubscribed = true;
                     try {
+                        disp.subscribe("SPEAKING", handleFluxAudioAction);
                         disp.subscribe("AUDIO_SET_MODE", handleFluxAudioAction);
                         disp.subscribe("AUDIO_SET_INPUT_VOLUME", handleFluxAudioAction);
                         disp.subscribe("AUDIO_SET_OUTPUT_VOLUME", handleFluxAudioAction);
@@ -1966,6 +2029,35 @@ enum DesktopIdentityScripts {
                                     }
                                 }
                             }
+                            // v12.28: Sync real Krisp / Noise Suppression / Echo Cancellation / AGC / Input Profile straight from MediaEngineStore!
+                            const prefPatch = {};
+                            let hasPrefPatch = false;
+                            if (typeof store.getNoiseSuppression === "function") {
+                                prefPatch.noiseSuppression = Boolean(store.getNoiseSuppression());
+                                hasPrefPatch = true;
+                            }
+                            if (typeof store.getNoiseCancellation === "function") {
+                                prefPatch.noiseCancellation = Boolean(store.getNoiseCancellation());
+                                hasPrefPatch = true;
+                            }
+                            if (typeof store.getEchoCancellation === "function") {
+                                prefPatch.echoCancellation = Boolean(store.getEchoCancellation());
+                                hasPrefPatch = true;
+                            }
+                            if (typeof store.getAutomaticGainControl === "function") {
+                                prefPatch.autoGainControl = Boolean(store.getAutomaticGainControl());
+                                hasPrefPatch = true;
+                            }
+                            if (typeof store.getActiveInputProfile === "function") {
+                                const prof = store.getActiveInputProfile();
+                                if (typeof prof === "string" && prof) {
+                                    prefPatch.inputProfile = prof.toLowerCase();
+                                    hasPrefPatch = true;
+                                }
+                            }
+                            if (hasPrefPatch && typeof window.__landerApplyVoicePrefs === "function") {
+                                window.__landerApplyVoicePrefs(prefPatch);
+                            }
                             let changedGate = false;
                             if (typeof store.isSelfMute === "function") {
                                 const nextMute = Boolean(store.isSelfMute());
@@ -1984,6 +2076,7 @@ enum DesktopIdentityScripts {
                             if (changedGate) notifyHookTxGate();
                         } catch (_) {}
                     };
+                    window.__landerSyncFromMediaEngineStore = syncFromStore;
                     syncFromStore();
                     try { store.addChangeListener(syncFromStore); } catch (_) {}
                     return true;
@@ -1992,6 +2085,7 @@ enum DesktopIdentityScripts {
                 let cachedWpRequire = null;
                 let cachedStoreRegistry = null;
                 let scannedWebpackKeys = new Set();
+                let wpScanDoneAfterCore = 0;
                 function tryNativeWebpackHooks() {
                     try {
                         const vcDisp = window.Vencord && window.Vencord.Webpack && window.Vencord.Webpack.Common && window.Vencord.Webpack.Common.FluxDispatcher;
@@ -2079,16 +2173,21 @@ enum DesktopIdentityScripts {
                             } catch (_) {}
                             if (nativeWebpackWired && nativeMediaStoreWired && nativeGoLiveUnlocked) return true;
                         }
-                        // Incremental delta scan: ONLY inspect newly-loaded modules (never re-scan 25k modules!)
+                        // v12.28 Budgeted incremental delta scan: inspect at most 2,400 newly-loaded modules per tick
+                        // so opening Settings (which loads big lazy webpack chunks) NEVER stalls the JS thread!
+                        let scannedThisTick = 0;
                         for (let i = 0; i < keys.length; i++) {
                             const modKey = keys[i];
                             if (scannedWebpackKeys.has(modKey)) continue;
                             const mod = cache[modKey];
-                            // v12.13: only mark FULLY LOADED modules as scanned (half-initialised ones were skipped forever)
                             if (!mod || mod.loaded === false) continue;
                             scannedWebpackKeys.add(modKey);
+                            scannedThisTick++;
                             const ex = mod && mod.exports;
-                            if (!ex || (typeof ex !== "object" && typeof ex !== "function")) continue;
+                            if (!ex || (typeof ex !== "object" && typeof ex !== "function")) {
+                                if (scannedThisTick >= 2400) break;
+                                continue;
+                            }
                             inspectObj(ex);
                             let exKeys = [];
                             try { exKeys = Object.getOwnPropertyNames(ex); } catch (_) {}
@@ -2111,6 +2210,11 @@ enum DesktopIdentityScripts {
                                 inspectObj(v);
                             }
                             if (nativeWebpackWired && nativeMediaStoreWired && nativeGoLiveUnlocked) return true;
+                            if (scannedThisTick >= 2400) break;
+                        }
+                        if (nativeWebpackWired && nativeMediaStoreWired) {
+                            wpScanDoneAfterCore++;
+                            if (wpScanDoneAfterCore >= 2) return true;
                         }
                         return nativeWebpackWired && nativeMediaStoreWired && nativeGoLiveUnlocked;
                     } catch (_) {
@@ -2123,10 +2227,10 @@ enum DesktopIdentityScripts {
                     let wpTries = 0;
                     const wpTimer = setInterval(() => {
                         wpTries++;
-                        if (tryNativeWebpackHooks() || wpTries >= 60) {
+                        if (tryNativeWebpackHooks() || wpTries >= 24) {
                             clearInterval(wpTimer);
                         }
-                    }, 2800);
+                    }, 3200);
                 }
 
                 // Preserve __landerIsLocalMic flag if Discord clones the audio track before createMediaStreamSource
@@ -3128,9 +3232,12 @@ enum DesktopIdentityScripts {
                             window.__landerHookAllMuted ||
                             (window.__landerHookMicHardMuted && !window.__landerHookMp3Playing)
                         );
-                        var effNS = (vp.noiseSuppression === undefined && vp.noiseCancellation === undefined)
-                            ? true
-                            : Boolean(vp.noiseSuppression || vp.noiseCancellation);
+                        var effNS = (vp.noiseSuppression === undefined) ? true : Boolean(vp.noiseSuppression);
+                        var effNC = Boolean(vp.noiseCancellation);
+                        var vadLoopAlive = Boolean(window.__landerDiscordVadLoopAliveAt && (Date.now() - window.__landerDiscordVadLoopAliveAt) < 1800);
+                        if (vadLoopAlive && window.__landerNativeOp4Delivered && !window.__landerDiscordWebSpeakingKnown) {
+                            window.__landerDiscordWebSpeakingKnown = true;
+                        }
                         h.postMessage({
                             op: "nativeState",
                             selfMute: effSelfMute,
@@ -3142,6 +3249,7 @@ enum DesktopIdentityScripts {
                                 : -50.0,
                             mp3Playing: Boolean(window.__landerHookMp3Playing),
                             noiseSuppression: effNS,
+                            noiseCancellation: effNC,
                             echoCancellation: vp.echoCancellation !== false,
                             autoGainControl: vp.autoGainControl !== false,
                             discordWebSpeaking: Boolean(window.__landerDiscordWebSpeaking),
@@ -3286,6 +3394,13 @@ enum DesktopIdentityScripts {
                         if (!arr || !arr.length) return;
                         try {
                             var isMicAn = Boolean(this.__landerIsDiscordMicAnalyser);
+                            if (isMicAn) {
+                                window.__landerDiscordVadLoopAliveAt = Date.now();
+                                if (window.__landerNativeOp4Delivered && !window.__landerDiscordWebSpeakingKnown) {
+                                    window.__landerDiscordWebSpeakingKnown = true;
+                                    syncNativeAudioState();
+                                }
+                            }
                             var hardMuted = Boolean(
                                 window.__landerVoiceSelfMute ||
                                 window.__landerDiscordSelfMuted ||
@@ -3430,6 +3545,9 @@ enum DesktopIdentityScripts {
                 var tapWorkletLoadedCtx = typeof WeakSet !== "undefined" ? new WeakSet() : null;
                 function stopFallbackNativeTxTap() {
                     window.__landerNativeV129TxTapActive = false;
+                    if (typeof window.__landerSyncShakazTapPause === "function") {
+                        try { window.__landerSyncShakazTapPause(false); } catch (_) {}
+                    }
                     window.__landerLiveTxPeakDb = -80;
                     window.__landerLiveTxRmsDb = -80;
                     window.__landerLiveTxPeakAt = 0;
@@ -3579,6 +3697,9 @@ enum DesktopIdentityScripts {
                             sink.connect(ctx.destination);
                             fallbackTapState = { ctx: ctx, bus: bus, node: sp, sink: sink };
                             window.__landerNativeV129TxTapActive = true;
+                            if (typeof window.__landerSyncShakazTapPause === "function") {
+                                try { window.__landerSyncShakazTapPause(true); } catch (_) {}
+                            }
                         } catch (_) {}
                     };
 
@@ -3609,6 +3730,9 @@ enum DesktopIdentityScripts {
                             sink.connect(ctx.destination);
                             fallbackTapState = { ctx: ctx, bus: bus, node: tap, sink: sink };
                             window.__landerNativeV129TxTapActive = true;
+                            if (typeof window.__landerSyncShakazTapPause === "function") {
+                                try { window.__landerSyncShakazTapPause(true); } catch (_) {}
+                            }
                         } catch (_) {
                             attachScriptFallback();
                         }
@@ -3915,6 +4039,7 @@ enum DesktopIdentityScripts {
                             window.__landerVirtualVoicePC = null;
                             window.__landerDiscordWebSpeaking = false;
                             window.__landerDiscordWebSpeakingKnown = false;
+                            window.__landerDiscordVadLoopAliveAt = 0;
                         }
                         if (typeof window.__landerClearAllRemoteSpeaking === "function") {
                             try { window.__landerClearAllRemoteSpeaking(); } catch (_) {}
@@ -3950,6 +4075,10 @@ enum DesktopIdentityScripts {
                                 dave_protocol_version: nativeDaveProto
                             }
                         });
+                        if (window.__landerDiscordVadLoopAliveAt && (Date.now() - window.__landerDiscordVadLoopAliveAt) < 1800 && !window.__landerDiscordWebSpeakingKnown) {
+                            window.__landerDiscordWebSpeakingKnown = true;
+                            syncNativeAudioState();
+                        }
                     }
 
                     function reidentifyAndClose(code, reason) {
@@ -4017,10 +4146,16 @@ enum DesktopIdentityScripts {
                                 return;
                             }
                             if (nativeConnected) {
-                                var wantMs = (document.hidden || window.__landerDualDCBg) ? 1100 : 220;
+                                var wantMs = (document.hidden || window.__landerDualDCBg) ? 1500 : 380;
                                 if (currentPollMs !== wantMs) {
                                     schedulePolling(wantMs);
                                     return;
+                                }
+                                // If DC #1's local AnalyserNode loop paused (e.g. backgrounded while using DC #2),
+                                // hand VAD control cleanly back to Swift's synced vadThresholdDb / 0 dB cutoff!
+                                if (window.__landerDiscordWebSpeakingKnown && window.__landerDiscordVadLoopAliveAt > 0 && (Date.now() - window.__landerDiscordVadLoopAliveAt) > 2200) {
+                                    window.__landerDiscordWebSpeakingKnown = false;
+                                    syncNativeAudioState();
                                 }
                             }
                             var h = getHandler();
@@ -4065,7 +4200,7 @@ enum DesktopIdentityScripts {
                                                 nativeDaveProto = ev.daveProto;
                                             }
                                             if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
-                                            schedulePolling((document.hidden || window.__landerDualDCBg) ? 1100 : 220);
+                                            schedulePolling((document.hidden || window.__landerDualDCBg) ? 1500 : 380);
                                             syncNativeAudioState();
                                             if (typeof window.__landerSyncAllUsersAudioToNative === "function") {
                                                 try { window.__landerSyncAllUsersAudioToNative(); } catch (_) {}
@@ -4116,6 +4251,7 @@ enum DesktopIdentityScripts {
                             identified = true;
                             window.__landerDiscordWebSpeaking = false;
                             window.__landerDiscordWebSpeakingKnown = false;
+                            window.__landerDiscordVadLoopAliveAt = 0;
                             if (msg.d.user_id) window.__landerSelfUserId = String(msg.d.user_id);
                             var h = getHandler();
                             if (!h) { fallbackAndClose("no_bridge"); return; }
@@ -6933,10 +7069,11 @@ enum DesktopIdentityScripts {
                 }, { capture: true, passive: true });
             } catch (_) {}
 
-            // v12.16 Hybrid-Mode 100vh/100vw Modal & Profile Popout un-cropper (zero :has() lag!)
-            // In Hybrid Mode (1080p/2K/3K/4K), physical 100vh is ~480-600px while virtualHeight is 1080-2160px,
-            // causing Discord 2026's Settings modal (height: 85vh) and Profile popout children (max-height: calc(100vh - 120px))
-            // to render tiny/cropped. Expand them to full PC desktop proportions the instant they mount!
+            // v12.28 ZERO-FREEZE Hybrid-Mode Modal/Popout un-cropper & incremental async CSSStyleSheet vh rewriter!
+            // Eliminates the 24s freeze when opening Settings / Channel Status on 4 GB RAM iPhones:
+            // - WeakSet tracks scanned stylesheets so opening Settings NEVER re-scans 45,000 existing CSS rules!
+            // - Newly loaded stylesheets are processed in 3ms async chunks (zero main-thread jank).
+            // - Modal/popout fixer runs at most once per animation frame with ZERO 160-element getComputedStyle storms!
             try {
                 const fixHybridModalOrPopout = (rootNode) => {
                     try {
@@ -6944,19 +7081,20 @@ enum DesktopIdentityScripts {
                         const vh = Number(window.__landerVirtualHeight || 0);
                         const sc = Number(window.__landerCssScale || 1.0);
                         if (!(vw > 0 && vh > 0 && sc < 0.99)) return;
-                        if (!rootNode || rootNode.nodeType !== 1) return;
+                        if (!rootNode || rootNode.nodeType !== 1 || !rootNode.isConnected) return;
 
                         const dialogs = [];
                         if (rootNode.matches && rootNode.matches("[role='dialog'], [class*='modalRoot_']")) dialogs.push(rootNode);
                         if (rootNode.querySelectorAll) {
-                            rootNode.querySelectorAll("[role='dialog'], [class*='modalRoot_']").forEach((d) => dialogs.push(d));
+                            const found = rootNode.querySelectorAll("[role='dialog'], [class*='modalRoot_']");
+                            for (let di = 0; di < found.length && di < 4; di++) dialogs.push(found[di]);
                         }
                         for (const dlg of dialogs) {
-                            const cs = getComputedStyle(dlg);
-                            const ch = dlg.clientHeight || parseFloat(cs.height) || 0;
-                            const cw = dlg.clientWidth || parseFloat(cs.width) || 0;
+                            const ch = dlg.clientHeight || 0;
+                            const cw = dlg.clientWidth || 0;
+                            if (ch <= 80) continue;
                             const hasSettingsNav = Boolean(dlg.querySelector("nav, [role='tablist'], [class*='sidebarRegion'], [class*='sidebar_']"));
-                            if (hasSettingsNav && ch > 80 && ch < vh * 0.72) {
+                            if (hasSettingsNav && ch < vh * 0.72) {
                                 const targetH = Math.round(Math.min(860, vh - 56));
                                 const targetW = Math.round(Math.min(1140, vw - 56));
                                 dlg.style.setProperty("height", targetH + "px", "important");
@@ -6965,10 +7103,11 @@ enum DesktopIdentityScripts {
                                     dlg.style.setProperty("width", targetW + "px", "important");
                                     dlg.style.setProperty("max-width", Math.round(vw - 36) + "px", "important");
                                 }
-                            } else if (ch > 80 && ch < vh * 0.65 && dlg.scrollHeight > ch + 28) {
+                            } else if (ch < vh * 0.65 && dlg.scrollHeight > ch + 28) {
                                 dlg.style.setProperty("max-height", Math.round(vh - 48) + "px", "important");
-                                if (parseFloat(cs.height) > 0 && parseFloat(cs.height) < vh * 0.65) {
-                                    dlg.style.setProperty("height", Math.round(Math.min(dlg.scrollHeight + 24, vh - 56)) + "px", "important");
+                                const sh = dlg.scrollHeight;
+                                if (sh > ch + 28) {
+                                    dlg.style.setProperty("height", Math.round(Math.min(sh + 24, vh - 56)) + "px", "important");
                                 }
                             }
                         }
@@ -6976,78 +7115,123 @@ enum DesktopIdentityScripts {
                         const pops = [];
                         if (rootNode.matches && rootNode.matches("[class*='accountProfilePopoutWrapper_'], [class*='userPopoutOuter_'], [class*='userProfileOuter_']")) pops.push(rootNode);
                         if (rootNode.querySelectorAll) {
-                            rootNode.querySelectorAll("[class*='accountProfilePopoutWrapper_'], [class*='userPopoutOuter_'], [class*='userProfileOuter_']").forEach((pEl) => pops.push(pEl));
+                            const foundP = rootNode.querySelectorAll("[class*='accountProfilePopoutWrapper_'], [class*='userPopoutOuter_'], [class*='userProfileOuter_']");
+                            for (let pi = 0; pi < foundP.length && pi < 3; pi++) pops.push(foundP[pi]);
                         }
                         for (const pop of pops) {
                             pop.style.setProperty("max-height", Math.round(vh - 24) + "px", "important");
-                            const kids = pop.querySelectorAll("div, section, aside");
-                            const limit = Math.min(kids.length, 160);
+                            const scrollers = pop.querySelectorAll("[class*='scroller'], [class*='body'], [class*='inner']");
+                            const limit = Math.min(scrollers.length, 8);
                             for (let ki = 0; ki < limit; ki++) {
-                                const kEl = kids[ki];
-                                const kcs = getComputedStyle(kEl);
-                                const mh = parseFloat(kcs.maxHeight);
-                                if (Number.isFinite(mh) && mh > 120 && mh < vh * 0.72) {
+                                const kEl = scrollers[ki];
+                                const curMax = kEl.style.maxHeight;
+                                if (!curMax || curMax.indexOf("px") === -1) {
                                     kEl.style.setProperty("max-height", Math.round(vh - 40) + "px", "important");
                                 }
                             }
                         }
                     } catch (_) {}
                 };
-                // v12.17 Hybrid-Mode CSSStyleSheet vh/dvh rewriter (2K/3K/4K fallback):
-                // Rewrites Discord's compiled CSS height/max-height/min-height rules using `vh`/`dvh`
-                // to `var(--lander-vh)` so modals & profile popouts NEVER shrink to physical 435px height!
-                let lastHybridVhSheetCount = -1;
+
+                let scannedHybridSheets = typeof WeakSet !== "undefined" ? new WeakSet() : null;
+                let hybridVhRulesBuffer = [];
+                let hybridVhScanQueue = [];
+                let hybridVhScanTimer = null;
+                let hybridVhActive = false;
+
+                const flushHybridVhSheetQueue = () => {
+                    hybridVhScanTimer = null;
+                    if (!hybridVhActive || !hybridVhScanQueue.length) return;
+                    const vhRx = /([0-9]+(?:\.[0-9]+)?)(?:d|s|l)?vh\b/gi;
+                    const replaceVh = (val) => val.replace(vhRx, (_, num) => "calc(var(--lander-vh, 100vh) * " + (parseFloat(num) / 100).toFixed(4) + ")");
+                    const props = ["height", "max-height", "min-height"];
+                    const t0 = performance.now();
+                    let appended = false;
+
+                    while (hybridVhScanQueue.length > 0 && (performance.now() - t0) < 3.5) {
+                        const job = hybridVhScanQueue[0];
+                        const rules = job.rules;
+                        const len = rules.length;
+                        let ri = job.idx;
+                        const batchEnd = Math.min(len, ri + 450);
+                        for (; ri < batchEnd; ri++) {
+                            const r = rules[ri];
+                            if (!r || r.type !== 1 || !r.style || !r.selectorText) continue;
+                            const decls = [];
+                            for (let pi = 0; pi < props.length; pi++) {
+                                const p = props[pi];
+                                const v = r.style.getPropertyValue(p);
+                                if (v && v.indexOf("vh") !== -1 && /vh\b/i.test(v)) {
+                                    decls.push(p + ":" + replaceVh(v) + " !important");
+                                }
+                            }
+                            if (decls.length > 0) {
+                                hybridVhRulesBuffer.push(r.selectorText + "{" + decls.join(";") + "}");
+                                appended = true;
+                            }
+                        }
+                        job.idx = ri;
+                        if (ri >= len) {
+                            hybridVhScanQueue.shift();
+                        }
+                    }
+
+                    if (appended) {
+                        const headOrRoot = document.head || document.documentElement;
+                        if (headOrRoot) {
+                            let st = document.getElementById("lander-hybrid-vh-fix");
+                            if (!st) {
+                                st = document.createElement("style");
+                                st.id = "lander-hybrid-vh-fix";
+                                headOrRoot.appendChild(st);
+                            }
+                            st.textContent = hybridVhRulesBuffer.join("\n");
+                        }
+                    }
+
+                    if (hybridVhScanQueue.length > 0) {
+                        hybridVhScanTimer = setTimeout(flushHybridVhSheetQueue, 16);
+                    }
+                };
+
                 window.__landerPatchHybridVhSheets = (enableHybrid) => {
                     try {
                         const headOrRoot = document.head || document.documentElement;
                         if (!headOrRoot) return;
                         let st = document.getElementById("lander-hybrid-vh-fix");
                         if (!enableHybrid) {
+                            hybridVhActive = false;
+                            hybridVhScanQueue = [];
+                            hybridVhRulesBuffer = [];
+                            scannedHybridSheets = typeof WeakSet !== "undefined" ? new WeakSet() : null;
+                            if (hybridVhScanTimer) { clearTimeout(hybridVhScanTimer); hybridVhScanTimer = null; }
                             if (st) st.textContent = "";
-                            lastHybridVhSheetCount = -1;
                             return;
                         }
+                        hybridVhActive = true;
                         const sheets = document.styleSheets;
-                        if (!sheets || sheets.length === lastHybridVhSheetCount) return;
-                        lastHybridVhSheetCount = sheets.length;
-                        const outRules = [];
-                        const vhRx = /([0-9]+(?:\.[0-9]+)?)(?:d|s|l)?vh\b/gi;
-                        const replaceVh = (val) => val.replace(vhRx, (_, num) => "calc(var(--lander-vh, 100vh) * " + (parseFloat(num) / 100).toFixed(4) + ")");
-                        const props = ["height", "max-height", "min-height"];
+                        if (!sheets) return;
                         for (let si = 0; si < sheets.length; si++) {
                             const ss = sheets[si];
                             if (!ss || (ss.ownerNode && (ss.ownerNode.id === "lander-zoom-sheet" || ss.ownerNode.id === "lander-hybrid-vh-fix"))) continue;
+                            if (scannedHybridSheets && scannedHybridSheets.has(ss)) continue;
                             let rules = null;
                             try { rules = ss.cssRules; } catch (_) { continue; }
-                            if (!rules) continue;
-                            for (let ri = 0; ri < rules.length; ri++) {
-                                const r = rules[ri];
-                                if (!r || r.type !== 1 || !r.style || !r.selectorText) continue;
-                                const decls = [];
-                                for (let pi = 0; pi < props.length; pi++) {
-                                    const p = props[pi];
-                                    const v = r.style.getPropertyValue(p);
-                                    if (v && /vh\b/i.test(v)) {
-                                        decls.push(p + ":" + replaceVh(v) + " !important");
-                                    }
-                                }
-                                if (decls.length > 0) {
-                                    outRules.push(r.selectorText + "{" + decls.join(";") + "}");
-                                }
-                            }
+                            if (!rules || !rules.length) continue;
+                            if (scannedHybridSheets) scannedHybridSheets.add(ss);
+                            hybridVhScanQueue.push({ rules: rules, idx: 0 });
                         }
-                        if (!st) {
-                            st = document.createElement("style");
-                            st.id = "lander-hybrid-vh-fix";
-                            headOrRoot.appendChild(st);
+                        if (hybridVhScanQueue.length > 0 && !hybridVhScanTimer) {
+                            hybridVhScanTimer = setTimeout(flushHybridVhSheetQueue, 16);
                         }
-                        st.textContent = outRules.join("\n");
                     } catch (_) {}
                 };
+
                 window.__landerFixHybridOverlays = () => {
                     try {
                         const sc = Number(window.__landerCssScale || 1.0);
                         window.__landerPatchHybridVhSheets(sc < 0.99);
+                        if (sc >= 0.99) return;
                         const containers = document.querySelectorAll("#app-mount [class*='layerContainer_']");
                         containers.forEach((c) => {
                             for (let i = 0; i < c.children.length; i++) {
@@ -7056,6 +7240,27 @@ enum DesktopIdentityScripts {
                         });
                     } catch (_) {}
                 };
+
+                const pendingLayerNodes = new Set();
+                let layerFixRaf = 0;
+                const scheduleLayerFix = (node) => {
+                    if (!node || node.nodeType !== 1) return;
+                    const sc = Number(window.__landerCssScale || 1.0);
+                    if (sc >= 0.99) return;
+                    pendingLayerNodes.add(node);
+                    if (!layerFixRaf) {
+                        layerFixRaf = requestAnimationFrame(() => {
+                            layerFixRaf = 0;
+                            const batch = Array.from(pendingLayerNodes);
+                            pendingLayerNodes.clear();
+                            for (let i = 0; i < batch.length; i++) {
+                                fixHybridModalOrPopout(batch[i]);
+                            }
+                            if (hybridVhActive) window.__landerPatchHybridVhSheets(true);
+                        });
+                    }
+                };
+
                 const bindLayerObservers = () => {
                     try {
                         const containers = document.querySelectorAll("#app-mount [class*='layerContainer_']");
@@ -7063,22 +7268,20 @@ enum DesktopIdentityScripts {
                             if (c.__landerHybridObs) return;
                             c.__landerHybridObs = true;
                             const obs = new MutationObserver((muts) => {
-                                for (const m of muts) {
-                                    if (!m.addedNodes || !m.addedNodes.length) continue;
-                                    m.addedNodes.forEach((n) => {
-                                        if (n && n.nodeType === 1) {
-                                            requestAnimationFrame(() => fixHybridModalOrPopout(n));
-                                            setTimeout(() => fixHybridModalOrPopout(n), 90);
-                                        }
-                                    });
+                                for (let mi = 0; mi < muts.length; mi++) {
+                                    const added = muts[mi].addedNodes;
+                                    if (!added || !added.length) continue;
+                                    for (let ai = 0; ai < added.length; ai++) {
+                                        scheduleLayerFix(added[ai]);
+                                    }
                                 }
                             });
                             obs.observe(c, { childList: true });
                         });
                     } catch (_) {}
                 };
-                setTimeout(bindLayerObservers, 1200);
-                setInterval(bindLayerObservers, 4000);
+                setTimeout(bindLayerObservers, 1400);
+                setInterval(bindLayerObservers, 8000);
             } catch (_) {}
 
             // Prevent Element.scrollIntoView from pushing html/body upward when focusing channel/message inputs

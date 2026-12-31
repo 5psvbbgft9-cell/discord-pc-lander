@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var hookUIRevision: Int = 0
     @State private var hasMountedHook: Bool = false
     @State private var hookExplicitOpenNonce: Int = 0
+    @State private var hookIdleUnmountTask: Task<Void, Never>? = nil
     @State private var showControls: Bool = false
     @State private var showQuickZoomBar: Bool = false
     @State private var pillOffset: CGSize = .zero
@@ -25,6 +26,10 @@ struct ContentView: View {
     @State private var dc1RemoteMuted: Bool = false
     @State private var dualPillOffset: CGSize = .zero
     @GestureState private var dualPillDragDelta: CGSize = .zero
+
+    private var isLowRamDevice: Bool {
+        ProcessInfo.processInfo.physicalMemory <= 4_831_838_208
+    }
 
     private var isHookOverlayVisible: Bool {
         activeDC == 1 && preferences.hookVisible && !controller.isLoading && controller.loadError == nil
@@ -330,12 +335,19 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             if !isHookOverlayVisible && hasMountedHook {
+                hookIdleUnmountTask?.cancel()
+                hookIdleUnmountTask = nil
                 hasMountedHook = false
                 stealthHookRectBox.globalRects = []
+            }
+            if activeDC == 1 && isMultiMounted {
+                multiController.trimTransientCacheOnly()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordHookVisibilityDidChange)) { _ in
             if preferences.hookVisible {
+                hookIdleUnmountTask?.cancel()
+                hookIdleUnmountTask = nil
                 hasMountedHook = true
                 hookExplicitOpenNonce += 1
             } else {
@@ -345,7 +357,18 @@ struct ContentView: View {
         }
         .onChange(of: isHookOverlayVisible) { _, visible in
             if visible {
+                hookIdleUnmountTask?.cancel()
+                hookIdleUnmountTask = nil
                 hasMountedHook = true
+            } else if isLowRamDevice && hasMountedHook {
+                // v12.28 4GB RAM Turbo: reclaim ~110 MB WebContent RAM 8s after hiding Hook UI (Hook audio DSP remains 100% live in DC #1!)
+                hookIdleUnmountTask?.cancel()
+                hookIdleUnmountTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 8_000_000_000)
+                    guard !Task.isCancelled, !isHookOverlayVisible else { return }
+                    hasMountedHook = false
+                    stealthHookRectBox.globalRects = []
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .discordStreamModeDidChange)) { _ in
@@ -1098,7 +1121,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v12.27 Pro")
+                    Text("Discord PC · v12.28 Pro")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }

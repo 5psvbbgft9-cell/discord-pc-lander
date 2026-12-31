@@ -2500,6 +2500,7 @@ struct DesktopWebView: UIViewRepresentable {
                     let vThresh = (body["vadThresholdDb"] as? NSNumber)?.floatValue
                     let mp3On = body["mp3Playing"] as? Bool
                     let nsOn = body["noiseSuppression"] as? Bool
+                    let ncOn = body["noiseCancellation"] as? Bool
                     let ecOn = body["echoCancellation"] as? Bool
                     let agcOn = body["autoGainControl"] as? Bool
                     let webSpk = body["discordWebSpeaking"] as? Bool
@@ -2512,6 +2513,7 @@ struct DesktopWebView: UIViewRepresentable {
                         vadThresholdDb: vThresh,
                         mp3Playing: mp3On,
                         noiseSuppression: nsOn,
+                        noiseCancellation: ncOn,
                         echoCancellation: ecOn,
                         autoGainControl: agcOn,
                         discordWebSpeaking: webSpk,

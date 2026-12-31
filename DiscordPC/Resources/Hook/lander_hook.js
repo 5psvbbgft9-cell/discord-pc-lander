@@ -1460,6 +1460,12 @@ _ensureMasterDest:function(ctx){
             window.__landerShakazTapStats.loaded = true;
             window.__landerShakazTapStats.lastErr = '';
             tap.port.onmessage = function(ev){ _handleF32Frame(ev && ev.data); };
+            window.__landerSyncShakazTapPause = function(paused){
+              try{ tap.port.postMessage({ active: !paused }); }catch(_){}
+            };
+            if(window.__landerNativeV129TxTapActive === true){
+              try{ tap.port.postMessage({ active: false }); }catch(_){}
+            }
           }catch(eTap){
             if(!_attachScriptProcessorFallback()){
               _shSelf._shakazTapLoading = false;
