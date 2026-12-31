@@ -1144,7 +1144,7 @@ final class DiscordPreferences: ObservableObject {
             self.btVoiceIsolationEnabled = true
             defaults.set(CallAudioMode.voiceChat.rawValue, forKey: Keys.callAudioMode)
             defaults.set(true, forKey: Keys.btVoiceIsolationEnabled)
-            if self.audioOutputRoute == .bluetoothA2DP {
+            if defaults.string(forKey: Keys.audioOutputRoute) == AudioOutputRoute.bluetoothA2DP.rawValue {
                 self.audioOutputRoute = .auto
                 defaults.set(AudioOutputRoute.auto.rawValue, forKey: Keys.audioOutputRoute)
             }
