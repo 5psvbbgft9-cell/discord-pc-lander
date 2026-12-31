@@ -1322,15 +1322,19 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
 
             self.stopAudioOutput()
 
-            // Ensure host AVAudioSession is mixable `.playAndRecord` so AVAudioEngine NEVER
-            // interrupts WKWebView's microphone capture or fails on silent-switch iPhones!
+            // Ensure host AVAudioSession is mixable `.playAndRecord` without forcing 8/16 kHz Bluetooth HFP SCO!
             let session = AVAudioSession.sharedInstance()
             if session.category != .playAndRecord {
+                var rxOpts: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
+                if DiscordPreferences.shared.audioInputRoute == .bluetoothHFP {
+                    rxOpts.insert(.allowBluetooth)
+                }
                 try? session.setCategory(
                     .playAndRecord,
                     mode: .default,
-                    options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+                    options: rxOpts
                 )
+                try? session.setPreferredSampleRate(48_000.0)
                 try? session.setActive(true, options: [])
             }
 

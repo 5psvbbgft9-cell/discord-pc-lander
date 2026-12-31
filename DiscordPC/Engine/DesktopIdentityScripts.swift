@@ -4562,8 +4562,8 @@ enum DesktopIdentityScripts {
                     return stream;
                 }
 
-                // v10.15 Zero-Alloc Hardware-Native AudioBufferSourceNode Bridge (iPhone Built-in Mic + Bluetooth 48 kHz Stereo A2DP!)
-                // Uses a 6-slot reusable AudioBuffer ring pool -> zero steady-state AudioBuffer allocations during multi-hour VC!
+                // v12.24 Click-Free Continuous AudioWorkletNode Ring Buffer (with seamless AudioBufferSourceNode fallback)
+                // Eliminates 47-nodes/sec createBufferSource() boundary clicks, clock drift, and 64ms hard jumps!
                 let nativeMicPacketCount = 0;
                 let nativeMicScheduledCount = 0;
                 let nativeMicFallbackUntil = 0;
@@ -4573,20 +4573,164 @@ enum DesktopIdentityScripts {
                 const nativeMicBufferPool = [];
                 window.__landerNativeMicTargetSR = 48000;
 
+                const NATIVE_MIC_WORKLET_CODE = [
+                    "class LanderNativeMicRingProcessor extends AudioWorkletProcessor {",
+                    "  constructor() {",
+                    "    super();",
+                    "    this.cap = 16384;",
+                    "    this.mask = 16383;",
+                    "    this.ring = new Float32Array(this.cap);",
+                    "    this.rPos = 0;",
+                    "    this.wPos = 0;",
+                    "    this.avail = 0;",
+                    "    this.primed = false;",
+                    "    this.lastOut = 0.0;",
+                    "    this.muted = false;",
+                    "    this.targetPre = Math.max(512, Math.round((sampleRate || 48000) * 0.032));",
+                    "    this.maxLag = Math.max(4096, Math.round((sampleRate || 48000) * 0.140));",
+                    "    this.port.onmessage = (e) => {",
+                    "      const d = e.data;",
+                    "      if (!d) return;",
+                    "      if (d.cmd === 'reset') {",
+                    "        this.rPos = 0; this.wPos = 0; this.avail = 0; this.primed = false; this.lastOut = 0.0;",
+                    "        return;",
+                    "      }",
+                    "      if (d.cmd === 'mute') {",
+                    "        this.muted = Boolean(d.v);",
+                    "        if (this.muted) { this.rPos = 0; this.wPos = 0; this.avail = 0; this.primed = false; this.lastOut = 0.0; }",
+                    "        return;",
+                    "      }",
+                    "      const src = d.samples;",
+                    "      if (!src || !src.length || this.muted) return;",
+                    "      const inSr = (d.sr >= 8000 && d.sr <= 96000) ? d.sr : (sampleRate || 48000);",
+                    "      const outSr = sampleRate || 48000;",
+                    "      const ratio = inSr / outSr;",
+                    "      if (Math.abs(ratio - 1.0) < 0.002) {",
+                    "        for (let i = 0; i < src.length; i++) {",
+                    "          this.ring[this.wPos] = src[i];",
+                    "          this.wPos = (this.wPos + 1) & this.mask;",
+                    "          if (this.avail < this.cap - 1) { this.avail++; } else { this.rPos = (this.rPos + 1) & this.mask; }",
+                    "        }",
+                    "      } else {",
+                    "        const outLen = Math.max(1, Math.round(src.length / ratio));",
+                    "        const lastIdx = src.length - 1;",
+                    "        for (let i = 0; i < outLen; i++) {",
+                    "          const pos = i * ratio;",
+                    "          const idx = pos | 0;",
+                    "          const frac = pos - idx;",
+                    "          const s0 = src[idx < lastIdx ? idx : lastIdx];",
+                    "          const s1 = src[(idx + 1) < lastIdx ? (idx + 1) : lastIdx];",
+                    "          this.ring[this.wPos] = s0 + (s1 - s0) * frac;",
+                    "          this.wPos = (this.wPos + 1) & this.mask;",
+                    "          if (this.avail < this.cap - 1) { this.avail++; } else { this.rPos = (this.rPos + 1) & this.mask; }",
+                    "        }",
+                    "      }",
+                    "      if (this.avail > this.maxLag) {",
+                    "        const drop = this.avail - this.targetPre;",
+                    "        this.rPos = (this.rPos + drop) & this.mask;",
+                    "        this.avail -= drop;",
+                    "      }",
+                    "    };",
+                    "  }",
+                    "  process(inputs, outputs) {",
+                    "    const out = outputs[0];",
+                    "    if (!out || !out.length) return true;",
+                    "    const ch0 = out[0];",
+                    "    const ch1 = out.length > 1 ? out[1] : null;",
+                    "    const n = ch0.length;",
+                    "    if (this.muted) {",
+                    "      ch0.fill(0); if (ch1) ch1.fill(0); this.lastOut = 0.0; return true;",
+                    "    }",
+                    "    if (!this.primed) {",
+                    "      if (this.avail >= this.targetPre) { this.primed = true; } else {",
+                    "        ch0.fill(0); if (ch1) ch1.fill(0); return true;",
+                    "      }",
+                    "    }",
+                    "    if (this.avail >= n) {",
+                    "      for (let i = 0; i < n; i++) {",
+                    "        const v = this.ring[this.rPos];",
+                    "        this.rPos = (this.rPos + 1) & this.mask;",
+                    "        ch0[i] = v; if (ch1) ch1[i] = v;",
+                    "      }",
+                    "      this.avail -= n;",
+                    "      this.lastOut = ch0[n - 1];",
+                    "    } else {",
+                    "      let i = 0;",
+                    "      while (i < n && this.avail > 0) {",
+                    "        const v = this.ring[this.rPos];",
+                    "        this.rPos = (this.rPos + 1) & this.mask;",
+                    "        this.avail--;",
+                    "        ch0[i] = v; if (ch1) ch1[i] = v;",
+                    "        this.lastOut = v;",
+                    "        i++;",
+                    "      }",
+                    "      // Smooth decay to 0 on brief underrun -> ZERO hard click/pop!",
+                    "      while (i < n) {",
+                    "        this.lastOut *= 0.92;",
+                    "        if (Math.abs(this.lastOut) < 1e-5) this.lastOut = 0.0;",
+                    "        ch0[i] = this.lastOut; if (ch1) ch1[i] = this.lastOut;",
+                    "        i++;",
+                    "      }",
+                    "      this.primed = false;",
+                    "    }",
+                    "    return true;",
+                    "  }",
+                    "}",
+                    "registerProcessor('lander-native-mic-ring', LanderNativeMicRingProcessor);"
+                ].join("\n");
+
+                function attachNativeMicRingWorklet(holder) {
+                    try {
+                        if (!holder || !holder.ctx || !holder.ctx.audioWorklet || typeof AudioWorkletNode !== "function") return;
+                        if (holder.workletInitStarted) return;
+                        holder.workletInitStarted = true;
+                        const ctx = holder.ctx;
+                        const blobUrl = URL.createObjectURL(new Blob([NATIVE_MIC_WORKLET_CODE], { type: "application/javascript" }));
+                        ctx.audioWorklet.addModule(blobUrl).then(() => {
+                            try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+                            if (!nativeMicBusHolder || nativeMicBusHolder !== holder || ctx.state === "closed") return;
+                            try {
+                                const wNode = new AudioWorkletNode(ctx, "lander-native-mic-ring", {
+                                    numberOfInputs: 0,
+                                    numberOfOutputs: 1,
+                                    outputChannelCount: [2]
+                                });
+                                wNode.connect(holder.bus);
+                                holder.workletNode = wNode;
+                                holder.workletReady = true;
+                                if (window.__landerHookMicHardMuted) {
+                                    try { wNode.port.postMessage({ cmd: "mute", v: true }); } catch (_) {}
+                                }
+                            } catch (_) {
+                                holder.workletReady = false;
+                            }
+                        }).catch(() => {
+                            try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+                            holder.workletReady = false;
+                        });
+                    } catch (_) {}
+                }
+
                 function resetNativeMicRingState() {
                     nativeMicNextPlayTime = 0.0;
                     nativeMicBufferPool.length = 0;
+                    try {
+                        if (nativeMicBusHolder && nativeMicBusHolder.workletReady && nativeMicBusHolder.workletNode) {
+                            nativeMicBusHolder.workletNode.port.postMessage({ cmd: "reset" });
+                        }
+                    } catch (_) {}
                 }
                 resetNativeMicRingStateFn = resetNativeMicRingState;
 
                 // Returns a per-caller unity stereo GainNode fanned out from ONE persistent nativeMicBus
-                // inside the shared AudioContext — zero deprecated ScriptProcessorNode, zero silent-input stalls!
+                // inside the shared AudioContext — backed by our click-free AudioWorklet ring buffer!
                 window.__landerCreateNativeMicNode = function (ctx) {
                     if (!ctx) return null;
                     window.__landerNativeMicTargetSR = ctx.sampleRate || 48000;
 
                     if (!nativeMicBusHolder || nativeMicBusHolder.ctx !== ctx || ctx.state === "closed") {
                         if (nativeMicBusHolder) {
+                            try { if (nativeMicBusHolder.workletNode) nativeMicBusHolder.workletNode.disconnect(); } catch (_) {}
                             try { nativeMicBusHolder.bus.disconnect(); } catch (_) {}
                             try { nativeMicBusHolder.keepAliveSink.disconnect(); } catch (_) {}
                             nativeMicBusHolder = null;
@@ -4606,10 +4750,18 @@ enum DesktopIdentityScripts {
                         bus.connect(keepAliveSink);
                         keepAliveSink.connect(ctx.destination);
 
-                        nativeMicBusHolder = { ctx, bus, keepAliveSink };
+                        nativeMicBusHolder = {
+                            ctx,
+                            bus,
+                            keepAliveSink,
+                            workletNode: null,
+                            workletReady: false,
+                            workletInitStarted: false
+                        };
                         nativeMicNextPlayTime = 0.0;
                         nativeMicBufferPool.length = 0;
                         ctx.__landerNativeMicKeepAlive = nativeMicBusHolder;
+                        attachNativeMicRingWorklet(nativeMicBusHolder);
                     }
 
                     const tap = ctx.createGain();
@@ -4636,6 +4788,11 @@ enum DesktopIdentityScripts {
                             window.__landerShakazTapStats.peakAt = 0;
                         }
                     }
+                    try {
+                        if (nativeMicBusHolder && nativeMicBusHolder.workletReady && nativeMicBusHolder.workletNode) {
+                            nativeMicBusHolder.workletNode.port.postMessage({ cmd: "mute", v: m });
+                        }
+                    } catch (_) {}
                     try {
                         if (nativeMicBusHolder && nativeMicBusHolder.bus && nativeMicBusHolder.ctx && nativeMicBusHolder.ctx.state !== "closed") {
                             const t0 = nativeMicBusHolder.ctx.currentTime || 0;
@@ -4712,6 +4869,22 @@ enum DesktopIdentityScripts {
                             ? srcSampleRate
                             : (activeCtx.sampleRate || 48000);
 
+                        // v12.24 PRIMARY PATH: Zero-copy Float32 stream to click-free AudioWorklet ring buffer!
+                        if (nativeMicBusHolder.workletReady && nativeMicBusHolder.workletNode) {
+                            const f32 = new Float32Array(count);
+                            for (let i = 0; i < count; i++) {
+                                const lo = bin.charCodeAt(i * 2);
+                                const hi = bin.charCodeAt(i * 2 + 1);
+                                let s = (hi << 8) | lo;
+                                if (s >= 32768) s -= 65536;
+                                f32[i] = s / 32768.0;
+                            }
+                            nativeMicBusHolder.workletNode.port.postMessage({ samples: f32, sr: inSr }, [f32.buffer]);
+                            nativeMicScheduledCount++;
+                            return;
+                        }
+
+                        // Fallback while AudioWorklet module is initializing (~30ms)
                         const now = activeCtx.currentTime || 0;
                         const poolSlot = acquireNativeMicBuffer(activeCtx, count, inSr, now);
                         const buf = poolSlot.buf;
@@ -4728,11 +4901,10 @@ enum DesktopIdentityScripts {
                         src.buffer = buf;
                         src.connect(nativeMicBusHolder.bus);
 
-                        // v12.21: Smooth 64ms jitter cushion prevents underrun gaps / robotic chopping on WKWebView stalls
                         if (!Number.isFinite(nativeMicNextPlayTime) || nativeMicNextPlayTime < now + 0.005) {
+                            nativeMicNextPlayTime = now + 0.048;
+                        } else if (nativeMicNextPlayTime > now + 0.240) {
                             nativeMicNextPlayTime = now + 0.064;
-                        } else if (nativeMicNextPlayTime > now + 0.280) {
-                            nativeMicNextPlayTime = now + 0.080;
                         }
                         const startAt = nativeMicNextPlayTime;
                         nativeMicNextPlayTime = startAt + buf.duration;

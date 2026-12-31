@@ -2232,10 +2232,10 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             autoMinB = 0.0
         }
 
-        let marginDb: Float = appleIsolationActive ? 7.5 : 9.5
-        let openDb = max(-54.0 as Float, min(-16.0 as Float, autoFloorDb + marginDb))
-        let closeDb = openDb - 5.0
-        let holdMax = 36 // 360 ms smooth word-tail hangover
+        let marginDb: Float = appleIsolationActive ? 6.0 : 6.5
+        let openDb = max(-58.0 as Float, min(-22.0 as Float, autoFloorDb + marginDb))
+        let closeDb = openDb - 5.5
+        let holdMax = 45 // 450 ms natural word-tail hangover (zero clipped syllables)
 
         if gateOpen {
             if blockRmsDb >= closeDb {
@@ -2246,8 +2246,8 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
                 gateOpen = false
                 onsetStreak = 0
             }
-        } else if blockRmsDb >= (openDb + 3.0) {
-            // Strong voice -> open immediately (10 ms) so initial consonants are NEVER clipped
+        } else if blockRmsDb >= (openDb + 2.5) {
+            // Normal voice -> open immediately (10 ms) so initial consonants are NEVER clipped
             gateOpen = true
             gateHoldBlocks = holdMax
             onsetStreak = 2
@@ -2273,12 +2273,12 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         if abs(hwSr - cachedSampleRate) > 1.0 {
             cachedSampleRate = hwSr
             let srFloat = Float(hwSr)
-            // v12.23 clean 80 Hz 1st-order HPF + 1.8 kHz presence shelf + real 10 ms source-level gate
-            hpB0 = 1.0 / (1.0 + (2.0 * Float.pi * 80.0) / srFloat)
+            // v12.24 Safari-clean flat 48 kHz voice: gentle 55 Hz sub-rumble HPF ONLY (ZERO nasal 1.8 kHz telephone shelf!)
+            hpB0 = 1.0 / (1.0 + (2.0 * Float.pi * 55.0) / srFloat)
             hpB1 = 1.0 - expf((-2.0 * Float.pi * 1_800.0) / srFloat)
             blockSamples = max(128, Int(round(hwSr * 0.010)))
-            alphaAtk = 1.0 - expf(-1.0 / max(1.0, srFloat * 0.0025))
-            alphaRel = 1.0 - expf(-1.0 / max(1.0, srFloat * 0.045))
+            alphaAtk = 1.0 - expf(-1.0 / max(1.0, srFloat * 0.002))
+            alphaRel = 1.0 - expf(-1.0 / max(1.0, srFloat * 0.060))
             hpX1 = 0.0; hpY1 = 0.0; hpY2 = 0.0
             blockSqSum = 0.0; blockCount = 0
             accumulatedSamples = 0
@@ -2294,11 +2294,11 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         let hpA = hpB0
         let lpA = hpB1
 
-        // v12.23 Pro: respect Discord's Auto Gain Control toggle (1.75x with AGC ON, 1.15x natural unity when OFF)
-        let baseGain: Float = gateCfg.agcOn ? 1.75 : 1.15
-        let presenceBoost: Float = gateCfg.nsOn ? 0.22 : 0.08
-        let limiterKnee: Float = 0.90
-        let limiterHeadroom: Float = 0.095
+        // v12.24 Pro Safari-clean headroom: 1.00x unity when AGC OFF, clean 1.25x when AGC ON (zero pre-clipping!)
+        let baseGain: Float = gateCfg.agcOn ? 1.25 : 1.00
+        let presenceBoost: Float = 0.0
+        let limiterKnee: Float = 0.94
+        let limiterHeadroom: Float = 0.055
         let blkN = blockSamples
         let atk = alphaAtk
         let rel = alphaRel
@@ -2319,16 +2319,16 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             dcX = x
             dcY = dcOut
 
-            // 2. 80 Hz 1st-order high-pass filter to clear handling/breath rumble
+            // 2. Gentle 55 Hz 1st-order sub-rumble filter (preserves warm chest voice like Safari)
             let hpOut = hpA * (hpY + dcOut - hpX)
             hpX = dcOut
             hpY = hpOut
 
-            // 3. Clean voice presence lift
+            // 3. Flat natural studio response (zero telephone shelf coloration)
             lp += lpA * (hpOut - lp)
-            let present = hpOut + presenceBoost * (hpOut - lp)
+            let present = presenceBoost > 0.0 ? (hpOut + presenceBoost * (hpOut - lp)) : hpOut
 
-            // 4. Gain + LIVE 10 ms source-level adaptive/manual noise gate (drops quiet floor to true 0.0!)
+            // 4. Clean unity/1.25x gain + LIVE 10 ms source-level adaptive/manual noise gate
             let boosted = present * baseGain
             blockSqSum += boosted * boosted
             blockCount += 1
