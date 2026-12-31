@@ -3408,6 +3408,7 @@ enum DesktopIdentityScripts {
                     }
                     : {
                         "useinbandfec": "1",
+                        "usedtx": "0",
                         "maxplaybackrate": "48000"
                     };
 
@@ -5325,8 +5326,8 @@ enum DesktopIdentityScripts {
                     "    this.primed = false;",
                     "    this.lastOut = 0.0;",
                     "    this.muted = false;",
-                    "    this.targetPre = Math.max(512, Math.round((sampleRate || 48000) * 0.032));",
-                    "    this.maxLag = Math.max(4096, Math.round((sampleRate || 48000) * 0.140));",
+                    "    this.targetPre = Math.max(1024, Math.round((sampleRate || 48000) * 0.056));",
+                    "    this.maxLag = Math.max(6144, Math.round((sampleRate || 48000) * 0.180));",
                     "    this.port.onmessage = (e) => {",
                     "      const d = e.data;",
                     "      if (!d) return;",
@@ -6169,14 +6170,13 @@ enum DesktopIdentityScripts {
                     return stream;
                 };
 
-                // v12.35 PASSIVE SAFARI DIRECT MIC METER + SELF-HEALING ANTI-ERROR-3002 WATCHDOG:
-                // 1) Polls live WebRTC RTCPeerConnection.getStats() (`media-source` audioLevel / totalAudioEnergy)
-                //    so the Hook pill shows real live dB in pure Safari Direct mode with ZERO AudioContext!
-                // 2) If iOS WKWebView CoreAudio ever stalls to 0.0000 silence (or Discord displays Error: 3002)
-                //    while unmuted in a Voice Channel, automatically heals by cleanly re-acquiring a fresh WebKit
-                //    hardware mic track (Tier 1) and, if still dead, seamlessly promoting to Swift AVAudioEngine (Tier 2)!
+                // v12.35.1 PASSIVE SAFARI DIRECT MIC METER + STRICT ERROR-3002-ONLY RECOVERY:
+                // 1) Polls live WebRTC RTCPeerConnection.getStats() (`media-source` audioLevel) across connected
+                //    voice PCs so the Hook pill displays real dB in Safari Direct mode with ZERO AudioContext.
+                // 2) NEVER kills/re-acquires a healthy mic during normal listening pauses or Krisp AudioWorklet calls!
+                //    Recovery fires ONLY if Discord ACTUALLY displays Error: 3002 (or the hardware track is ended/muted).
                 window.__landerDirectMicStats = { peakF32: 0, peakAt: 0, energy: 0 };
-                let deadMicZeroStartAt = 0;
+                let deadMicBannerStartAt = 0;
                 let deadMicHealStage = 0;
                 let deadMicHealing = false;
                 let lastDeadMicHealAt = 0;
@@ -6184,7 +6184,7 @@ enum DesktopIdentityScripts {
                 async function healDeadWebKitMic(stage) {
                     if (deadMicHealing) return;
                     const now = Date.now();
-                    if (now - lastDeadMicHealAt < 4500) return;
+                    if (now - lastDeadMicHealAt < 6000) return;
                     deadMicHealing = true;
                     lastDeadMicHealAt = now;
                     try {
@@ -6192,7 +6192,7 @@ enum DesktopIdentityScripts {
                             liveWebKitRawMicStream.__landerDeadSilence = true;
                         }
                         if (stage <= 1) {
-                            // Tier 1: Clean CoreAudio release (420ms) + fresh WebKit { audio: true } track swap
+                            // Tier 1: Clean CoreAudio release (420ms) + fresh WebKit hardware mic track swap
                             const stale = liveWebKitRawMicStream;
                             liveWebKitRawMicStream = null;
                             if (stale && typeof stale.getAudioTracks === "function") {
@@ -6202,14 +6202,8 @@ enum DesktopIdentityScripts {
                             await new Promise((r) => setTimeout(r, 420));
                             let fresh = null;
                             try {
-                                fresh = registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia({
-                                    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-                                })));
-                            } catch (_) {
-                                try {
-                                    fresh = registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia({ audio: true })));
-                                } catch (_) {}
-                            }
+                                fresh = registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia({ audio: true })));
+                            } catch (_) {}
                             if (fresh) {
                                 const newTrack = fresh.getAudioTracks && fresh.getAudioTracks()[0];
                                 if (window.__landerHookBridge && typeof window.__landerHookBridge.switchMicStream === "function") {
@@ -6230,11 +6224,11 @@ enum DesktopIdentityScripts {
                                     }
                                 }
                                 window.__landerFinalizeAudioStream(fresh, !window.__landerHookDspEngaged);
-                                deadMicZeroStartAt = Date.now();
+                                deadMicBannerStartAt = Date.now();
                                 return;
                             }
                         }
-                        // Tier 2: Seamless promotion to in-process Swift AVAudioEngine hardware mic bridge
+                        // Tier 2: ONLY if Error: 3002 STILL persists after Tier 1 WebKit recovery
                         if (typeof window.__landerPromoteToNativeSwiftMic === "function") {
                             window.__landerPromoteToNativeSwiftMic();
                         }
@@ -6248,56 +6242,51 @@ enum DesktopIdentityScripts {
                 setInterval(() => {
                     if (document.hidden || !window.__landerInVCFlag || statsPollBusy) {
                         if (!window.__landerInVCFlag) {
-                            deadMicZeroStartAt = 0;
+                            deadMicBannerStartAt = 0;
                             deadMicHealStage = 0;
                         }
                         return;
                     }
                     const pcs = [];
                     try {
-                        if (window.__landerAllPCs) {
-                            for (const p of window.__landerAllPCs) {
-                                if (p && !p.__landerSelfLoopback && (p.connectionState === "connected" || p.iceConnectionState === "connected" || p.iceConnectionState === "completed")) {
-                                    pcs.push(p);
-                                }
+                        const seen = new Set();
+                        const addIfConnected = (p) => {
+                            if (!p || p.__landerSelfLoopback || seen.has(p)) return;
+                            if (p.connectionState === "connected" || p.iceConnectionState === "connected" || p.iceConnectionState === "completed") {
+                                seen.add(p);
+                                pcs.push(p);
                             }
-                        }
-                        if (pcs.length === 0 && Array.isArray(window.__yex_pcs)) {
-                            for (const p of window.__yex_pcs) {
-                                if (p && !p.__landerSelfLoopback && (p.connectionState === "connected" || p.iceConnectionState === "connected" || p.iceConnectionState === "completed")) {
-                                    pcs.push(p);
-                                }
-                            }
-                        }
+                        };
+                        if (window.__landerAllPCs) window.__landerAllPCs.forEach(addIfConnected);
+                        if (Array.isArray(window.__yex_pcs)) window.__yex_pcs.forEach(addIfConnected);
                     } catch (_) {}
                     if (pcs.length === 0) return;
 
-                    const pc = pcs[pcs.length - 1];
-                    if (!pc || typeof pc.getStats !== "function") return;
                     statsPollBusy = true;
-                    pc.getStats().then((report) => {
+                    Promise.all(pcs.map((pc) => (pc && typeof pc.getStats === "function") ? pc.getStats().catch(() => null) : Promise.resolve(null))).then((reports) => {
                         let bestLvl = 0;
                         let maxEnergy = 0;
-                        let sawMediaSource = false;
-                        report.forEach((stat) => {
-                            if (!stat) return;
-                            if (stat.type === "media-source" && stat.kind === "audio") {
-                                sawMediaSource = true;
-                                if (typeof stat.audioLevel === "number" && isFinite(stat.audioLevel) && stat.audioLevel > bestLvl) {
-                                    bestLvl = stat.audioLevel;
+                        for (let r = 0; r < reports.length; r++) {
+                            const report = reports[r];
+                            if (!report || typeof report.forEach !== "function") continue;
+                            report.forEach((stat) => {
+                                if (!stat) return;
+                                if (stat.type === "media-source" && stat.kind === "audio") {
+                                    if (typeof stat.audioLevel === "number" && isFinite(stat.audioLevel) && stat.audioLevel > bestLvl) {
+                                        bestLvl = stat.audioLevel;
+                                    }
+                                    if (typeof stat.totalAudioEnergy === "number" && isFinite(stat.totalAudioEnergy) && stat.totalAudioEnergy > maxEnergy) {
+                                        maxEnergy = stat.totalAudioEnergy;
+                                    }
                                 }
-                                if (typeof stat.totalAudioEnergy === "number" && isFinite(stat.totalAudioEnergy) && stat.totalAudioEnergy > maxEnergy) {
-                                    maxEnergy = stat.totalAudioEnergy;
-                                }
-                            }
-                        });
+                            });
+                        }
                         const now = Date.now();
                         window.__landerDirectMicStats = {
                             peakF32: bestLvl,
                             peakAt: now,
                             energy: maxEnergy
                         };
-
                         const isMuted = Boolean(
                             window.__landerVoiceSelfMute ||
                             window.__landerDiscordSelfMuted ||
@@ -6306,7 +6295,7 @@ enum DesktopIdentityScripts {
                             window.__landerHookMicHardMuted
                         );
                         if (isMuted || window.__landerNativeVoiceEnabled === true || nativeMicRunning) {
-                            deadMicZeroStartAt = 0;
+                            deadMicBannerStartAt = 0;
                             return;
                         }
                         let has3002Banner = false;
@@ -6320,24 +6309,32 @@ enum DesktopIdentityScripts {
                                 }
                             }
                         } catch (_) {}
-
-                        if (bestLvl > 0.0002 || maxEnergy > 0.00001) {
-                            deadMicZeroStartAt = 0;
-                            deadMicHealStage = 0;
-                        } else if (sawMediaSource || has3002Banner) {
-                            if (!deadMicZeroStartAt) deadMicZeroStartAt = now;
-                            const silentMs = now - deadMicZeroStartAt;
-                            if ((has3002Banner && silentMs >= 1400) || silentMs >= 4600) {
-                                if (deadMicHealStage < 2) {
-                                    deadMicHealStage++;
-                                    healDeadWebKitMic(deadMicHealStage);
+                        let rawTrackHardwareDead = false;
+                        try {
+                            if (liveWebKitRawMicStream && !liveWebKitRawMicStream.__landerIsNativeMicStream && typeof liveWebKitRawMicStream.getAudioTracks === "function") {
+                                const t0 = liveWebKitRawMicStream.getAudioTracks()[0];
+                                if (t0 && (t0.readyState === "ended" || t0.muted === true)) {
+                                    rawTrackHardwareDead = true;
                                 }
+                            }
+                        } catch (_) {}
+
+                        if (bestLvl > 0.0005 || (!has3002Banner && !rawTrackHardwareDead)) {
+                            deadMicBannerStartAt = 0;
+                            if (bestLvl > 0.0005) deadMicHealStage = 0;
+                        } else {
+                            if (!deadMicBannerStartAt) deadMicBannerStartAt = now;
+                            const faultMs = now - deadMicBannerStartAt;
+                            const thresholdMs = deadMicHealStage === 0 ? (has3002Banner ? 1500 : 2500) : 3800;
+                            if (faultMs >= thresholdMs && deadMicHealStage < 2) {
+                                deadMicHealStage++;
+                                healDeadWebKitMic(deadMicHealStage);
                             }
                         }
                     }).catch(() => {}).finally(() => {
                         statsPollBusy = false;
                     });
-                }, 420);
+                }, 500);
             }
 
             // 4b. Native Full-Screen getDisplayMedia Bridge (Keyboard-Free + Overlay-Free Go Live Streaming!)
