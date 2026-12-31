@@ -201,7 +201,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v12.31 Pro")
+                                Text("v12.32 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -1160,6 +1160,29 @@ struct ControlCenterSheet: View {
                         }
                     }
                     .tint(discordBlurple)
+
+                    Button {
+                        DiscordUtilsModule.shared.triggerLightHaptic()
+                        voiceModule.showSystemMicrophoneModePicker()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: voiceModule.isSystemVoiceIsolationActive ? "waveform.badge.mic" : "mic.badge.plus")
+                                .foregroundColor(voiceModule.isSystemVoiceIsolationActive ? discordGreen : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Modo Micrófono Apple (Aislamiento de voz)")
+                                    .font(.subheadline)
+                                    .fontWeight(.semibold)
+                                    .foregroundColor(.primary)
+                                Text("Estado iOS: \(voiceModule.currentSystemMicModeLabel) · Toca estando en llamada para activar igual que Safari")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
 
                     Picker("Modo de micrófono iOS", selection: $preferences.callAudioMode) {
                         ForEach(CallAudioMode.allCases) { mode in

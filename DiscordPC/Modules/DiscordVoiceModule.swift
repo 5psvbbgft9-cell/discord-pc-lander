@@ -186,10 +186,31 @@ final class DiscordVoiceModule: ObservableObject {
         syncRegistryStatus()
     }
 
+    var currentSystemMicModeLabel: String {
+        switch AVCaptureDevice.activeMicrophoneMode {
+        case .voiceIsolation:
+            return "Aislamiento de voz (Activo)"
+        case .wideSpectrum:
+            return "Espectro amplio"
+        case .standard:
+            return "Estándar"
+        @unknown default:
+            return "Estándar"
+        }
+    }
+
+    var isSystemVoiceIsolationActive: Bool {
+        AVCaptureDevice.activeMicrophoneMode == .voiceIsolation
+    }
+
+    func showSystemMicrophoneModePicker() {
+        AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+    }
+
     private func shouldManageCustomAVAudioSession(session: AVAudioSession, prefs: DiscordPreferences) -> Bool {
         if nativeMicActive { return true }
         if hasBluetoothAvailable(session: session) { return true }
-        if prefs.audioOutputRoute != .auto { return true }
+        if prefs.audioOutputRoute == .speaker || prefs.audioOutputRoute == .receiver { return true }
         if prefs.audioInputRoute == .bluetoothHFP { return true }
         return false
     }
@@ -253,7 +274,8 @@ final class DiscordVoiceModule: ObservableObject {
             lastRouteReassertAt = CFAbsoluteTimeGetCurrent()
             defer { isApplyingSession = false }
             let options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
-            let hfpMode: AVAudioSession.Mode = (mode == .rawMeasurement) ? .default : .voiceChat
+            // v12.32: ALWAYS use .voiceChat on Bluetooth HFP so Apple Voice Isolation + AEC stay active!
+            let hfpMode: AVAudioSession.Mode = (mode == .rawMeasurement && isMicTestActive) ? .default : .voiceChat
             do {
                 try session.setCategory(.playAndRecord, mode: hfpMode, options: options)
                 if prefs.audioInputRoute == .bluetoothHFP,
@@ -781,6 +803,11 @@ final class DiscordVoiceModule: ObservableObject {
         if let isoUnit = nativeMicSoundIsolationUnit {
             isoUnit.auAudioUnit.shouldBypassEffect = !syncedNoiseSuppression
         }
+        if nativeMicVoiceProcessingActive, let engine = nativeMicEngine {
+            let wantVP = syncedNoiseSuppression || syncedEchoCancellation
+            engine.inputNode.isVoiceProcessingBypassed = !wantVP
+            engine.inputNode.isVoiceProcessingAGCEnabled = syncedAutoGainControl
+        }
     }
 
     func refreshMicOrientationIfNeeded() {
@@ -818,10 +845,13 @@ final class DiscordVoiceModule: ObservableObject {
     private func shouldUseA2DPSplit(session: AVAudioSession, prefs: DiscordPreferences) -> Bool {
         guard prefs.audioInputRoute != .bluetoothHFP else { return false }
         guard prefs.audioOutputRoute != .speaker && prefs.audioOutputRoute != .receiver else { return false }
+        // v12.32: NEVER hijack AVAudioSession for A2DP split when NO Bluetooth/external headphones are connected!
+        let hasExternal = hasBluetoothAvailable(session: session) || hasExternalAudioRoute(session: session)
+        guard hasExternal else { return false }
         if prefs.audioOutputRoute == .bluetoothA2DP {
             return true
         }
-        return hasBluetoothAvailable(session: session) || hasExternalAudioRoute(session: session)
+        return true
     }
 
     private func needsRouteCorrection(session: AVAudioSession) -> Bool {
@@ -871,7 +901,8 @@ final class DiscordVoiceModule: ObservableObject {
 
         let allowMeasurement = useRawMeasurement && isMicTestActive
         if prefs.audioOutputRoute == .speaker {
-            sessionMode = allowMeasurement ? .measurement : .default
+            // v12.32: Use .voiceChat on speaker so Apple Hardware Voice Isolation + AEC match Safari!
+            sessionMode = allowMeasurement ? .measurement : .voiceChat
             options.insert(.defaultToSpeaker)
         } else if prefs.audioOutputRoute == .receiver {
             sessionMode = allowMeasurement ? .measurement : .voiceChat
@@ -888,7 +919,7 @@ final class DiscordVoiceModule: ObservableObject {
             sessionMode = .default
             options = [.allowBluetoothA2DP, .mixWithOthers]
         } else {
-            sessionMode = allowMeasurement ? .measurement : .default
+            sessionMode = allowMeasurement ? .measurement : .voiceChat
             options.insert(.allowBluetoothA2DP)
             if speakerPreferred && !btAvailable && !hasExternalAudioRoute(session: session) {
                 options.insert(.defaultToSpeaker)
@@ -1409,21 +1440,18 @@ final class DiscordVoiceModule: ObservableObject {
         let generation = nativeMicStartGeneration
         let btPresentNow = hasBluetoothAvailable(session: session)
 
-        // v12.14 100% APPLE-NATIVE VOICE ISOLATION ON BLUETOOTH STEREO A2DP (ZERO EXTERNAL PLUGINS):
-        // Stage 0: AVCaptureSession + AVCaptureAudioDataOutput (respects iOS Control Center "Voice Isolation"
-        //          natively WITHOUT VoiceProcessingIO, keeping Bluetooth locked to 48 kHz Stereo A2DP!)
-        // Stage 1: Apple built-in Neural Engine AUSoundIsolation (kAudioUnitSubType_AUSoundIsolation / 'vois')
-        //          inserted ONLY on the mic input branch inside AVAudioEngine (never touches A2DP output!).
-        // Stage 2: Clean unity-gain RemoteIO fallback (never silent, never boosts background noise by +6 dB).
-        // v12.26 FIX Error 3002 (-inf): NEVER attach AUSoundIsolation ('vois') with muteSinkMixer=0.0 in AVAudioEngine!
-        // On iOS 17/18/26, CoreAudio skips/silences AUSoundIsolation branches feeding a 0.0-volume mixer, causing -inf & Error 3002.
-        // Capture directly from inputNode at pure 48 kHz (100% live mic, zero BT A2DP drop!), while our real TX Echo/Noise DSP
-        // + calibrated gate runs cleanly on real non-zero PCM in NativeMicTapProcessor + DiscordNativeVoiceEngine!
+        // v12.32 REAL APPLE HARDWARE VOICE ISOLATION ON BLUETOOTH STEREO A2DP:
+        // Stage 0: Enable Apple VoiceProcessingIO (`setVoiceProcessingEnabled(true)`) on AVAudioEngine.inputNode
+        //          while AVAudioSession stays in `.default` + `[.allowBluetoothA2DP, .mixWithOthers]` (NO `.allowBluetooth` HFP!).
+        //          This engages iOS Hardware Noise Suppression + AEC + Control Center "Aislamiento de voz" (zero fan noise!)
+        //          with ZERO AUSoundIsolation silence bugs and ZERO HFP SCO drop!
+        // Stage 2: Automatic fallback to clean unity 48 kHz RemoteIO if any headset rejects VPIO or drops to HFP.
+        let wantVPIO = prefs.btVoiceIsolationEnabled && (nativeMicIsolationStage == 0)
         beginDirectUnifiedAudioEngine(
             btPresentNow: btPresentNow,
             generation: generation,
             appleIsolationUnit: nil,
-            useAppleVPIO: false,
+            useAppleVPIO: wantVPIO,
             useFallbackExpander: false
         )
     }
@@ -1645,8 +1673,9 @@ final class DiscordVoiceModule: ObservableObject {
         if useAppleVPIO {
             do {
                 try inputNode.setVoiceProcessingEnabled(true)
-                inputNode.isVoiceProcessingBypassed = false
-                inputNode.isVoiceProcessingAGCEnabled = false
+                let wantVP = syncedNoiseSuppression || syncedEchoCancellation
+                inputNode.isVoiceProcessingBypassed = !wantVP
+                inputNode.isVoiceProcessingAGCEnabled = syncedAutoGainControl
                 if #available(iOS 17.0, *) {
                     inputNode.voiceProcessingOtherAudioDuckingConfiguration =
                         AVAudioVoiceProcessingOtherAudioDuckingConfiguration(

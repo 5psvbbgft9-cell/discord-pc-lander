@@ -749,7 +749,10 @@ enum DesktopIdentityScripts {
                                 if (!shakazBypass) {
                                     const safeC = {};
                                     if (typeof nextC.echoCancellation === "boolean") safeC.echoCancellation = nextC.echoCancellation;
-                                    if (typeof nextC.noiseSuppression === "boolean") safeC.noiseSuppression = nextC.noiseSuppression;
+                                    if (typeof nextC.noiseSuppression === "boolean") {
+                                        const krispWantsIso = Boolean(prefs.noiseCancellation && prefs.inputProfile !== "studio");
+                                        safeC.noiseSuppression = nextC.noiseSuppression || krispWantsIso;
+                                    }
                                     if (typeof nextC.autoGainControl === "boolean") safeC.autoGainControl = nextC.autoGainControl;
                                     if (Object.keys(safeC).length > 0) {
                                         if (typeof window.__landerHotSwapWebKitConstraints === "function") {
@@ -1222,6 +1225,16 @@ enum DesktopIdentityScripts {
                 }
                 if (changed && typeof window.__landerSyncNativeAudioState === "function") {
                     try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                }
+                if (changed && typeof window.__landerHotSwapWebKitConstraints === "function") {
+                    try {
+                        const effNS = Boolean(prefs.noiseSuppression || (prefs.noiseCancellation && prefs.inputProfile !== "studio"));
+                        window.__landerHotSwapWebKitConstraints({
+                            echoCancellation: Boolean(prefs.echoCancellation),
+                            noiseSuppression: effNS,
+                            autoGainControl: Boolean(prefs.autoGainControl)
+                        });
+                    } catch (_) {}
                 }
             };
 
@@ -5103,10 +5116,24 @@ enum DesktopIdentityScripts {
                     delete rawAudio.sampleSize;
                     return Object.assign({}, constraints, { audio: rawAudio });
                 }
-                // v12.31 SAFARI REAL WEBRTC MODE: Forward Discord's EXACT audio constraints untouched!
-                // Never overwrite Discord's booleans with stale cached prefs.
+                // v12.32 SAFARI REAL WEBRTC MODE:
+                // 1. Strip desktop-only sampleRate/sampleSize/channelCount/latency hints that force CoreAudio resampling/muffling in iOS WKWebView.
+                // 2. When Discord selects Krisp (Windows Chrome UA passes noiseSuppression:false expecting Krisp WASM), keep Apple's
+                //    48 kHz hardware VoiceProcessingIO noiseSuppression:true (identical to Mobile Safari!) — ONLY turn it OFF when
+                //    the user actually chose "Ninguno" or "Estudio"!
                 if (typeof constraints.audio === "object") {
-                    return Object.assign({}, constraints, { audio: Object.assign({}, constraints.audio) });
+                    const cleanAudio = Object.assign({}, constraints.audio);
+                    delete cleanAudio.sampleRate;
+                    delete cleanAudio.sampleSize;
+                    delete cleanAudio.channelCount;
+                    delete cleanAudio.latency;
+                    const vp = window.__landerDiscordVoicePrefs || {};
+                    const krispWantsIso = Boolean(vp.noiseCancellation && vp.inputProfile !== "studio");
+                    if (cleanAudio.noiseSuppression === false && krispWantsIso) {
+                        cleanAudio.noiseSuppression = true;
+                        if ("googNoiseSuppression" in cleanAudio) cleanAudio.googNoiseSuppression = true;
+                    }
+                    return Object.assign({}, constraints, { audio: cleanAudio });
                 }
                 return Object.assign({}, constraints, { audio: true });
             }

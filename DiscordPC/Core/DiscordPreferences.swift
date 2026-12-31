@@ -355,6 +355,7 @@ final class DiscordPreferences: ObservableObject {
         static let migratedV1218SafariCleanMic = "v1218.migratedSafariCleanMic"
         static let shakazNativeUDPEnabled = "v1231.shakazNativeUDPEnabled"
         static let migratedV1231SafariWebRTCDefault = "v1231.migratedSafariWebRTCDefault"
+        static let migratedV1232SafariVoiceIsolation = "v1232.migratedSafariVoiceIsolation"
         static let bgDisplayMode = "v1034.bgDisplayMode"
         static let bgMediaKind = "v1034.bgMediaKind"
         static let bgLocalFileName = "v1034.bgLocalFileName"
@@ -987,6 +988,7 @@ final class DiscordPreferences: ObservableObject {
         let needsV1012Migration = !defaults.bool(forKey: Keys.migratedV1012CleanAudio)
         let needsV1218SafariMicMigration = !defaults.bool(forKey: Keys.migratedV1218SafariCleanMic)
         let needsV1231SafariWebRTCMigration = !defaults.bool(forKey: Keys.migratedV1231SafariWebRTCDefault)
+        let needsV1232VoiceIsolationMigration = !defaults.bool(forKey: Keys.migratedV1232SafariVoiceIsolation)
 
         let savedScale = defaults.string(forKey: Keys.scaleMode) ?? ScaleMode.auto.rawValue
         let parsedScale = ScaleMode(rawValue: savedScale) ?? .auto
@@ -1083,7 +1085,7 @@ final class DiscordPreferences: ObservableObject {
         self.showOverlayHUD = defaults.object(forKey: Keys.showOverlayHUD) as? Bool ?? false
 
         if needsV97Migration {
-            self.callAudioMode = .rawMeasurement
+            self.callAudioMode = .voiceChat
             self.audioInputRoute = .builtInMic
             self.audioOutputRoute = .auto
             self.voiceX10Enabled = true
@@ -1093,7 +1095,7 @@ final class DiscordPreferences: ObservableObject {
             self.voiceX10Overdrive = false
             self.hookNativeStealthUI = true
             self.streamProofMode = true
-            defaults.set(CallAudioMode.rawMeasurement.rawValue, forKey: Keys.callAudioMode)
+            defaults.set(CallAudioMode.voiceChat.rawValue, forKey: Keys.callAudioMode)
             defaults.set(AudioInputRoute.builtInMic.rawValue, forKey: Keys.audioInputRoute)
             defaults.set(AudioOutputRoute.auto.rawValue, forKey: Keys.audioOutputRoute)
             defaults.set(true, forKey: Keys.voiceX10Enabled)
@@ -1106,9 +1108,10 @@ final class DiscordPreferences: ObservableObject {
             defaults.set(true, forKey: Keys.migratedV94VoiceX10)
             defaults.set(true, forKey: Keys.migratedV97TrueModulesAndBT)
             defaults.set(true, forKey: Keys.migratedV1218SafariCleanMic)
+            defaults.set(true, forKey: Keys.migratedV1232SafariVoiceIsolation)
         } else {
-            let savedAudioMode = defaults.string(forKey: Keys.callAudioMode) ?? CallAudioMode.rawMeasurement.rawValue
-            self.callAudioMode = CallAudioMode(rawValue: savedAudioMode) ?? .rawMeasurement
+            let savedAudioMode = defaults.string(forKey: Keys.callAudioMode) ?? CallAudioMode.voiceChat.rawValue
+            self.callAudioMode = CallAudioMode(rawValue: savedAudioMode) ?? .voiceChat
 
             let savedInRoute = defaults.string(forKey: Keys.audioInputRoute) ?? AudioInputRoute.builtInMic.rawValue
             self.audioInputRoute = AudioInputRoute(rawValue: savedInRoute) ?? .builtInMic
@@ -1131,6 +1134,21 @@ final class DiscordPreferences: ObservableObject {
             }
             self.voiceX10Overdrive = defaults.object(forKey: Keys.voiceX10Overdrive) as? Bool ?? false
             self.hookNativeStealthUI = defaults.object(forKey: Keys.hookNativeStealthUI) as? Bool ?? true
+        }
+
+        if needsV1232VoiceIsolationMigration {
+            // v12.32 SAFARI VOICE ISOLATION MIGRATION:
+            // Switch callAudioMode from .rawMeasurement -> .voiceChat so Apple Voice Isolation + AEC work
+            // identically to Safari on speaker, wired, BT A2DP Split, and BT HFP! Also release stuck .bluetoothA2DP.
+            self.callAudioMode = .voiceChat
+            self.btVoiceIsolationEnabled = true
+            defaults.set(CallAudioMode.voiceChat.rawValue, forKey: Keys.callAudioMode)
+            defaults.set(true, forKey: Keys.btVoiceIsolationEnabled)
+            if self.audioOutputRoute == .bluetoothA2DP {
+                self.audioOutputRoute = .auto
+                defaults.set(AudioOutputRoute.auto.rawValue, forKey: Keys.audioOutputRoute)
+            }
+            defaults.set(true, forKey: Keys.migratedV1232SafariVoiceIsolation)
         }
 
         if needsV1231SafariWebRTCMigration {
@@ -1350,7 +1368,7 @@ final class DiscordPreferences: ObservableObject {
         showDesktopTitlebar = true
         showOverlayHUD = false
         showFloatingControlPill = false
-        callAudioMode = .rawMeasurement
+        callAudioMode = .voiceChat
         audioInputRoute = .builtInMic
         audioOutputRoute = .auto
         shakazNativeUDPEnabled = false

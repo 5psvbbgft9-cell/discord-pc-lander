@@ -200,16 +200,12 @@ final class DiscordNativeAudioStreamer: NSObject {
             let url = self.slotURLs[safeSlot]
             let now = CFAbsoluteTimeGetCurrent()
             let pendingTarget: Double?
-            if let t = self.pendingSeekTarget[safeSlot],
-               let setAt = self.pendingSeekSetAt[safeSlot],
-               (now - setAt) < 4.0 {
+            if let t = self.pendingSeekTarget[safeSlot] {
                 pendingTarget = t
                 self.pendingSeekTarget.removeValue(forKey: safeSlot)
                 self.pendingSeekSetAt.removeValue(forKey: safeSlot)
             } else {
                 pendingTarget = nil
-                self.pendingSeekTarget.removeValue(forKey: safeSlot)
-                self.pendingSeekSetAt.removeValue(forKey: safeSlot)
             }
             self.slotLastPos[safeSlot] = pendingTarget ?? 0.0
             self.slotLastUpdatedAt[safeSlot] = now
