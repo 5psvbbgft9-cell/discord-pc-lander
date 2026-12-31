@@ -2021,8 +2021,9 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     private var accumulatedSamples: Int = 0
     private var accumulatedPeak: Float = 0.0
 
-    // Pure full-bandwidth 48 kHz DC-blocker + gentle 80 Hz HPF (ZERO FFT muffling, ZERO treble loss!)
+    // Pure full-bandwidth 48 kHz DC-blocker + gentle 55 Hz HPF (ZERO FFT muffling, ZERO treble loss!)
     private var cachedSampleRate: Double = 0.0
+    private var cachedHighPassHz: Float = 55.0
     private var dcPrevX: Float = 0.0
     private var dcPrevY: Float = 0.0
     private var hpB0: Float = 1.0, hpB1: Float = 0.0, hpB2: Float = 0.0
@@ -2294,11 +2295,15 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     ) -> [EncodedChunk] {
         let outSr = hwSr
 
-        if abs(hwSr - cachedSampleRate) > 1.0 {
+        let otaCfg = LanderOTAUpdater.currentRuntimeConfig()
+        let targetHpHz: Float = otaCfg?.micHighPassHz.map { Float(min(max($0, 20.0), 250.0)) } ?? 55.0
+
+        if abs(hwSr - cachedSampleRate) > 1.0 || abs(targetHpHz - cachedHighPassHz) > 0.5 {
             cachedSampleRate = hwSr
+            cachedHighPassHz = targetHpHz
             let srFloat = Float(hwSr)
             // v12.24 Safari-clean flat 48 kHz voice: gentle 55 Hz sub-rumble HPF ONLY (ZERO nasal 1.8 kHz telephone shelf!)
-            hpB0 = 1.0 / (1.0 + (2.0 * Float.pi * 55.0) / srFloat)
+            hpB0 = 1.0 / (1.0 + (2.0 * Float.pi * targetHpHz) / srFloat)
             hpB1 = 1.0 - expf((-2.0 * Float.pi * 1_800.0) / srFloat)
             blockSamples = max(128, Int(round(hwSr * 0.010)))
             alphaAtk = 1.0 - expf(-1.0 / max(1.0, srFloat * 0.002))
@@ -2319,10 +2324,13 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         let lpA = hpB1
 
         // v12.24 Pro Safari-clean headroom: 1.00x unity when AGC OFF, clean 1.25x when AGC ON (zero pre-clipping!)
-        let baseGain: Float = gateCfg.agcOn ? 1.25 : 1.00
-        let presenceBoost: Float = 0.0
-        let limiterKnee: Float = 0.94
-        let limiterHeadroom: Float = 0.055
+        // Optional OTA runtime_config.json overrides (when absent -> exact factory defaults bit-for-bit).
+        let baseGain: Float = gateCfg.agcOn
+            ? (otaCfg?.micAgcGain.map { Float(min(max($0, 0.25), 3.0)) } ?? 1.25)
+            : (otaCfg?.micBaseGain.map { Float(min(max($0, 0.25), 3.0)) } ?? 1.00)
+        let presenceBoost: Float = otaCfg?.micPresenceBoost.map { Float(min(max($0, 0.0), 0.60)) } ?? 0.0
+        let limiterKnee: Float = otaCfg?.micLimiterKnee.map { Float(min(max($0, 0.70), 0.98)) } ?? 0.94
+        let limiterHeadroom: Float = max(0.015, 0.995 - limiterKnee)
         let blkN = blockSamples
         let atk = alphaAtk
         let rel = alphaRel

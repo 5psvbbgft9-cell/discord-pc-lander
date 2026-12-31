@@ -1,5 +1,6 @@
 import AVKit
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ControlCenterSheet: View {
@@ -39,6 +40,7 @@ struct ControlCenterSheet: View {
     @ObservedObject private var nativeVoice = DiscordNativeVoiceEngine.shared
     @State private var showOTAFileImporter: Bool = false
     @State private var showOTAAdvancedChannel: Bool = false
+    @State private var copiedIPASourceFeed: Bool = false
 
     @State private var isUpdatingEquicord: Bool = false
     @State private var equicordFeedback: String? = nil
@@ -201,7 +203,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v12.33 Pro")
+                                Text("v12.34 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -288,6 +290,17 @@ struct ControlCenterSheet: View {
                                 .foregroundColor(.white.opacity(0.55))
                         }
 
+                        if !otaUpdater.activeModuleBadges.isEmpty {
+                            HStack(spacing: 4) {
+                                Text("Módulos OTA:")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.white.opacity(0.62))
+                                Text(otaUpdater.activeModuleBadges.joined(separator: " · "))
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(discordGreen)
+                            }
+                        }
+
                         if !otaUpdater.activeChangelog.isEmpty {
                             Text(otaUpdater.activeChangelog)
                                 .font(.system(size: 11))
@@ -306,10 +319,10 @@ struct ControlCenterSheet: View {
 
                     Toggle(isOn: $otaUpdater.autoCheckEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Buscar OTA automático al abrir")
+                            Text("Buscar OTA Pro automático al abrir")
                                 .font(.subheadline)
                                 .foregroundColor(.white)
-                            Text("Descarga mejoras del Hook y parches JS/CSS sin reinstalar la IPA.")
+                            Text("Actualiza Core Discord, UX, DC #2, Meter, Hook y Config sin reinstalar IPA.")
                                 .font(.caption2)
                                 .foregroundColor(.white.opacity(0.62))
                         }
@@ -349,6 +362,30 @@ struct ControlCenterSheet: View {
                     } label: {
                         Label("Importar lander_hook.js desde Archivos", systemImage: "folder.badge.plus")
                             .foregroundColor(discordBlurple)
+                    }
+
+                    Button {
+                        DiscordUtilsModule.shared.triggerLightHaptic()
+                        UIPasteboard.general.string = otaUpdater.ipaSourceURLString
+                        copiedIPASourceFeed = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                            copiedIPASourceFeed = false
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: copiedIPASourceFeed ? "checkmark.circle.fill" : "link.badge.plus")
+                                .foregroundColor(copiedIPASourceFeed ? discordGreen : .cyan)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(copiedIPASourceFeed ? "Fuente IPA copiada al portapapeles" : "Copiar Fuente IPA (SideStore / AltStore / Feather / ESign)")
+                                    .font(.caption)
+                                    .fontWeight(.semibold)
+                                    .foregroundColor(.white)
+                                Text("Agrégala una vez a tu instalador para actualizar IPA en 1 toque.")
+                                    .font(.caption2)
+                                    .foregroundColor(.white.opacity(0.62))
+                            }
+                            Spacer()
+                        }
                     }
 
                     if otaUpdater.nativeIPAUpdateAvailable,
@@ -406,9 +443,9 @@ struct ControlCenterSheet: View {
                         }
                     }
                 } header: {
-                    Text("Actualizaciones en Caliente (OTA · Sin reinstalar IPA)")
+                    Text("Actualizaciones en Caliente (OTA Pro v2 · Sin reinstalar IPA)")
                 } footer: {
-                    Text("Actualiza lander_hook.js y parches JS/CSS de Discord Web al instante con verificación SHA-256 y auto-rollback anti-fallos. Solo los cambios nativos Swift/Rust requieren instalar nueva IPA.")
+                    Text("Actualiza Core WebRTC/Voz, UX, DC #2, Real Meter, Hook y Config al instante con validación SHA-256 + sintaxis JS y auto-rollback anti-fallos. Para cambios nativos Swift/Rust usa la Fuente IPA en 1 toque.")
                         .font(.caption2)
                 }
                 .listRowBackground(discordSurface)
@@ -1637,7 +1674,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v12.26 Pro")
+                    Text("Discord PC by lander v12.34 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

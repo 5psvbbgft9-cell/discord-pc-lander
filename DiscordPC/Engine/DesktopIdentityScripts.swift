@@ -50,8 +50,33 @@ enum DesktopIdentityScripts {
             requireObject: true,
             fallback: "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":false,\"bitrateKbps\":510}"
         )
+        let safeRuntimeConfig = sanitizedJSONLiteral(
+            LanderOTAUpdater.currentRuntimeConfigJSON(),
+            requireObject: true,
+            fallback: "{}"
+        )
 
-        return ##"""
+        let bootConfigHeader = ##"""
+        window.__landerBootConfig = {
+            releaseChannel: "\##(safeChannel)",
+            desktopVersion: "\##(versionLiteral)",
+            enableFullDiscordNative: \##(nativeFlag),
+            nativeHandler: "\##(nativeHandler)",
+            audioHandler: "\##(audioHandler)",
+            fetchHandler: "\##(fetchHandler)",
+            moduleVersions: \##(safeModuleVersions),
+            persistedSettings: \##(safePersistedSettings),
+            initialRPC: \##(safeInitialRPC),
+            voiceX10: \##(safeVoiceX10),
+            runtimeConfig: \##(safeRuntimeConfig)
+        };
+        """##
+
+        if let otaIdentityJS = LanderOTAUpdater.loadActiveIdentityBootstrapJS() {
+            return bootConfigHeader + "\n" + otaIdentityJS
+        }
+
+        return bootConfigHeader + "\n" + ##"""
         (() => {
             "use strict";
 
@@ -104,15 +129,16 @@ enum DesktopIdentityScripts {
                 }
             } catch (_) {}
 
-            const RELEASE_CHANNEL = "\##(safeChannel)";
-            const DESKTOP_VERSION = "\##(versionLiteral)";
-            const ENABLE_FULL_DISCORD_NATIVE = \##(nativeFlag);
-            const NATIVE_HANDLER = "\##(nativeHandler)";
-            const AUDIO_HANDLER = "\##(audioHandler)";
-            const FETCH_HANDLER = "\##(fetchHandler)";
-            const MODULE_VERSIONS = \##(safeModuleVersions);
-            const PERSISTED_SETTINGS = \##(safePersistedSettings);
-            const INITIAL_RPC = \##(safeInitialRPC);
+            const __BC = window.__landerBootConfig || {};
+            const RELEASE_CHANNEL = typeof __BC.releaseChannel === "string" ? __BC.releaseChannel : "\##(safeChannel)";
+            const DESKTOP_VERSION = typeof __BC.desktopVersion === "string" ? __BC.desktopVersion : "\##(versionLiteral)";
+            const ENABLE_FULL_DISCORD_NATIVE = typeof __BC.enableFullDiscordNative === "boolean" ? __BC.enableFullDiscordNative : \##(nativeFlag);
+            const NATIVE_HANDLER = typeof __BC.nativeHandler === "string" ? __BC.nativeHandler : "\##(nativeHandler)";
+            const AUDIO_HANDLER = typeof __BC.audioHandler === "string" ? __BC.audioHandler : "\##(audioHandler)";
+            const FETCH_HANDLER = typeof __BC.fetchHandler === "string" ? __BC.fetchHandler : "\##(fetchHandler)";
+            const MODULE_VERSIONS = (__BC.moduleVersions && typeof __BC.moduleVersions === "object") ? __BC.moduleVersions : \##(safeModuleVersions);
+            const PERSISTED_SETTINGS = (__BC.persistedSettings && typeof __BC.persistedSettings === "object") ? __BC.persistedSettings : \##(safePersistedSettings);
+            const INITIAL_RPC = __BC.initialRPC !== undefined ? __BC.initialRPC : \##(safeInitialRPC);
             let VOICE_X10_CONFIG = Object.assign({
                 enabled: true,
                 nativeUdpEnabled: false,
@@ -122,7 +148,7 @@ enum DesktopIdentityScripts {
                 overdrive: false,
                 bitrateKbps: 510,
                 moduleName: "Shakaz Voice Engine 510k"
-            }, \##(safeVoiceX10));
+            }, (__BC.voiceX10 && typeof __BC.voiceX10 === "object") ? __BC.voiceX10 : \##(safeVoiceX10));
             window.__landerVoiceX10Config = VOICE_X10_CONFIG;
 
             function postNative(handlerName, payload) {
@@ -7059,8 +7085,17 @@ enum DesktopIdentityScripts {
 
     static func desktopUXScript() -> String {
         let nativeHandler = nativeBridgeHandlerName
+        let uxBootHeader = ##"""
+        window.__landerUXBootConfig = {
+            nativeHandler: "\##(nativeHandler)"
+        };
+        """##
 
-        return ##"""
+        if let otaUXJS = LanderOTAUpdater.loadActiveDesktopUXJS() {
+            return uxBootHeader + "\n" + otaUXJS
+        }
+
+        return uxBootHeader + "\n" + ##"""
         (() => {
             "use strict";
 
@@ -7080,7 +7115,8 @@ enum DesktopIdentityScripts {
             }
             window.__landerDesktopUXInstalled = true;
 
-            const NATIVE_HANDLER = "\##(nativeHandler)";
+            const __UXBC = window.__landerUXBootConfig || {};
+            const NATIVE_HANDLER = typeof __UXBC.nativeHandler === "string" ? __UXBC.nativeHandler : "\##(nativeHandler)";
 
             function postNative(payload) {
                 try {

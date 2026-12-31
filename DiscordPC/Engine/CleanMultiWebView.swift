@@ -307,6 +307,9 @@ struct CleanMultiWebView: UIViewRepresentable {
     // MARK: - Zero-Lag Clean Multi Script (Zero audioSession Hijack / Detached <audio> Tracker / Lazy Silent Mic)
 
     private static func cleanMultiBootstrapScript() -> String {
+        if let otaDC2JS = LanderOTAUpdater.loadActiveCleanMultiBootstrapJS() {
+            return otaDC2JS
+        }
         return ##"""
         (() => {
             "use strict";

@@ -123,20 +123,96 @@ jobs:
           zip -r -X DiscordPC-Lander.ipa Payload
           ls -lh DiscordPC-Lander.ipa
 
-      - name: Publicar DiscordPC-Lander.ipa directo (sin ZIP) en GitHub Releases
+      - name: Generar source.json universal (AltStore / SideStore / Feather / ESign) y publicar Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          python3 - <<'PYGEN'
+          import datetime, hashlib, json, os, re, subprocess
+          from pathlib import Path
+
+          yml = Path("project.yml").read_text(encoding="utf-8")
+          m_ver = re.search(r'MARKETING_VERSION:\s*"([^"]+)"', yml)
+          m_bld = re.search(r'CURRENT_PROJECT_VERSION:\s*"([^"]+)"', yml)
+          app_ver = m_ver.group(1) if m_ver else "12.34.0"
+          build_ver = m_bld.group(1) if m_bld else "182"
+          short_ver = ".".join(app_ver.split(".")[:2]) if app_ver.endswith(".0") else app_ver
+
+          ipa_path = Path("build/DiscordPC-Lander.ipa")
+          ipa_bytes = ipa_path.stat().st_size
+          ipa_sha256 = hashlib.sha256(ipa_path.read_bytes()).hexdigest()
+          iso_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          commit_msg = subprocess.check_output(["git", "log", "-1", "--pretty=%s"], text=True).strip()
+          repo = os.environ.get("GITHUB_REPOSITORY", "5psvbbgft9-cell/discord-pc-lander")
+          ipa_url = f"https://github.com/{repo}/releases/download/latest/DiscordPC-Lander.ipa"
+          source_url = f"https://github.com/{repo}/releases/download/latest/source.json"
+          icon_url = f"https://raw.githubusercontent.com/{repo}/main/DiscordPC/Assets.xcassets/AppIcon.appiconset/AppIcon-60@3x.png"
+
+          version_entry = {
+              "version": app_ver,
+              "buildVersion": build_ver,
+              "date": iso_date,
+              "localizedDescription": f"v{short_ver} Pro (Build {build_ver}): {commit_msg}",
+              "downloadURL": ipa_url,
+              "size": ipa_bytes,
+              "sha256": ipa_sha256,
+              "minOSVersion": "17.0"
+          }
+
+          source = {
+              "name": "Discord PC by lander",
+              "subtitle": "Actualizaciones 1-toque (AltStore · SideStore · Feather · ESign)",
+              "description": "Fuente oficial de Discord PC by lander con motor OTA Pro v2, Dual-DC, Shakaz UDP + Safari WebRTC.",
+              "identifier": "com.lander.discordpc.source",
+              "sourceURL": source_url,
+              "iconURL": icon_url,
+              "tintColor": "#5865F2",
+              "apps": [
+                  {
+                      "name": "Discord PC",
+                      "bundleIdentifier": "com.lander.discordpc",
+                      "developerName": "lander",
+                      "subtitle": f"v{short_ver} Pro · Build {build_ver}",
+                      "localizedDescription": f"Discord PC by lander v{short_ver} Pro (Build {build_ver}). {commit_msg}",
+                      "iconURL": icon_url,
+                      "tintColor": "#5865F2",
+                      "category": "social",
+                      "version": app_ver,
+                      "buildVersion": build_ver,
+                      "versionDate": iso_date,
+                      "versionDescription": commit_msg,
+                      "downloadURL": ipa_url,
+                      "size": ipa_bytes,
+                      "sha256": ipa_sha256,
+                      "minOSVersion": "17.0",
+                      "versions": [version_entry]
+                  }
+              ],
+              "news": []
+          }
+
+          Path("build/source.json").write_text(json.dumps(source, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          Path("build/release_meta.env").write_text(
+              f"APP_VER={app_ver}\nSHORT_VER={short_ver}\nBUILD_VER={build_ver}\nIPA_SHA={ipa_sha256[:12]}\n",
+              encoding="utf-8"
+          )
+          print(f"Generated build/source.json for v{app_ver} (build {build_ver}, {ipa_bytes} bytes, sha256={ipa_sha256[:12]})")
+          PYGEN
+
+          source build/release_meta.env
           IPA_SIZE="$(du -h build/DiscordPC-Lander.ipa | awk '{print $1}')"
-          RELEASE_NOTES="DiscordPC-Lander.ipa v12.14 Pro — Teclado 100% Firme + Aislamiento de Voz Nativo Apple (BT A2DP Stereo) + Fix Hook Dual-DC + Optimización Fluidez: 1) Teclado bloqueado al 100% sin salto de resolución, sin barra gris < > ✓, sin franja inferior ni lag (WKContentView sin inputAccessoryView, observadores internos de teclado removidos, zoomScale=1.0 fijo y applyLayoutAndZoom congelado durante teclado); 2) Aislamiento de Voz 100% nativo de Apple en audífonos BT A2DP Stereo sin plugins externos (AVCaptureSession Control Center + motor neuronal integrado AUSoundIsolation de iOS + ganancia natural 1.0x sin inflar ruido de fondo); 3) Al cambiar entre DC #1 y DC #2 el Hook respeta si estaba minimizado sin abrirse solo ni dar tirón; 4) Optimización general: polling del medidor pausado al minimizar, MutationObserver del Hook sin escaneo global de DOM y menos re-renders en SwiftUI; tamaño: ${IPA_SIZE}."
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          RELEASE_TITLE="Discord PC by lander v${SHORT_VER} Pro (Build ${BUILD_VER})"
+          RELEASE_NOTES="${RELEASE_TITLE} — ${COMMIT_MSG} | Tamaño: ${IPA_SIZE} | SHA-256: ${IPA_SHA} | Fuente 1-toque (AltStore/SideStore/Feather/ESign): https://github.com/${{ github.repository }}/releases/download/latest/source.json"
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload latest build/DiscordPC-Lander.ipa --clobber --repo "${{ github.repository }}"
-            gh release edit latest --title "Discord PC by lander v12.14 Pro — Teclado Firme + Voz Apple BT A2DP + Fix Hook Dual-DC + Fluidez" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
+            gh release upload latest build/DiscordPC-Lander.ipa build/source.json --clobber --repo "${{ github.repository }}"
+            gh release edit latest --title "$RELEASE_TITLE" --notes "$RELEASE_NOTES" --repo "${{ github.repository }}"
           else
-            gh release create latest build/DiscordPC-Lander.ipa \
+            gh release create latest build/DiscordPC-Lander.ipa build/source.json \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "Discord PC by lander v12.14 Pro — Teclado Firme + Voz Apple BT A2DP + Fix Hook Dual-DC + Fluidez" \
+              --title "$RELEASE_TITLE" \
               --notes "$RELEASE_NOTES"
           fi
 

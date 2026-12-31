@@ -450,6 +450,9 @@ struct StealthHookWebView: UIViewRepresentable {
         }
 
         private static func realMeterInstallerJS() -> String {
+            if let otaMeterJS = LanderOTAUpdater.loadActiveStealthMeterJS() {
+                return otaMeterJS
+            }
             return #"""
             (() => {
                 "use strict";
