@@ -518,35 +518,18 @@ enum DesktopIdentityScripts {
                 }
             } catch (_) {}
 
-            // Pre-unlock a gesture-activated shared AudioContext on the very first user tap so iOS WKWebView
-            // NEVER spawns multiple AudioContexts or starts suspended/silent when joining voice!
-            function ensurePreUnlockedAudioContext() {
-                try {
-                    const pctx = getOrCreateSharedAudioContext();
-                    if (!pctx) return;
-                    if (pctx.state !== "running" && typeof pctx.resume === "function") {
-                        pctx.resume().catch(() => {});
-                    }
-                    if (!pctx.__landerPrimed) {
-                        pctx.__landerPrimed = true;
-                        const buf = pctx.createBuffer(1, 1, pctx.sampleRate || 48000);
-                        const bs = pctx.createBufferSource();
-                        bs.buffer = buf;
-                        bs.connect(pctx.destination);
-                        bs.start(0);
-                    }
-                } catch (_) {}
-            }
-
-            // Auto-resume suspended/interrupted AudioContexts on discrete gestures (throttled to 1.5s, zero keystroke/input overhead)
+            // v12.35 SAFARI-CLEAN COREAUDIO:
+            // NEVER spawn or prime an AudioContext on ctx.destination BEFORE a voice call starts!
+            // Claiming CoreAudio in Playback mode before getUserMedia breaks WebKit VoiceProcessingIO
+            // (causing muffled speakerphone audio or Error: 3002 silent capture on iOS 17/18/26).
+            // Only resume already-created AudioContexts when DSP or voice audio is actually active.
             let lastGestureAudioResumeAt = 0;
             for (const evName of ["pointerdown", "touchstart", "click", "keydown"]) {
                 window.addEventListener(evName, () => {
                     const now = Date.now();
                     if (now - lastGestureAudioResumeAt < 1500) return;
                     lastGestureAudioResumeAt = now;
-                    ensurePreUnlockedAudioContext();
-                    if (activeAudioTracks.size > 0 || window.__landerHookActive) {
+                    if (trackedAudioContexts.size > 0 && (activeAudioTracks.size > 0 || window.__landerHookDspEngaged === true)) {
                         resumeAllAudioContexts();
                     }
                 }, { capture: true, passive: true });
@@ -776,8 +759,7 @@ enum DesktopIdentityScripts {
                                     const safeC = {};
                                     if (typeof nextC.echoCancellation === "boolean") safeC.echoCancellation = nextC.echoCancellation;
                                     if (typeof nextC.noiseSuppression === "boolean") {
-                                        const krispWantsIso = Boolean(prefs.noiseCancellation && prefs.inputProfile !== "studio");
-                                        safeC.noiseSuppression = nextC.noiseSuppression || krispWantsIso;
+                                        safeC.noiseSuppression = nextC.noiseSuppression;
                                     }
                                     if (typeof nextC.autoGainControl === "boolean") safeC.autoGainControl = nextC.autoGainControl;
                                     if (Object.keys(safeC).length > 0) {
@@ -2401,6 +2383,30 @@ enum DesktopIdentityScripts {
                             if (changedGate) notifyHookTxGate();
                         } catch (_) {}
                     };
+                    // v12.35 PC Voice & Video Capabilities (safe WebKit-compatible features only — preserves libdave WASM E2EE!)
+                    if (typeof store.supports === "function" && !store.__landerSupportsPatched) {
+                        try {
+                            const origSupports = store.supports.bind(store);
+                            const safePCFeatures = new Set([
+                                "INPUT_VOLUME", "OUTPUT_VOLUME",
+                                "AUDIO_INPUT_DEVICE", "AUDIO_OUTPUT_DEVICE",
+                                "AUTOMATIC_GAIN_CONTROL", "ECHO_CANCELLATION",
+                                "NOISE_SUPPRESSION", "NOISE_CANCELLATION",
+                                "AUTOMATIC_VAD", "DESKTOP_CAPTURE",
+                                "DESKTOP_CAPTURE_FORMAT", "SCREEN_SOUNDSHARE",
+                                "VIDEO", "GO_LIVE_HARDWARE", "MEDIAPIPE"
+                            ]);
+                            store.supports = function (feature) {
+                                try {
+                                    if (typeof feature === "string" && safePCFeatures.has(feature.toUpperCase())) {
+                                        return true;
+                                    }
+                                } catch (_) {}
+                                return origSupports(feature);
+                            };
+                            store.__landerSupportsPatched = true;
+                        } catch (_) {}
+                    }
                     window.__landerSyncFromMediaEngineStore = syncFromStore;
                     syncFromStore();
                     try { store.addChangeListener(syncFromStore); } catch (_) {}
@@ -5263,23 +5269,18 @@ enum DesktopIdentityScripts {
                     delete rawAudio.sampleSize;
                     return Object.assign({}, constraints, { audio: rawAudio });
                 }
-                // v12.32 SAFARI REAL WEBRTC MODE:
-                // 1. Strip desktop-only sampleRate/sampleSize/channelCount/latency hints that force CoreAudio resampling/muffling in iOS WKWebView.
-                // 2. When Discord selects Krisp (Windows Chrome UA passes noiseSuppression:false expecting Krisp WASM), keep Apple's
-                //    48 kHz hardware VoiceProcessingIO noiseSuppression:true (identical to Mobile Safari!) — ONLY turn it OFF when
-                //    the user actually chose "Ninguno" or "Estudio"!
+                // v12.35 SAFARI-IDENTICAL CLEAN CONSTRAINTS:
+                // Strip desktop-only sampleRate/sampleSize/channelCount/latency/goog* hints that force
+                // CoreAudio resampling/muffling in iOS WKWebView, and pass Discord's exact EC/NS/AGC
+                // booleans cleanly WITHOUT double-suppressing on top of Krisp WASM!
                 if (typeof constraints.audio === "object") {
                     const cleanAudio = Object.assign({}, constraints.audio);
                     delete cleanAudio.sampleRate;
                     delete cleanAudio.sampleSize;
                     delete cleanAudio.channelCount;
                     delete cleanAudio.latency;
-                    const vp = window.__landerDiscordVoicePrefs || {};
-                    const krispWantsIso = Boolean(vp.noiseCancellation && vp.inputProfile !== "studio");
-                    if (cleanAudio.noiseSuppression === false && krispWantsIso) {
-                        cleanAudio.noiseSuppression = true;
-                        if ("googNoiseSuppression" in cleanAudio) cleanAudio.googNoiseSuppression = true;
-                    }
+                    delete cleanAudio.googHighpassFilter;
+                    delete cleanAudio.googTypingNoiseDetection;
                     return Object.assign({}, constraints, { audio: cleanAudio });
                 }
                 return Object.assign({}, constraints, { audio: true });
@@ -5865,7 +5866,7 @@ enum DesktopIdentityScripts {
                     // On iOS WKWebView, calling origGetUserMedia() a second time while a hardware mic track is
                     // already live (e.g. during Shakaz UDP reconnect or Discord settings change) causes WebKit
                     // GPUProcess to deliver all-zero silence (-inf dB -> Error 3002). Reuse the live hardware track!
-                    if (wantsAudio && !wantsVideo && !isSwitchingMicRoute && !nativeMicRunning && liveWebKitRawMicStream) {
+                    if (wantsAudio && !wantsVideo && !isSwitchingMicRoute && !nativeMicRunning && liveWebKitRawMicStream && !liveWebKitRawMicStream.__landerDeadSilence) {
                         try {
                             const existingTracks = typeof liveWebKitRawMicStream.getAudioTracks === "function"
                                 ? liveWebKitRawMicStream.getAudioTracks()
@@ -6167,6 +6168,176 @@ enum DesktopIdentityScripts {
                     } catch (_) {}
                     return stream;
                 };
+
+                // v12.35 PASSIVE SAFARI DIRECT MIC METER + SELF-HEALING ANTI-ERROR-3002 WATCHDOG:
+                // 1) Polls live WebRTC RTCPeerConnection.getStats() (`media-source` audioLevel / totalAudioEnergy)
+                //    so the Hook pill shows real live dB in pure Safari Direct mode with ZERO AudioContext!
+                // 2) If iOS WKWebView CoreAudio ever stalls to 0.0000 silence (or Discord displays Error: 3002)
+                //    while unmuted in a Voice Channel, automatically heals by cleanly re-acquiring a fresh WebKit
+                //    hardware mic track (Tier 1) and, if still dead, seamlessly promoting to Swift AVAudioEngine (Tier 2)!
+                window.__landerDirectMicStats = { peakF32: 0, peakAt: 0, energy: 0 };
+                let deadMicZeroStartAt = 0;
+                let deadMicHealStage = 0;
+                let deadMicHealing = false;
+                let lastDeadMicHealAt = 0;
+
+                async function healDeadWebKitMic(stage) {
+                    if (deadMicHealing) return;
+                    const now = Date.now();
+                    if (now - lastDeadMicHealAt < 4500) return;
+                    deadMicHealing = true;
+                    lastDeadMicHealAt = now;
+                    try {
+                        if (liveWebKitRawMicStream) {
+                            liveWebKitRawMicStream.__landerDeadSilence = true;
+                        }
+                        if (stage <= 1) {
+                            // Tier 1: Clean CoreAudio release (420ms) + fresh WebKit { audio: true } track swap
+                            const stale = liveWebKitRawMicStream;
+                            liveWebKitRawMicStream = null;
+                            if (stale && typeof stale.getAudioTracks === "function") {
+                                stale.getAudioTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+                            }
+                            enforceA2DPPlaybackSession(false);
+                            await new Promise((r) => setTimeout(r, 420));
+                            let fresh = null;
+                            try {
+                                fresh = registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia({
+                                    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+                                })));
+                            } catch (_) {
+                                try {
+                                    fresh = registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia({ audio: true })));
+                                } catch (_) {}
+                            }
+                            if (fresh) {
+                                const newTrack = fresh.getAudioTracks && fresh.getAudioTracks()[0];
+                                if (window.__landerHookBridge && typeof window.__landerHookBridge.switchMicStream === "function") {
+                                    window.__landerHookBridge.switchMicStream(fresh);
+                                } else if (newTrack) {
+                                    const pcs = new Set();
+                                    if (window.__landerAllPCs) window.__landerAllPCs.forEach((p) => pcs.add(p));
+                                    if (Array.isArray(window.__yex_pcs)) window.__yex_pcs.forEach((p) => pcs.add(p));
+                                    for (const pc of pcs) {
+                                        if (!pc || pc.__landerSelfLoopback || pc.connectionState === "closed") continue;
+                                        try {
+                                            for (const s of (pc.getSenders ? pc.getSenders() : [])) {
+                                                if (s && s.track && s.track.kind === "audio" && typeof s.replaceTrack === "function") {
+                                                    s.replaceTrack(newTrack).catch(() => {});
+                                                }
+                                            }
+                                        } catch (_) {}
+                                    }
+                                }
+                                window.__landerFinalizeAudioStream(fresh, !window.__landerHookDspEngaged);
+                                deadMicZeroStartAt = Date.now();
+                                return;
+                            }
+                        }
+                        // Tier 2: Seamless promotion to in-process Swift AVAudioEngine hardware mic bridge
+                        if (typeof window.__landerPromoteToNativeSwiftMic === "function") {
+                            window.__landerPromoteToNativeSwiftMic();
+                        }
+                    } catch (_) {
+                    } finally {
+                        deadMicHealing = false;
+                    }
+                }
+
+                let statsPollBusy = false;
+                setInterval(() => {
+                    if (document.hidden || !window.__landerInVCFlag || statsPollBusy) {
+                        if (!window.__landerInVCFlag) {
+                            deadMicZeroStartAt = 0;
+                            deadMicHealStage = 0;
+                        }
+                        return;
+                    }
+                    const pcs = [];
+                    try {
+                        if (window.__landerAllPCs) {
+                            for (const p of window.__landerAllPCs) {
+                                if (p && !p.__landerSelfLoopback && (p.connectionState === "connected" || p.iceConnectionState === "connected" || p.iceConnectionState === "completed")) {
+                                    pcs.push(p);
+                                }
+                            }
+                        }
+                        if (pcs.length === 0 && Array.isArray(window.__yex_pcs)) {
+                            for (const p of window.__yex_pcs) {
+                                if (p && !p.__landerSelfLoopback && (p.connectionState === "connected" || p.iceConnectionState === "connected" || p.iceConnectionState === "completed")) {
+                                    pcs.push(p);
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                    if (pcs.length === 0) return;
+
+                    const pc = pcs[pcs.length - 1];
+                    if (!pc || typeof pc.getStats !== "function") return;
+                    statsPollBusy = true;
+                    pc.getStats().then((report) => {
+                        let bestLvl = 0;
+                        let maxEnergy = 0;
+                        let sawMediaSource = false;
+                        report.forEach((stat) => {
+                            if (!stat) return;
+                            if (stat.type === "media-source" && stat.kind === "audio") {
+                                sawMediaSource = true;
+                                if (typeof stat.audioLevel === "number" && isFinite(stat.audioLevel) && stat.audioLevel > bestLvl) {
+                                    bestLvl = stat.audioLevel;
+                                }
+                                if (typeof stat.totalAudioEnergy === "number" && isFinite(stat.totalAudioEnergy) && stat.totalAudioEnergy > maxEnergy) {
+                                    maxEnergy = stat.totalAudioEnergy;
+                                }
+                            }
+                        });
+                        const now = Date.now();
+                        window.__landerDirectMicStats = {
+                            peakF32: bestLvl,
+                            peakAt: now,
+                            energy: maxEnergy
+                        };
+
+                        const isMuted = Boolean(
+                            window.__landerVoiceSelfMute ||
+                            window.__landerDiscordSelfMuted ||
+                            window.__yexSelfMuted ||
+                            window.__landerHookAllMuted ||
+                            window.__landerHookMicHardMuted
+                        );
+                        if (isMuted || window.__landerNativeVoiceEnabled === true || nativeMicRunning) {
+                            deadMicZeroStartAt = 0;
+                            return;
+                        }
+                        let has3002Banner = false;
+                        try {
+                            const notices = document.querySelectorAll("[class*='notice_'], [class*='banner_']");
+                            for (let i = 0; i < notices.length; i++) {
+                                const txt = notices[i] && notices[i].textContent;
+                                if (txt && txt.indexOf("3002") !== -1) {
+                                    has3002Banner = true;
+                                    break;
+                                }
+                            }
+                        } catch (_) {}
+
+                        if (bestLvl > 0.0002 || maxEnergy > 0.00001) {
+                            deadMicZeroStartAt = 0;
+                            deadMicHealStage = 0;
+                        } else if (sawMediaSource || has3002Banner) {
+                            if (!deadMicZeroStartAt) deadMicZeroStartAt = now;
+                            const silentMs = now - deadMicZeroStartAt;
+                            if ((has3002Banner && silentMs >= 1400) || silentMs >= 4600) {
+                                if (deadMicHealStage < 2) {
+                                    deadMicHealStage++;
+                                    healDeadWebKitMic(deadMicHealStage);
+                                }
+                            }
+                        }
+                    }).catch(() => {}).finally(() => {
+                        statsPollBusy = false;
+                    });
+                }, 420);
             }
 
             // 4b. Native Full-Screen getDisplayMedia Bridge (Keyboard-Free + Overlay-Free Go Live Streaming!)
@@ -8815,6 +8986,517 @@ enum DesktopIdentityScripts {
                     }
                 }, 15000);
             }
+
+            // =========================================================================
+            // 10. FULL PC DISCORD FEATURES SUITE (v12.35):
+            //  - Real Custom Keybinds Engine (Sistema -> Atajos de teclado personalizados)
+            //    with live keydown/keyup execution + optional on-screen Touch PTT button!
+            //  - Real PC Game Activity / Rich Presence panel inside Settings (Gateway OP:3)
+            //  - Real PC Clips / Recorder panel inside Settings (Hook REC MIC)
+            //  - Clean removal of "(limitado)" & "Descarga la aplicación de escritorio" nags
+            // =========================================================================
+            (() => {
+                const KB_STORAGE_KEY = "lander_pc_keybinds_v1";
+                const PTT_UI_KEY = "lander_pc_touch_ptt_v1";
+
+                const KB_ACTIONS = [
+                    { id: "TOGGLE_MUTE", label: "Silenciar / activar micrófono" },
+                    { id: "TOGGLE_DEAFEN", label: "Ensordecer / activar audio" },
+                    { id: "PUSH_TO_TALK", label: "Pulsar para hablar (PTT)" },
+                    { id: "PUSH_TO_MUTE", label: "Pulsar para silenciar (PTM)" },
+                    { id: "TOGGLE_VAD", label: "Alternar Actividad de voz / PTT" },
+                    { id: "TOGGLE_STREAMER_MODE", label: "Alternar Modo Streamer" },
+                    { id: "DISCONNECT_VOICE", label: "Desconectar del canal de voz" },
+                    { id: "MIC_VOL_UP", label: "Subir volumen de entrada (+10%)" },
+                    { id: "MIC_VOL_DOWN", label: "Bajar volumen de entrada (-10%)" },
+                    { id: "NAV_BACK", label: "Navegar atrás" },
+                    { id: "NAV_FWD", label: "Navegar adelante" },
+                    { id: "TOGGLE_HOOK", label: "Abrir / cerrar Hook DSP" },
+                    { id: "CLIP_TOGGLE", label: "Grabar / Guardar Clip (PC)" },
+                    { id: "TOGGLE_MP3", label: "Play / Pausa MP3 (Hook)" },
+                    { id: "TOGGLE_SHAKAZ", label: "Alternar Shakaz UDP / Safari WebRTC" }
+                ];
+
+                function loadKeybinds() {
+                    try {
+                        const raw = localStorage.getItem(KB_STORAGE_KEY);
+                        if (raw) {
+                            const arr = JSON.parse(raw);
+                            if (Array.isArray(arr)) return arr;
+                        }
+                    } catch (_) {}
+                    return [
+                        { id: "kb_default_mute", action: "TOGGLE_MUTE", combo: "Ctrl+Shift+M", enabled: true },
+                        { id: "kb_default_deaf", action: "TOGGLE_DEAFEN", combo: "Ctrl+Shift+D", enabled: true }
+                    ];
+                }
+
+                function saveKeybinds(list) {
+                    try { localStorage.setItem(KB_STORAGE_KEY, JSON.stringify(list)); } catch (_) {}
+                }
+
+                let keybinds = loadKeybinds();
+                let touchPttEnabled = false;
+                try { touchPttEnabled = localStorage.getItem(PTT_UI_KEY) === "1"; } catch (_) {}
+                let recordingKbId = null;
+                let pttHeld = false;
+                let ptmHeld = false;
+
+                function formatKeyEventCombo(e) {
+                    const parts = [];
+                    if (e.ctrlKey) parts.push("Ctrl");
+                    if (e.altKey) parts.push("Alt");
+                    if (e.shiftKey) parts.push("Shift");
+                    if (e.metaKey) parts.push("Meta");
+                    let k = e.key || "";
+                    if (k === " ") k = "Space";
+                    else if (k.length === 1) k = k.toUpperCase();
+                    if (["Control", "Alt", "Shift", "Meta"].indexOf(k) === -1 && k) {
+                        parts.push(k);
+                    }
+                    return parts.join("+");
+                }
+
+                function setDiscordMuteState(wantMuted) {
+                    const curMuted = Boolean(window.__landerDiscordSelfMuted || window.__yexSelfMuted || window.__landerVoiceSelfMute);
+                    if (curMuted === wantMuted) return;
+                    triggerDiscordMuteToggle();
+                }
+
+                function triggerDiscordMuteToggle() {
+                    try {
+                        const btn = document.querySelector("button[aria-label*='Silenciar' i], button[aria-label*='Mute' i], button[aria-label*='Activar micrófono' i], button[aria-label*='Unmute' i]");
+                        if (btn) { btn.click(); return; }
+                    } catch (_) {}
+                    try {
+                        const d = window.Vencord && window.Vencord.Webpack && window.Vencord.Webpack.Common && window.Vencord.Webpack.Common.FluxDispatcher;
+                        if (d && typeof d.dispatch === "function") {
+                            d.dispatch({ type: "AUDIO_TOGGLE_SELF_MUTE", context: "default", playSoundEffect: true });
+                        }
+                    } catch (_) {}
+                }
+
+                function triggerDiscordDeafenToggle() {
+                    try {
+                        const btn = document.querySelector("button[aria-label*='Ensordecer' i], button[aria-label*='Deafen' i], button[aria-label*='Activar audio' i], button[aria-label*='Undeafen' i]");
+                        if (btn) { btn.click(); return; }
+                    } catch (_) {}
+                    try {
+                        const d = window.Vencord && window.Vencord.Webpack && window.Vencord.Webpack.Common && window.Vencord.Webpack.Common.FluxDispatcher;
+                        if (d && typeof d.dispatch === "function") {
+                            d.dispatch({ type: "AUDIO_TOGGLE_SELF_DEAFEN", context: "default", playSoundEffect: true });
+                        }
+                    } catch (_) {}
+                }
+
+                function executeKeybindAction(action, isDown) {
+                    try {
+                        if (action === "PUSH_TO_TALK") {
+                            if (isDown && !pttHeld) {
+                                pttHeld = true;
+                                setDiscordMuteState(false);
+                            } else if (!isDown && pttHeld) {
+                                pttHeld = false;
+                                setDiscordMuteState(true);
+                            }
+                            return;
+                        }
+                        if (action === "PUSH_TO_MUTE") {
+                            if (isDown && !ptmHeld) {
+                                ptmHeld = true;
+                                setDiscordMuteState(true);
+                            } else if (!isDown && ptmHeld) {
+                                ptmHeld = false;
+                                setDiscordMuteState(false);
+                            }
+                            return;
+                        }
+                        if (!isDown) return;
+                        switch (action) {
+                            case "TOGGLE_MUTE":
+                                triggerDiscordMuteToggle();
+                                break;
+                            case "TOGGLE_DEAFEN":
+                                triggerDiscordDeafenToggle();
+                                break;
+                            case "TOGGLE_VAD": {
+                                const d = window.Vencord && window.Vencord.Webpack && window.Vencord.Webpack.Common && window.Vencord.Webpack.Common.FluxDispatcher;
+                                const mes = window.__landerMediaEngineStore;
+                                if (d && typeof d.dispatch === "function") {
+                                    const curMode = mes && typeof mes.getMode === "function" ? mes.getMode() : "VOICE_ACTIVITY";
+                                    d.dispatch({
+                                        type: "AUDIO_SET_MODE",
+                                        context: "default",
+                                        mode: curMode === "PUSH_TO_TALK" ? "VOICE_ACTIVITY" : "PUSH_TO_TALK",
+                                        options: {}
+                                    });
+                                }
+                                break;
+                            }
+                            case "TOGGLE_STREAMER_MODE": {
+                                const d = window.Vencord && window.Vencord.Webpack && window.Vencord.Webpack.Common && window.Vencord.Webpack.Common.FluxDispatcher;
+                                if (d && typeof d.dispatch === "function") {
+                                    window.__landerStreamerModeOn = !window.__landerStreamerModeOn;
+                                    d.dispatch({ type: "STREAMER_MODE_UPDATE", key: "enabled", value: window.__landerStreamerModeOn });
+                                }
+                                break;
+                            }
+                            case "DISCONNECT_VOICE": {
+                                if (typeof window.__landerFindVoiceReconnectTools === "function") window.__landerFindVoiceReconnectTools();
+                                if (window.__landerChannelActions && typeof window.__landerChannelActions.selectVoiceChannel === "function") {
+                                    window.__landerChannelActions.selectVoiceChannel(null);
+                                } else {
+                                    const disc = document.querySelector("button[aria-label*='Desconectar' i], button[aria-label*='Disconnect' i]");
+                                    if (disc) disc.click();
+                                }
+                                break;
+                            }
+                            case "MIC_VOL_UP":
+                            case "MIC_VOL_DOWN": {
+                                const cur = typeof window.__landerDiscordInputVol === "number" ? window.__landerDiscordInputVol : 1.0;
+                                const next = Math.max(0.0, Math.min(2.0, cur + (action === "MIC_VOL_UP" ? 0.1 : -0.1)));
+                                if (typeof window.__landerSetDiscordInputVol === "function") window.__landerSetDiscordInputVol(next);
+                                break;
+                            }
+                            case "NAV_BACK":
+                                window.history.back();
+                                break;
+                            case "NAV_FWD":
+                                window.history.forward();
+                                break;
+                            case "TOGGLE_HOOK":
+                                postNative({ type: "toggleHook" });
+                                break;
+                            case "CLIP_TOGGLE":
+                                postNative({ type: "clipToggle" });
+                                break;
+                            case "TOGGLE_MP3":
+                                if (window.__landerHookBridge && typeof window.__landerHookBridge.playMp3 === "function") {
+                                    window.__landerHookBridge.playMp3();
+                                }
+                                break;
+                            case "TOGGLE_SHAKAZ":
+                                if (typeof window.__landerSetNativeVoiceEnabled === "function") {
+                                    window.__landerSetNativeVoiceEnabled(!window.__landerNativeVoiceEnabled, true);
+                                }
+                                break;
+                        }
+                    } catch (_) {}
+                }
+
+                window.addEventListener("keydown", (e) => {
+                    if (recordingKbId) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (e.key === "Escape") {
+                            recordingKbId = null;
+                            renderKeybindsUI();
+                            return;
+                        }
+                        const combo = formatKeyEventCombo(e);
+                        if (combo && !["Ctrl", "Alt", "Shift", "Meta"].includes(combo)) {
+                            keybinds = keybinds.map((k) => k.id === recordingKbId ? Object.assign({}, k, { combo }) : k);
+                            saveKeybinds(keybinds);
+                            recordingKbId = null;
+                            renderKeybindsUI();
+                        }
+                        return;
+                    }
+                    const tgt = e.target;
+                    const isTyping = tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA" || tgt.isContentEditable || (tgt.getAttribute && tgt.getAttribute("role") === "textbox"));
+                    const combo = formatKeyEventCombo(e);
+                    if (!combo) return;
+                    const hasModOrFn = e.ctrlKey || e.altKey || e.metaKey || /^F\d{1,2}$/.test(e.key || "");
+                    if (isTyping && !hasModOrFn) return;
+                    for (let i = 0; i < keybinds.length; i++) {
+                        const kb = keybinds[i];
+                        if (!kb.enabled || !kb.combo) continue;
+                        if (kb.combo.toLowerCase() === combo.toLowerCase()) {
+                            if (e.repeat && kb.action !== "MIC_VOL_UP" && kb.action !== "MIC_VOL_DOWN") return;
+                            e.preventDefault();
+                            executeKeybindAction(kb.action, true);
+                            return;
+                        }
+                    }
+                }, true);
+
+                window.addEventListener("keyup", (e) => {
+                    if (!pttHeld && !ptmHeld) return;
+                    const k = (e.key === " " ? "Space" : (e.key || "")).toLowerCase();
+                    for (let i = 0; i < keybinds.length; i++) {
+                        const kb = keybinds[i];
+                        if (!kb.enabled || !kb.combo) continue;
+                        const lastPart = kb.combo.split("+").pop().toLowerCase();
+                        if (lastPart === k) {
+                            if (kb.action === "PUSH_TO_TALK" && pttHeld) executeKeybindAction("PUSH_TO_TALK", false);
+                            if (kb.action === "PUSH_TO_MUTE" && ptmHeld) executeKeybindAction("PUSH_TO_MUTE", false);
+                        }
+                    }
+                }, true);
+
+                // Floating Touch PTT Button (so iPhone users without physical keyboard can use real PC Push-To-Talk!)
+                function syncTouchPttButton() {
+                    let btn = document.getElementById("lander-touch-ptt-btn");
+                    if (!touchPttEnabled) {
+                        if (btn) btn.remove();
+                        return;
+                    }
+                    if (!btn) {
+                        btn = document.createElement("button");
+                        btn.id = "lander-touch-ptt-btn";
+                        btn.type = "button";
+                        btn.textContent = "PTT";
+                        btn.style.cssText = "position:fixed;right:18px;bottom:86px;z-index:2147483000;width:54px;height:54px;border-radius:27px;border:2px solid rgba(255,255,255,0.22);background:rgba(30,31,34,0.86);color:#dbdee1;font:700 12px/1 gg sans,system-ui,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,0.45);touch-action:none;user-select:none;-webkit-user-select:none;";
+                        const down = (ev) => {
+                            ev.preventDefault();
+                            btn.style.background = "#23a55a";
+                            btn.style.borderColor = "#4ade80";
+                            btn.style.color = "#fff";
+                            executeKeybindAction("PUSH_TO_TALK", true);
+                        };
+                        const up = (ev) => {
+                            ev.preventDefault();
+                            btn.style.background = "rgba(30,31,34,0.86)";
+                            btn.style.borderColor = "rgba(255,255,255,0.22)";
+                            btn.style.color = "#dbdee1";
+                            executeKeybindAction("PUSH_TO_TALK", false);
+                        };
+                        btn.addEventListener("pointerdown", down);
+                        btn.addEventListener("pointerup", up);
+                        btn.addEventListener("pointercancel", up);
+                        btn.addEventListener("pointerleave", up);
+                        (document.body || document.documentElement).appendChild(btn);
+                    }
+                }
+                syncTouchPttButton();
+
+                function ensurePcPanelCSS() {
+                    if (document.getElementById("lander-pc-features-css")) return;
+                    const s = document.createElement("style");
+                    s.id = "lander-pc-features-css";
+                    s.textContent = [
+                        ".lpc-card{background:var(--background-secondary,#2b2d31);border:1px solid var(--background-modifier-accent,rgba(255,255,255,0.08));border-radius:10px;padding:16px;margin:12px 0 20px;color:var(--text-normal,#dbdee1);font-family:var(--font-primary,'gg sans',system-ui,sans-serif);}",
+                        ".lpc-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap;}",
+                        ".lpc-title{font-size:15px;font-weight:700;color:var(--header-primary,#f2f3f5);}",
+                        ".lpc-sub{font-size:12px;color:var(--text-muted,#949ba4);margin-top:2px;}",
+                        ".lpc-btn{background:var(--brand-experiment,#5865f2);color:#fff;border:none;border-radius:4px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer;}",
+                        ".lpc-btn:hover{filter:brightness(1.08);}",
+                        ".lpc-btn-sec{background:var(--background-tertiary,#1e1f22);color:var(--text-normal,#dbdee1);border:1px solid rgba(255,255,255,0.12);border-radius:4px;padding:7px 12px;font-size:12px;font-weight:600;cursor:pointer;}",
+                        ".lpc-btn-rec{background:#da373c;color:#fff;border:none;border-radius:4px;padding:7px 12px;font-size:12px;font-weight:700;cursor:pointer;}",
+                        ".lpc-row{display:grid;grid-template-columns:1fr auto auto auto;gap:10px;align-items:center;padding:10px 0;border-top:1px solid rgba(255,255,255,0.06);}",
+                        ".lpc-sel,.lpc-inp{background:var(--input-background,#1e1f22);color:var(--text-normal,#dbdee1);border:1px solid rgba(255,255,255,0.12);border-radius:4px;padding:8px 10px;font-size:13px;outline:none;width:100%;box-sizing:border-box;}",
+                        ".lpc-toggle{display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;user-select:none;}",
+                        ".lpc-del{background:transparent;color:#f23f43;border:1px solid rgba(242,63,67,0.35);border-radius:4px;padding:6px 9px;font-size:12px;font-weight:700;cursor:pointer;}",
+                        ".lpc-grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;}",
+                        ".lpc-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.08);flex-wrap:wrap;}"
+                    ].join("\n");
+                    (document.head || document.documentElement).appendChild(s);
+                }
+
+                function renderKeybindsUI() {
+                    const host = document.getElementById("lander-pc-keybinds-panel");
+                    if (!host) return;
+                    ensurePcPanelCSS();
+                    let rowsHtml = "";
+                    for (let i = 0; i < keybinds.length; i++) {
+                        const kb = keybinds[i];
+                        let opts = "";
+                        for (let j = 0; j < KB_ACTIONS.length; j++) {
+                            const a = KB_ACTIONS[j];
+                            opts += '<option value="' + a.id + '"' + (kb.action === a.id ? ' selected' : '') + '>' + a.label + '</option>';
+                        }
+                        const isRec = recordingKbId === kb.id;
+                        rowsHtml +=
+                            '<div class="lpc-row" data-kbid="' + kb.id + '">' +
+                              '<select class="lpc-sel lpc-act-sel">' + opts + '</select>' +
+                              '<button type="button" class="' + (isRec ? 'lpc-btn-rec' : 'lpc-btn-sec') + ' lpc-rec-btn">' + (isRec ? 'Pulsa una tecla... (ESC)' : (kb.combo || 'Grabar atajo')) + '</button>' +
+                              '<label class="lpc-toggle"><input type="checkbox" class="lpc-en-chk"' + (kb.enabled ? ' checked' : '') + '><span>Activo</span></label>' +
+                              '<button type="button" class="lpc-del lpc-del-btn" title="Eliminar">✕</button>' +
+                            '</div>';
+                    }
+                    host.innerHTML =
+                        '<div class="lpc-head">' +
+                          '<div>' +
+                            '<div class="lpc-title">Atajos de teclado personalizados (Discord PC)</div>' +
+                            '<div class="lpc-sub">Funciona en vivo con teclado físico Bluetooth/USB y Pulsar para hablar táctil.</div>' +
+                          '</div>' +
+                          '<button type="button" class="lpc-btn" id="lpc-add-kb">+ Añadir un atajo de teclado</button>' +
+                        '</div>' +
+                        (rowsHtml || '<div class="lpc-sub" style="padding:8px 0;">Sin atajos todavía. Pulsa «Añadir un atajo de teclado».</div>') +
+                        '<div class="lpc-foot">' +
+                          '<label class="lpc-toggle"><input type="checkbox" id="lpc-touch-ptt"' + (touchPttEnabled ? ' checked' : '') + '><span>Botón flotante táctil de Pulsar para hablar (PTT)</span></label>' +
+                          '<span class="lpc-sub">Discord PC · Motor nativo activo</span>' +
+                        '</div>';
+
+                    const addBtn = host.querySelector("#lpc-add-kb");
+                    if (addBtn) {
+                        addBtn.onclick = () => {
+                            keybinds.push({ id: "kb_" + Date.now(), action: "TOGGLE_MUTE", combo: "", enabled: true });
+                            saveKeybinds(keybinds);
+                            renderKeybindsUI();
+                        };
+                    }
+                    const pttChk = host.querySelector("#lpc-touch-ptt");
+                    if (pttChk) {
+                        pttChk.onchange = () => {
+                            touchPttEnabled = Boolean(pttChk.checked);
+                            try { localStorage.setItem(PTT_UI_KEY, touchPttEnabled ? "1" : "0"); } catch (_) {}
+                            syncTouchPttButton();
+                        };
+                    }
+                    host.querySelectorAll(".lpc-row").forEach((row) => {
+                        const id = row.getAttribute("data-kbid");
+                        const sel = row.querySelector(".lpc-act-sel");
+                        const rec = row.querySelector(".lpc-rec-btn");
+                        const chk = row.querySelector(".lpc-en-chk");
+                        const del = row.querySelector(".lpc-del-btn");
+                        if (sel) sel.onchange = () => {
+                            keybinds = keybinds.map((k) => k.id === id ? Object.assign({}, k, { action: sel.value }) : k);
+                            saveKeybinds(keybinds);
+                        };
+                        if (rec) rec.onclick = () => {
+                            recordingKbId = (recordingKbId === id) ? null : id;
+                            renderKeybindsUI();
+                        };
+                        if (chk) chk.onchange = () => {
+                            keybinds = keybinds.map((k) => k.id === id ? Object.assign({}, k, { enabled: Boolean(chk.checked) }) : k);
+                            saveKeybinds(keybinds);
+                        };
+                        if (del) del.onclick = () => {
+                            keybinds = keybinds.filter((k) => k.id !== id);
+                            if (recordingKbId === id) recordingKbId = null;
+                            saveKeybinds(keybinds);
+                            renderKeybindsUI();
+                        };
+                    });
+                }
+
+                function buildGameActivityPanel() {
+                    ensurePcPanelCSS();
+                    const box = document.createElement("div");
+                    box.id = "lander-pc-rpc-panel";
+                    box.className = "lpc-card";
+                    let saved = { enabled: true, type: 0, name: "Valorant", details: "Competitivo", state: "En partida" };
+                    try {
+                        const raw = localStorage.getItem("lander_pc_rpc_ui_v1");
+                        if (raw) saved = Object.assign(saved, JSON.parse(raw));
+                    } catch (_) {}
+                    box.innerHTML =
+                        '<div class="lpc-head">' +
+                          '<div>' +
+                            '<div class="lpc-title">Actividad de juego · Rich Presence (PC)</div>' +
+                            '<div class="lpc-sub">Publica tu estado de juego/actividad real en tu perfil de Discord (Gateway OP:3).</div>' +
+                          '</div>' +
+                          '<button type="button" class="lpc-btn" id="lpc-rpc-apply">Aplicar estado</button>' +
+                        '</div>' +
+                        '<div class="lpc-grid2">' +
+                          '<select class="lpc-sel" id="lpc-rpc-type">' +
+                            '<option value="0"' + (saved.type == 0 ? ' selected' : '') + '>Jugando a</option>' +
+                            '<option value="1"' + (saved.type == 1 ? ' selected' : '') + '>Transmitiendo</option>' +
+                            '<option value="2"' + (saved.type == 2 ? ' selected' : '') + '>Escuchando</option>' +
+                            '<option value="3"' + (saved.type == 3 ? ' selected' : '') + '>Viendo</option>' +
+                            '<option value="5"' + (saved.type == 5 ? ' selected' : '') + '>Compitiendo en</option>' +
+                          '</select>' +
+                          '<input class="lpc-inp" id="lpc-rpc-name" placeholder="Nombre del juego / app" value="' + String(saved.name || "").replace(/"/g, "&quot;") + '" />' +
+                        '</div>' +
+                        '<div class="lpc-grid2">' +
+                          '<input class="lpc-inp" id="lpc-rpc-det" placeholder="Detalles (opcional)" value="' + String(saved.details || "").replace(/"/g, "&quot;") + '" />' +
+                          '<input class="lpc-inp" id="lpc-rpc-st" placeholder="Estado (opcional)" value="' + String(saved.state || "").replace(/"/g, "&quot;") + '" />' +
+                        '</div>' +
+                        '<div class="lpc-foot">' +
+                          '<label class="lpc-toggle"><input type="checkbox" id="lpc-rpc-en"' + (saved.enabled ? ' checked' : '') + '><span>Mostrar actividad en mi perfil</span></label>' +
+                          '<span class="lpc-sub" id="lpc-rpc-msg">Listo</span>' +
+                        '</div>';
+                    const apply = box.querySelector("#lpc-rpc-apply");
+                    if (apply) {
+                        apply.onclick = () => {
+                            const next = {
+                                enabled: Boolean(box.querySelector("#lpc-rpc-en").checked),
+                                type: Number(box.querySelector("#lpc-rpc-type").value) || 0,
+                                name: String(box.querySelector("#lpc-rpc-name").value || "Discord PC").trim(),
+                                details: String(box.querySelector("#lpc-rpc-det").value || "").trim(),
+                                state: String(box.querySelector("#lpc-rpc-st").value || "").trim()
+                            };
+                            try { localStorage.setItem("lander_pc_rpc_ui_v1", JSON.stringify(next)); } catch (_) {}
+                            if (typeof window.__landerUpdateRPC === "function") {
+                                window.__landerUpdateRPC(next.enabled ? {
+                                    name: next.name,
+                                    type: next.type,
+                                    details: next.details || undefined,
+                                    state: next.state || undefined
+                                } : null);
+                            }
+                            const msg = box.querySelector("#lpc-rpc-msg");
+                            if (msg) msg.textContent = next.enabled ? ("Activo: " + next.name) : "Actividad oculta";
+                        };
+                    }
+                    return box;
+                }
+
+                function patchDesktopSettingsUI() {
+                    try {
+                        const settingsRoot = document.querySelector("[class*='standardSidebarView_'], [class*='contentRegion_']");
+                        if (!settingsRoot) return;
+
+                        // 1) Strip "(limitado)" / "(limited)" web suffix on Push to Talk label
+                        const labels = settingsRoot.querySelectorAll("label, [class*='title_'], [class*='label_'], span, div");
+                        for (let i = 0; i < labels.length; i++) {
+                            const el = labels[i];
+                            if (!el || el.children.length > 0) continue;
+                            const t = el.textContent || "";
+                            if (t.length > 8 && t.length < 48 && /\((limitado|limited)\)/i.test(t) && /hablar|talk/i.test(t)) {
+                                el.textContent = t.replace(/\s*\((limitado|limited)\)\s*/i, "").trim();
+                            }
+                        }
+
+                        // 2) Replace "browser not supported / download desktop app" callouts with REAL working PC UI!
+                        const candidates = settingsRoot.querySelectorAll("[class*='card_'], [class*='notice_'], [class*='warning_'], [class*='info_'], [class*='emptyState_'], [role='note'], [role='status']");
+                        for (let i = 0; i < candidates.length; i++) {
+                            const el = candidates[i];
+                            if (!el || el.dataset.landerPcPatched === "1") continue;
+                            if (el.id === "lander-pc-keybinds-panel" || el.id === "lander-pc-rpc-panel") continue;
+                            const txt = (el.textContent || "").trim();
+                            if (!txt || txt.length > 420) continue;
+
+                            const isKeybindNag = /atajos de teclado personalizados no son compatibles|custom keybinds are not currently supported|atalhos de teclado personalizados não são compatíveis/i.test(txt);
+                            if (isKeybindNag) {
+                                el.dataset.landerPcPatched = "1";
+                                if (!document.getElementById("lander-pc-keybinds-panel")) {
+                                    const panel = document.createElement("div");
+                                    panel.id = "lander-pc-keybinds-panel";
+                                    panel.className = "lpc-card";
+                                    el.style.display = "none";
+                                    el.parentElement.insertBefore(panel, el.nextSibling);
+                                    renderKeybindsUI();
+                                } else {
+                                    el.style.display = "none";
+                                }
+                                continue;
+                            }
+
+                            const isGameNag = /(juegos registrados|registered games|actividad de juego|game activity|superposición|overlay).*(escritorio|desktop|navegador|browser)|(escritorio|desktop|navegador|browser).*(juegos registrados|registered games|actividad de juego|game activity)/i.test(txt);
+                            if (isGameNag) {
+                                el.dataset.landerPcPatched = "1";
+                                if (!document.getElementById("lander-pc-rpc-panel")) {
+                                    el.style.display = "none";
+                                    el.parentElement.insertBefore(buildGameActivityPanel(), el.nextSibling);
+                                } else {
+                                    el.style.display = "none";
+                                }
+                                continue;
+                            }
+                        }
+                    } catch (_) {}
+                }
+
+                // Run ONLY at 900ms intervals when Settings view is actually open (0% overhead in chat/VC!)
+                setInterval(() => {
+                    if (document.hidden) return;
+                    if (document.querySelector("[class*='standardSidebarView_']")) {
+                        patchDesktopSettingsUI();
+                    }
+                }, 900);
+            })();
 
             attachAppReadyDetector();
 

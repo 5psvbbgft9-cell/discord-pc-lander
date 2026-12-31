@@ -1917,6 +1917,26 @@ _needsFullDSP:function(){
   }catch(_){}
   return false;
 },
+_needsAnyProcessing:function(){
+  try{
+    if(window.__landerNativeVoiceEnabled===true)return true;
+    if(this._needsFullDSP())return true;
+    if(this.isMp3Playing||this.isMp3Playing2||this.isRecording)return true;
+    var xCfg=window.__landerVoiceX10Config||{};
+    if(xCfg.enabled&&(Number(xCfg.gain||1)>1.02||xCfg.overdrive))return true;
+    if(typeof window.__landerDiscordInputGain==='number'&&isFinite(window.__landerDiscordInputGain)&&Math.abs(window.__landerDiscordInputGain-1.0)>0.03)return true;
+    var p=P;if(!p)return false;
+    if(p.micMutedManual||p.selfMonitor||p.micReverb||p.loudMax||p.useOverMode||p.useSweetChain||p.useBlazin||p.micYetiClassic||p.preset1Active)return true;
+    if(Math.abs(Number(p.gain)||0)>0.25)return true;
+    if(p.outputRouting&&p.outputRouting!=='Stereo'&&p.outputRouting!=='Mono')return true;
+    if(Math.abs(Number(p.micPosX)||0)>0.1||Math.abs(Number(p.micInHeadPan)||0)>0.02)return true;
+    if(!p._widerBypass&&((Number(p.micWider)||0)>0||p._widerMono))return true;
+    if((p._panPresetId&&p._panPresetId!=='off')||(p._panRackJson&&p._panRackJson.indexOf('"on":true')>=0))return true;
+    if(Math.abs(Number(p.bassGain)||0)>0.15||Math.abs(Number(p.trebleGain)||0)>0.15||Math.abs(Number(p.eqBody)||0)>0.15||Math.abs(Number(p.eqMud)||0)>0.15||Math.abs(Number(p.eqPresence)||0)>0.15||Math.abs(Number(p.eqBite)||0)>0.15)return true;
+    if(p.eqProOn&&(Math.abs(Number(p.eqProSub)||0)>0.15||Math.abs(Number(p.eqProBody)||0)>0.15||Math.abs(Number(p.eqProMud)||0)>0.15||Math.abs(Number(p.eqProMid)||0)>0.15||Math.abs(Number(p.eqProPres)||0)>0.15||Math.abs(Number(p.eqProDeEss)||0)>0.15||Math.abs(Number(p.eqProAir)||0)>0.15||(p.eqProHP&&Math.abs(Number(p.eqProHP)-75)>2)))return true;
+  }catch(_){}
+  return false;
+},
 _createFastReverb:function(ctx){
   // v11.2 CLEAN STUDIO SCHROEDER/FREEVERB (0% SELF-CLIPPING AT 0 dB, SATURATES ONLY WHEN YOU PUSH dB/DRIVE!):
   // 4 prime damped comb lines/ch + 2 cascaded allpass diffusers + feedback-compensated sqrt(1 - fb^2) tap scaling.
@@ -2243,6 +2263,7 @@ build:function(stream,forceFull){
   var self=this;
   this._rawStream=stream;
   this._dspEngaged=true;
+  window.__landerHookDspEngaged=true;
   try{
     if(stream&&typeof stream.getAudioTracks==='function'){
       stream.getAudioTracks().forEach(function(t){if(t&&t.__landerVolMuted){t.__landerVolMuted=false;t.enabled=true;}});
@@ -3464,6 +3485,9 @@ document.addEventListener('mousemove',move);document.addEventListener('touchmove
 var currentVideoTrack=null;
 function patchSDP(sdp){
 if(!sdp)return sdp;
+var xCfgS=window.__landerVoiceX10Config||{};
+var wantHighSdp=Boolean(window.__landerNativeVoiceEnabled===true||(C&&C._dspEngaged)||(xCfgS.enabled&&(xCfgS.overdrive||Number(xCfgS.gain||1)>1.05)));
+if(!wantHighSdp)return sdp;
 var sbr=P.bitrate||384000;
 var lines=sdp.split(/\r?\n/);
 var opus=[];
@@ -3573,11 +3597,30 @@ window.__yex_nativeGUM=nativeGUM;
 navigator.mediaDevices.getUserMedia=function(constraints){
 if(constraints&&constraints.audio){
 var wantDSP=C._needsFullDSP();
+var needProc=wantDSP||C._needsAnyProcessing();
 var rCfg=window.__landerAudioRouteConfig||{};var wantNativeBT=Boolean(rCfg.bluetoothConnected===true&&rCfg.inputRoute!=='bluetoothHFP'&&rCfg.outputRoute!=='speaker'&&rCfg.outputRoute!=='receiver');var curIsNativeBT=Boolean(C._rawStream&&C._rawStream.__landerIsNativeMicStream);
-// v10.11 CRITICAL FIX: Reuse live processedStream in BOTH Zero-Worklet Pro Bus AND Full DSP modes!
-// Previously gating on `wantDSP` skipped reuse in Pro Bus, so every Discord mic-dropdown / input-slider /
-// VAD re-probe called C.build -> cleanupOldNodes() -> stopped the live WebRTC track & killed audio mid-VC!
-if(C._dspEngaged&&wantNativeBT===curIsNativeBT){
+// v12.35 SAFARI DIRECT PASSTHROUGH REUSE:
+// When no Hook DSP/Boost/MP3/Shakaz is active on non-BT speakerphone, reuse the live hardware track directly
+// (zero AudioContext, zero second-gUM CoreAudio silence, 100% identical to Mobile Safari!).
+if(!C._dspEngaged&&!needProc&&!wantNativeBT&&C._rawStream&&!C._rawStream.__landerIsNativeMicStream&&!C._rawStream.__landerDeadSilence){
+  var directLive=Boolean(C._rawStream.active&&C._rawStream.getAudioTracks&&C._rawStream.getAudioTracks().some(function(t){return t&&t.readyState==='live'&&!t.muted;}));
+  if(directLive){
+    try{
+      if(constraints&&constraints.audio&&typeof constraints.audio==='object'){
+        var dfwd={};
+        if(typeof constraints.audio.echoCancellation==='boolean')dfwd.echoCancellation=constraints.audio.echoCancellation;
+        if(typeof constraints.audio.noiseSuppression==='boolean')dfwd.noiseSuppression=constraints.audio.noiseSuppression;
+        if(typeof constraints.audio.autoGainControl==='boolean')dfwd.autoGainControl=constraints.audio.autoGainControl;
+        if(Object.keys(dfwd).length>0&&typeof window.__landerHotSwapWebKitConstraints==='function'){
+          window.__landerHotSwapWebKitConstraints(dfwd);
+        }
+      }
+    }catch(_){}
+    return Promise.resolve(C._rawStream);
+  }
+}
+// Reuse live processedStream in BOTH FastBus AND Full DSP modes when DSP is engaged (skip if flagged dead silence!)
+if(C._dspEngaged&&wantNativeBT===curIsNativeBT&&!(C._rawStream&&C._rawStream.__landerDeadSilence)){
   var rawLive=Boolean(C._rawStream&&(C._rawStream.__landerIsNativeMicStream||(C._rawStream.active&&C._rawStream.getAudioTracks&&C._rawStream.getAudioTracks().some(function(t){return t.readyState==='live';}))));
   var live=rawLive&&C.processedStream&&C.processedStream.active&&C.processedStream.getAudioTracks().some(function(t){return t.readyState==='live';})&&C.engineCtx&&C.engineCtx.state!=='closed';
   if(live){
@@ -3612,9 +3655,22 @@ if(C._dspEngaged&&wantNativeBT===curIsNativeBT){
   }
 }
 return nativeGUM(constraints).catch(function(){return nativeGUM({audio:true});}).then(function(raw){
-  // v10.9: Always route through ultra-lean 4-node Fast-Bus (ZERO AudioWorklets, <1 MB RAM)
-  // so 0%-200% Input Volume slider & Voice x10b gain/overdrive are 100% progressive and instant
-  // in BOTH Discord Mic Test and live Voice Channels without mid-call replaceTrack races!
+  // v12.35 TRUE SAFARI DIRECT HARDWARE PASSTHROUGH:
+  // When no Hook DSP / Boost / EQ / Reverb / MP3 / Shakaz / BT A2DP Split is active, return the
+  // raw hardware WebKit VoiceProcessingIO stream DIRECTLY to Discord — ZERO AudioContext detour,
+  // ZERO destVadGuard WaveShaper, ZERO CoreAudio conflict! Hook engages seamlessly on-demand the
+  // instant the user touches any Hook slider, EQ, MP3, Reverb, or Shakaz UDP toggle!
+  if(raw&&!raw.__landerIsNativeMicStream&&!wantDSP&&!C._needsAnyProcessing()){
+    C._rawStream=raw;
+    C._dspEngaged=false;
+    C._isFastBus=false;
+    window.__landerHookDspEngaged=false;
+    C.processedStream=raw;
+    C._outTrack=(raw.getAudioTracks&&raw.getAudioTracks()[0])||null;
+    P.micMuted=false;C._lastMuteState=false;
+    if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(raw,true);}catch(_){}}
+    return raw;
+  }
   return C.build(raw,wantDSP).then(function(proc){
     C.processedStream=proc;if(typeof window.__landerSyncNativeMicUnity==='function'){try{window.__landerSyncNativeMicUnity();}catch(_){}}
     if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(proc,false);}catch(_){}}
@@ -3622,6 +3678,7 @@ return nativeGUM(constraints).catch(function(){return nativeGUM({audio:true});})
   }).catch(function(e){
     yexErr('build',e);
     C._dspEngaged=false;
+    window.__landerHookDspEngaged=false;
     if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(raw,true);}catch(_){}}
     return raw;
   });
@@ -4022,7 +4079,8 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       var txDb=-80.0;
       var txPeak=0.0;
       try{
-        if(typeof C==="object"&&C&&C.micLevelAnalyser){
+        var isMuted=(Boolean(window.__landerVoiceSelfMute)||Boolean(window.__landerDiscordSelfMuted)||Boolean(window.__yexSelfMuted)||(Boolean(window.__landerHookMicHardMuted)&&!window.__landerHookMp3Playing));
+        if(typeof C==="object"&&C&&C._dspEngaged&&C.micLevelAnalyser){
           var a=C.micLevelAnalyser;
           if(!C._bridgeMeterBuf||C._bridgeMeterBuf.length!==a.fftSize){
             C._bridgeMeterBuf=new Float32Array(a.fftSize);
@@ -4034,9 +4092,6 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
             var v=Math.abs(d[i]);
             if(v>m)m=v;
           }
-          // v12.22: C.micLevelAnalyser (master.probe) is ALREADY post-fVol — never double-multiply by volScale!
-          // Also expire stale peakF32 (>600ms) and clear on mute so the pill NEVER freezes at a stuck +dB!
-          var isMuted=(Boolean(window.__landerVoiceSelfMute)||(Boolean(window.__landerHookMicHardMuted)&&!window.__landerHookMp3Playing));
           var sh=window.__landerShakazTapStats;
           var shFresh=Boolean(sh&&sh.loaded&&sh.peakAt&&(Date.now()-sh.peakAt)<600);
           if(isMuted){
@@ -4049,6 +4104,13 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           }
           txPeak=Math.round(m*1000)/1000;
           txDb=m>0.00001?Math.max(-80,Math.min(30,20*Math.log10(m))):-80.0;
+        }else{
+          // v12.35 Safari Direct Passthrough live meter (fed passively from RTCPeerConnection.getStats() — zero AudioContext!)
+          var dm=window.__landerDirectMicStats;
+          var dmFresh=Boolean(dm&&dm.peakAt&&(Date.now()-dm.peakAt)<1500);
+          var dmVal=(!isMuted&&dmFresh&&isFinite(dm.peakF32))?Math.max(0,dm.peakF32):0;
+          txPeak=Math.round(dmVal*1000)/1000;
+          txDb=dmVal>0.00001?Math.max(-80,Math.min(0,20*Math.log10(dmVal))):-80.0;
         }
       }catch(_){}
       return {txDb:Math.round(txDb*10)/10,txPeak:txPeak};
@@ -4073,7 +4135,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
             }
           }
           if(typeof C==="object"&&C){
-            var xBoostOn=Boolean(cfg.enabled&&(Number(cfg.gain||1.0)>1.02||cfg.overdrive));
+            var xBoostOn=Boolean(cfg.nativeUdpEnabled===true||window.__landerNativeVoiceEnabled===true||(cfg.enabled&&(Number(cfg.gain||1.0)>1.02||cfg.overdrive)));
             if(xBoostOn&&!C._dspEngaged&&C._rawStream){
               C._engageFastBusFromRaw();
             }else if(C._isFastBus){

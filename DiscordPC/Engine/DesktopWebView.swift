@@ -2680,6 +2680,8 @@ struct DesktopWebView: UIViewRepresentable {
                 onOpenControls()
             case "toggleZoomPill":
                 onToggleZoomPill()
+            case "toggleHook":
+                DiscordPreferences.shared.hookVisible.toggle()
 
             case "haptic":
                 let style = (body["style"] as? String) ?? "light"
