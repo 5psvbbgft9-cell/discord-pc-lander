@@ -443,12 +443,12 @@ final class LanderOTAUpdater: ObservableObject {
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_500_000_000)
             guard let self, self.autoCheckEnabled, !self.isChecking else { return }
-            _ = try? await self.checkAndApplyUpdate(forceRedownload: false, silent: true)
+            _ = try? await self.checkAndApplyOTA(silent: true, forceRedownload: false)
         }
     }
 
     @discardableResult
-    func checkAndApplyUpdate(forceRedownload: Bool = false, silent: Bool = false) async throws -> String {
+    func checkAndApplyOTA(silent: Bool = false, forceRedownload: Bool = false) async throws -> String {
         if isChecking {
             return "Verificación OTA en curso..."
         }
