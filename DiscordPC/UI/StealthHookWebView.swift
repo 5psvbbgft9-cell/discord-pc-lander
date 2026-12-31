@@ -642,6 +642,183 @@ struct StealthHookWebView: UIViewRepresentable {
                         .lander-legacy-hidden {
                             display: none !important;
                         }
+                        #mp3SeekWrap, #mp3SeekWrap2 {
+                            display: none !important;
+                        }
+                        /* v12.30 Spotify-style MP3 Player Card (100% OTA-proof!) */
+                        #lander-spotify-mp3 {
+                            display: none;
+                            margin: 0 8px 6px 8px;
+                            padding: 9px 11px 8px 11px;
+                            border-radius: 12px;
+                            background: linear-gradient(180deg, rgba(20, 22, 28, 0.98), rgba(12, 14, 19, 0.98));
+                            border: 1px solid rgba(255, 255, 255, 0.10);
+                            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+                            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+                            color: #f8fafc;
+                            box-sizing: border-box;
+                            flex-shrink: 0;
+                            user-select: none;
+                            -webkit-user-select: none;
+                            touch-action: pan-y;
+                        }
+                        #lander-spotify-mp3.visible {
+                            display: block;
+                        }
+                        #lander-spotify-mp3.playing {
+                            border-color: rgba(29, 185, 84, 0.42);
+                            box-shadow: 0 6px 20px rgba(29, 185, 84, 0.14);
+                        }
+                        #yex-root.ym-min #lander-spotify-mp3 {
+                            display: none !important;
+                        }
+                        #lander-spotify-mp3 .lsp-hdr {
+                            display: flex;
+                            align-items: center;
+                            justify-content: space-between;
+                            gap: 8px;
+                            margin-bottom: 7px;
+                        }
+                        #lander-spotify-mp3 .lsp-title-wrap {
+                            display: flex;
+                            align-items: center;
+                            gap: 7px;
+                            min-width: 0;
+                            flex: 1;
+                        }
+                        #lander-spotify-mp3 .lsp-dot {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 50%;
+                            flex-shrink: 0;
+                            background: #64748b;
+                        }
+                        #lander-spotify-mp3.playing .lsp-dot {
+                            background: #1DB954;
+                            box-shadow: 0 0 8px rgba(29, 185, 84, 0.85);
+                        }
+                        #lander-spotify-mp3 .lsp-title {
+                            font-size: 11px;
+                            font-weight: 700;
+                            color: #f1f5f9;
+                            white-space: nowrap;
+                            overflow: hidden;
+                            text-overflow: ellipsis;
+                            letter-spacing: -0.1px;
+                        }
+                        #lander-spotify-mp3 .lsp-slots {
+                            display: none;
+                            align-items: center;
+                            gap: 3px;
+                            flex-shrink: 0;
+                        }
+                        #lander-spotify-mp3 .lsp-slots.both {
+                            display: inline-flex;
+                        }
+                        #lander-spotify-mp3 .lsp-slot-btn {
+                            cursor: pointer;
+                            border: 1px solid rgba(255, 255, 255, 0.14);
+                            background: rgba(255, 255, 255, 0.06);
+                            color: #94a3b8;
+                            border-radius: 6px;
+                            padding: 2px 6px;
+                            font-size: 9px;
+                            font-weight: 800;
+                        }
+                        #lander-spotify-mp3 .lsp-slot-btn.active {
+                            background: rgba(29, 185, 84, 0.22);
+                            border-color: rgba(29, 185, 84, 0.65);
+                            color: #86efac;
+                        }
+                        #lander-spotify-mp3 .lsp-bar-wrap {
+                            position: relative;
+                            display: flex;
+                            align-items: center;
+                            height: 20px;
+                            margin: 0 0 3px 0;
+                            touch-action: none;
+                        }
+                        #lander-spotify-mp3 .lsp-range {
+                            -webkit-appearance: none;
+                            appearance: none;
+                            width: 100%;
+                            height: 5px;
+                            border-radius: 999px;
+                            outline: none;
+                            cursor: pointer;
+                            background: #3a3d46;
+                            margin: 0;
+                            touch-action: none;
+                        }
+                        #lander-spotify-mp3 .lsp-range::-webkit-slider-thumb {
+                            -webkit-appearance: none;
+                            appearance: none;
+                            width: 13px;
+                            height: 13px;
+                            border-radius: 50%;
+                            background: #ffffff;
+                            border: none;
+                            box-shadow: 0 1px 6px rgba(0, 0, 0, 0.65);
+                            cursor: pointer;
+                        }
+                        #lander-spotify-mp3 .lsp-times {
+                            display: flex;
+                            align-items: center;
+                            justify-content: space-between;
+                            font-size: 9.5px;
+                            font-weight: 700;
+                            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                            font-variant-numeric: tabular-nums;
+                            color: #94a3b8;
+                            margin-bottom: 6px;
+                        }
+                        #lander-spotify-mp3 .lsp-times .cur {
+                            color: #e2e8f0;
+                        }
+                        #lander-spotify-mp3 .lsp-ctrls {
+                            display: flex;
+                            align-items: center;
+                            justify-content: center;
+                            gap: 14px;
+                        }
+                        #lander-spotify-mp3 .lsp-skip {
+                            cursor: pointer;
+                            border: 1px solid rgba(255, 255, 255, 0.12);
+                            background: rgba(255, 255, 255, 0.06);
+                            color: #cbd5e1;
+                            border-radius: 999px;
+                            padding: 4px 10px;
+                            font-size: 10px;
+                            font-weight: 800;
+                            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                        }
+                        #lander-spotify-mp3 .lsp-skip:active {
+                            background: rgba(255, 255, 255, 0.16);
+                            transform: scale(0.96);
+                        }
+                        #lander-spotify-mp3 .lsp-play {
+                            cursor: pointer;
+                            width: 30px;
+                            height: 30px;
+                            border-radius: 50%;
+                            border: none;
+                            background: #ffffff;
+                            color: #0b0e14;
+                            display: inline-flex;
+                            align-items: center;
+                            justify-content: center;
+                            font-size: 12px;
+                            font-weight: 900;
+                            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+                            padding: 0;
+                        }
+                        #lander-spotify-mp3.playing .lsp-play {
+                            background: #1DB954;
+                            color: #05130a;
+                        }
+                        #lander-spotify-mp3 .lsp-play:active {
+                            transform: scale(0.93);
+                        }
                     `;
                     (document.head || document.documentElement).appendChild(st);
                 }
@@ -728,6 +905,223 @@ struct StealthHookWebView: UIViewRepresentable {
                     } catch (_) {}
                 }
 
+                // v12.30 Spotify-style MP3 Player State & Helpers (100% OTA-proof!)
+                const spState = {
+                    activeSlot: 1,
+                    dragging: false,
+                    dragSec: 0,
+                    seekLockUntil: 0,
+                    lastTickAt: 0,
+                    s1: { loaded: false, name: "", pos: 0, dur: 0, playing: false },
+                    s2: { loaded: false, name: "", pos: 0, dur: 0, playing: false }
+                };
+
+                function fmtTimeSpotify(sec) {
+                    if (!isFinite(sec) || sec < 0) sec = 0;
+                    const s = Math.floor(sec);
+                    const hrs = Math.floor(s / 3600);
+                    const mins = Math.floor((s % 3600) / 60);
+                    const rem = s % 60;
+                    const pad = (n) => (n < 10 ? "0" + n : "" + n);
+                    return hrs > 0 ? (hrs + ":" + pad(mins) + ":" + pad(rem)) : (mins + ":" + pad(rem));
+                }
+
+                function postStealthBridge(payload) {
+                    try {
+                        const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.stealthHookBridge;
+                        if (h) h.postMessage(payload);
+                    } catch (_) {}
+                }
+
+                function getActiveTrack() {
+                    const cur = spState.activeSlot === 2 ? spState.s2 : spState.s1;
+                    if (cur.loaded) return { slot: spState.activeSlot, tr: cur };
+                    if (spState.s1.loaded) { spState.activeSlot = 1; return { slot: 1, tr: spState.s1 }; }
+                    if (spState.s2.loaded) { spState.activeSlot = 2; return { slot: 2, tr: spState.s2 }; }
+                    return { slot: 1, tr: spState.s1 };
+                }
+
+                function renderSpotifyCard() {
+                    const card = document.getElementById("lander-spotify-mp3");
+                    if (!card) return;
+                    const anyLoaded = Boolean(spState.s1.loaded || spState.s2.loaded);
+                    card.classList.toggle("visible", anyLoaded);
+                    if (!anyLoaded) return;
+
+                    const active = getActiveTrack();
+                    const tr = active.tr;
+                    card.classList.toggle("playing", Boolean(tr.playing));
+
+                    const titleEl = document.getElementById("lsp-title");
+                    const slotsEl = document.getElementById("lsp-slots");
+                    const b1 = document.getElementById("lsp-slot-1");
+                    const b2 = document.getElementById("lsp-slot-2");
+                    const rng = document.getElementById("lsp-range");
+                    const curEl = document.getElementById("lsp-cur");
+                    const durEl = document.getElementById("lsp-dur");
+                    const playEl = document.getElementById("lsp-play");
+
+                    if (titleEl) titleEl.textContent = tr.name || ("Pista " + active.slot);
+                    if (slotsEl) slotsEl.classList.toggle("both", Boolean(spState.s1.loaded && spState.s2.loaded));
+                    if (b1) b1.classList.toggle("active", active.slot === 1);
+                    if (b2) b2.classList.toggle("active", active.slot === 2);
+
+                    const dur = (isFinite(tr.dur) && tr.dur > 0) ? tr.dur : 0;
+                    const dispPos = spState.dragging ? spState.dragSec : Math.max(0, dur > 0 ? Math.min(dur, tr.pos) : tr.pos);
+                    const pct = dur > 0.1 ? Math.max(0, Math.min(100, (dispPos / dur) * 100)) : 0;
+
+                    if (rng) {
+                        rng.max = String(dur > 0.1 ? dur.toFixed(2) : 100);
+                        if (!spState.dragging) {
+                            rng.value = String(dur > 0.1 ? dispPos.toFixed(2) : 0);
+                        }
+                        rng.style.background = "linear-gradient(90deg, #1DB954 " + pct.toFixed(1) + "%, #3a3d46 " + pct.toFixed(1) + "%)";
+                    }
+                    if (curEl) curEl.textContent = fmtTimeSpotify(dispPos);
+                    if (durEl) durEl.textContent = dur > 0.1 ? fmtTimeSpotify(dur) : "--:--";
+                    if (playEl) {
+                        playEl.textContent = tr.playing ? "■" : "▶";
+                        playEl.setAttribute("aria-label", tr.playing ? "Detener" : "Reproducir");
+                    }
+                }
+
+                function commitSpotifySeek(targetSec) {
+                    const active = getActiveTrack();
+                    const tr = active.tr;
+                    if (!tr.loaded) return;
+                    const dur = (isFinite(tr.dur) && tr.dur > 0.1) ? tr.dur : 0;
+                    const clamped = Math.max(0, dur > 0.2 ? Math.min(dur - 0.15, targetSec) : targetSec);
+                    tr.pos = clamped;
+                    spState.dragSec = clamped;
+                    spState.seekLockUntil = Date.now() + 1350;
+                    spState.lastTickAt = Date.now();
+                    renderSpotifyCard();
+                    postStealthBridge({ action: "seekMp3", slot: active.slot, seconds: clamped });
+                }
+
+                function mountSpotifyCard(root, meterBox) {
+                    if (!root || !meterBox) return;
+                    let card = document.getElementById("lander-spotify-mp3");
+                    if (!card) {
+                        card = document.createElement("div");
+                        card.id = "lander-spotify-mp3";
+                        card.innerHTML = `
+                            <div class="lsp-hdr">
+                                <div class="lsp-title-wrap">
+                                    <span class="lsp-dot"></span>
+                                    <span class="lsp-title" id="lsp-title">Sin audio</span>
+                                </div>
+                                <div class="lsp-slots" id="lsp-slots">
+                                    <button type="button" class="lsp-slot-btn active" id="lsp-slot-1">MP3 1</button>
+                                    <button type="button" class="lsp-slot-btn" id="lsp-slot-2">MP3 2</button>
+                                </div>
+                            </div>
+                            <div class="lsp-bar-wrap" id="lsp-bar-wrap">
+                                <input type="range" class="lsp-range" id="lsp-range" min="0" max="100" step="0.1" value="0" />
+                            </div>
+                            <div class="lsp-times">
+                                <span class="cur" id="lsp-cur">0:00</span>
+                                <span id="lsp-dur">0:00</span>
+                            </div>
+                            <div class="lsp-ctrls">
+                                <button type="button" class="lsp-skip" id="lsp-back">-10s</button>
+                                <button type="button" class="lsp-play" id="lsp-play" aria-label="Reproducir">▶</button>
+                                <button type="button" class="lsp-skip" id="lsp-fwd">+10s</button>
+                            </div>
+                        `;
+                        const stopDragProp = (ev) => { ev.stopPropagation(); };
+                        card.addEventListener("pointerdown", stopDragProp);
+                        card.addEventListener("touchstart", stopDragProp, { passive: true });
+                        card.addEventListener("mousedown", stopDragProp);
+
+                        const rng = card.querySelector("#lsp-range");
+                        if (rng) {
+                            const startDrag = (ev) => {
+                                ev.stopPropagation();
+                                spState.dragging = true;
+                                spState.dragSec = parseFloat(rng.value) || 0;
+                                renderSpotifyCard();
+                            };
+                            const moveDrag = (ev) => {
+                                ev.stopPropagation();
+                                spState.dragging = true;
+                                spState.dragSec = parseFloat(rng.value) || 0;
+                                renderSpotifyCard();
+                            };
+                            const endDrag = (ev) => {
+                                ev.stopPropagation();
+                                if (!spState.dragging) return;
+                                const v = parseFloat(rng.value) || 0;
+                                spState.dragging = false;
+                                commitSpotifySeek(v);
+                            };
+                            rng.addEventListener("pointerdown", startDrag);
+                            rng.addEventListener("touchstart", startDrag, { passive: true });
+                            rng.addEventListener("input", moveDrag);
+                            rng.addEventListener("change", endDrag);
+                            rng.addEventListener("pointerup", endDrag);
+                            rng.addEventListener("touchend", endDrag);
+                        }
+
+                        const backBtn = card.querySelector("#lsp-back");
+                        if (backBtn) {
+                            backBtn.addEventListener("click", (ev) => {
+                                ev.stopPropagation();
+                                const active = getActiveTrack();
+                                commitSpotifySeek((active.tr.pos || 0) - 10.0);
+                            });
+                        }
+                        const fwdBtn = card.querySelector("#lsp-fwd");
+                        if (fwdBtn) {
+                            fwdBtn.addEventListener("click", (ev) => {
+                                ev.stopPropagation();
+                                const active = getActiveTrack();
+                                commitSpotifySeek((active.tr.pos || 0) + 10.0);
+                            });
+                        }
+                        const playBtn = card.querySelector("#lsp-play");
+                        if (playBtn) {
+                            playBtn.addEventListener("click", (ev) => {
+                                ev.stopPropagation();
+                                const active = getActiveTrack();
+                                if (!active.tr.loaded) return;
+                                const act = active.slot === 2
+                                    ? (active.tr.playing ? "stopMp32" : "playMp32")
+                                    : (active.tr.playing ? "stopMp3" : "playMp3");
+                                active.tr.playing = !active.tr.playing;
+                                spState.lastTickAt = Date.now();
+                                renderSpotifyCard();
+                                postStealthBridge({ action: act });
+                            });
+                        }
+                        const slot1Btn = card.querySelector("#lsp-slot-1");
+                        const slot2Btn = card.querySelector("#lsp-slot-2");
+                        if (slot1Btn) slot1Btn.addEventListener("click", (ev) => { ev.stopPropagation(); spState.activeSlot = 1; renderSpotifyCard(); });
+                        if (slot2Btn) slot2Btn.addEventListener("click", (ev) => { ev.stopPropagation(); spState.activeSlot = 2; renderSpotifyCard(); });
+                    }
+                    if (meterBox.parentNode && card.previousElementSibling !== meterBox) {
+                        meterBox.parentNode.insertBefore(card, meterBox.nextSibling);
+                    }
+                    renderSpotifyCard();
+                }
+
+                // Smooth 250ms Spotify elapsed timer interpolation while playing (zero work when paused/hidden!)
+                if (!window.__landerSpotifyClockIv) {
+                    window.__landerSpotifyClockIv = setInterval(() => {
+                        if (document.hidden || spState.dragging) return;
+                        const active = getActiveTrack();
+                        if (!active.tr.loaded || !active.tr.playing) return;
+                        const now = Date.now();
+                        const dt = spState.lastTickAt > 0 ? Math.min(0.6, Math.max(0.05, (now - spState.lastTickAt) / 1000.0)) : 0.25;
+                        spState.lastTickAt = now;
+                        active.tr.pos = (active.tr.pos || 0) + dt;
+                        if (active.tr.dur > 0.1 && active.tr.pos > active.tr.dur) {
+                            active.tr.pos = active.tr.pos % active.tr.dur;
+                        }
+                        renderSpotifyCard();
+                    }, 250);
+                }
+
                 function mountRealMeter() {
                     injectMeterCSS();
                     const root = document.getElementById("yex-root");
@@ -736,6 +1130,7 @@ struct StealthHookWebView: UIViewRepresentable {
                     let box = document.getElementById("lander-real-meter");
                     if (box) {
                         placeMeterAfterHeader(root, box);
+                        mountSpotifyCard(root, box);
                         ensureMinClearOfTopPills(root);
                         return;
                     }
@@ -768,6 +1163,7 @@ struct StealthHookWebView: UIViewRepresentable {
 
                     // Always place BELOW .ym-hdr ("by lander" + minimize/close buttons), NEVER above .ym-pill!
                     placeMeterAfterHeader(root, box);
+                    mountSpotifyCard(root, box);
                     ensureMinClearOfTopPills(root);
 
                     const rstBtn = document.getElementById("lrm-rst");
@@ -829,8 +1225,51 @@ struct StealthHookWebView: UIViewRepresentable {
                     return -60.0;
                 }
 
-                window.__landerUpdateRealMeterV123 = function (nativeJson, nativeReady, nativeActive, hookMeterJson, nativeDiag) {
+                function updateSpotifySnap(mp3SnapJson, hookMeterJson) {
                     mountRealMeter();
+                    try {
+                        let mSnap = {};
+                        try { mSnap = JSON.parse(mp3SnapJson || "{}"); } catch (_) {}
+                        let hPeek = {};
+                        try { hPeek = JSON.parse(hookMeterJson || "{}"); } catch (_) {}
+                        const lockActive = Date.now() < spState.seekLockUntil;
+                        const applySlot = (key, slotNum, hPlayKey, hPosKey, hDurKey) => {
+                            const src = mSnap && mSnap[key];
+                            const dst = spState[key];
+                            if (src && typeof src === "object") {
+                                const wasLoaded = dst.loaded;
+                                dst.loaded = Boolean(src.loaded);
+                                if (src.name) dst.name = String(src.name);
+                                if (typeof src.dur === "number" && src.dur > 0) dst.dur = src.dur;
+                                const hPlaying = typeof hPeek[hPlayKey] === "boolean" ? hPeek[hPlayKey] : null;
+                                const nextPlay = (hPlaying !== null) ? Boolean(hPlaying || src.playing) : Boolean(src.playing);
+                                dst.playing = nextPlay;
+                                if (!spState.dragging && !lockActive) {
+                                    const nativePos = (typeof src.pos === "number" && isFinite(src.pos)) ? src.pos : 0;
+                                    const hookPos = (typeof hPeek[hPosKey] === "number" && isFinite(hPeek[hPosKey]) && hPeek[hPosKey] > 0) ? hPeek[hPosKey] : null;
+                                    dst.pos = (hookPos !== null && !src.playing) ? hookPos : nativePos;
+                                }
+                                if (typeof hPeek[hDurKey] === "number" && hPeek[hDurKey] > 0 && dst.dur <= 0) {
+                                    dst.dur = hPeek[hDurKey];
+                                }
+                                if (!wasLoaded && dst.loaded) {
+                                    spState.activeSlot = slotNum;
+                                }
+                                if (dst.playing && spState.activeSlot !== slotNum && !(spState[slotNum === 1 ? "s2" : "s1"].playing)) {
+                                    spState.activeSlot = slotNum;
+                                }
+                            }
+                        };
+                        applySlot("s1", 1, "isMp3Playing", "mp3Pos", "mp3Dur");
+                        applySlot("s2", 2, "isMp3Playing2", "mp3Pos2", "mp3Dur2");
+                        spState.lastTickAt = Date.now();
+                        renderSpotifyCard();
+                    } catch (_) {}
+                }
+                window.__landerUpdateSpotifySnapV1230 = updateSpotifySnap;
+
+                window.__landerUpdateRealMeterV123 = function (nativeJson, nativeReady, nativeActive, hookMeterJson, nativeDiag, mp3SnapJson) {
+                    updateSpotifySnap(mp3SnapJson, hookMeterJson);
                     const pill = document.getElementById("lrm-pill");
                     const stEl = document.getElementById("lrm-status");
                     const daveEl = document.getElementById("lrm-dave");
@@ -977,13 +1416,15 @@ struct StealthHookWebView: UIViewRepresentable {
         private func notifyStealthTrackPicked(_ info: DiscordNativeAudioStreamer.PickedTrackInfo) {
             guard let hookWV = hookWebView else { return }
             let sizeMB = Double(info.fileSizeBytes) / (1024.0 * 1024.0)
+            let snap = DiscordNativeAudioStreamer.shared.playerSnapshotJSON()
             hookWV.callAsyncJavaScript(
-                "if(window.__landerOnNativeAudioPicked)window.__landerOnNativeAudioPicked(slot,name,sizeMB,dur);",
+                "if(window.__landerOnNativeAudioPicked)window.__landerOnNativeAudioPicked(slot,name,sizeMB,dur);if(window.__landerUpdateSpotifySnapV1230)window.__landerUpdateSpotifySnapV1230(snap,'{}');",
                 arguments: [
                     "slot": info.slot,
                     "name": info.fileName,
                     "sizeMB": sizeMB,
-                    "dur": info.durationSeconds
+                    "dur": info.durationSeconds,
+                    "snap": snap
                 ],
                 in: nil,
                 in: .page,
@@ -998,8 +1439,9 @@ struct StealthHookWebView: UIViewRepresentable {
                 var lastPayload = ""
                 var lastRealKey = ""
                 while !Task.isCancelled {
-                    // v12.28 4GB RAM Turbo: 650ms active / 1400ms minimized, and skip JS bridge entirely when idle outside VC!
-                    let sleepNs: UInt64 = (self?.isHookMinimized == true) ? 1_400_000_000 : 650_000_000
+                    // v12.30: 420ms while MP3 playing for responsive Spotify sync, 650ms active, 1400ms minimized!
+                    let mp3PlayingNow = DiscordNativeAudioStreamer.shared.isAnySlotPlaying()
+                    let sleepNs: UInt64 = (self?.isHookMinimized == true) ? 1_400_000_000 : (mp3PlayingNow ? 420_000_000 : 650_000_000)
                     try? await Task.sleep(nanoseconds: sleepNs)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
                     let nativeActive = DiscordNativeVoiceEngine.shared.isActive
@@ -1024,6 +1466,7 @@ struct StealthHookWebView: UIViewRepresentable {
                     let nativeErr = DiscordNativeVoiceEngine.shared.liveLastError
                     let nativeStage = DiscordNativeVoiceEngine.shared.liveStage
                     let nativeDiag = !nativeErr.isEmpty ? nativeErr : (nativeActive && !nativeReady ? nativeStage : "")
+                    let mp3Snap = DiscordNativeAudioStreamer.shared.playerSnapshotJSON()
                     let probeExpr = "(()=>{var s=(window.__landerHookBridge&&window.__landerHookBridge.getMeter)?window.__landerHookBridge.getMeter():null;var fb=(window.__landerNativeVoiceStats&&window.__landerNativeVoiceStats.fallbackReason)||'';if(!s)return JSON.stringify({nativeFallback:fb});if(!fb)return s;try{var o=JSON.parse(s);o.nativeFallback=fb;return JSON.stringify(o);}catch(_){return s;}})()"
                     self.controller.evaluateHookJS(probeExpr) { [weak self] raw in
                         guard let self else { return }
@@ -1032,17 +1475,18 @@ struct StealthHookWebView: UIViewRepresentable {
                               let currentHookWV = self.hookWebView,
                               !currentHookWV.isHidden else { return }
                         let jsonStr = (raw as? String) ?? "{}"
-                        let realKey = "\(nativeReady)|\(nativeActive)|\(nativeDiag)|\(nativeStats)|\(jsonStr)"
+                        let realKey = "\(nativeReady)|\(nativeActive)|\(nativeDiag)|\(nativeStats)|\(mp3Snap)|\(jsonStr)"
                         if realKey != lastRealKey {
                             lastRealKey = realKey
                             currentHookWV.callAsyncJavaScript(
-                                "if(window.__landerUpdateRealMeterV123)window.__landerUpdateRealMeterV123(nJson,nReady,nAct,hJson,nDiag);",
+                                "if(window.__landerUpdateRealMeterV123)window.__landerUpdateRealMeterV123(nJson,nReady,nAct,hJson,nDiag,mSnap);",
                                 arguments: [
                                     "nJson": nativeStats,
                                     "nReady": nativeReady,
                                     "nAct": nativeActive,
                                     "hJson": jsonStr,
-                                    "nDiag": nativeDiag
+                                    "nDiag": nativeDiag,
+                                    "mSnap": mp3Snap
                                 ],
                                 in: nil,
                                 in: .page,
@@ -1109,6 +1553,10 @@ struct StealthHookWebView: UIViewRepresentable {
                     DiscordNativeAudioStreamer.shared.stopStreaming(slot: 1)
                 } else if action == "stopMp32" {
                     DiscordNativeAudioStreamer.shared.stopStreaming(slot: 2)
+                } else if action == "seekMp3" {
+                    let slot = (payload["slot"] as? NSNumber)?.intValue ?? 1
+                    let sec = (payload["seconds"] as? NSNumber)?.doubleValue ?? 0.0
+                    DiscordNativeAudioStreamer.shared.seekSession(slot: slot, toSeconds: sec, armPending: true)
                 }
                 let ackKey = (action == "mp3Chunk") ? (payload["ackKey"] as? String) : nil
                 let jsonStr: String? = autoreleasepool {

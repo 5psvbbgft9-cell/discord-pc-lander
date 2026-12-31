@@ -970,8 +970,12 @@ enum DesktopIdentityScripts {
                     const localMutes = (ctxDef && ctxDef.localMutes && typeof ctxDef.localMutes === "object") ? ctxDef.localMutes : null;
                     const localVolumes = (ctxDef && ctxDef.localVolumes && typeof ctxDef.localVolumes === "object") ? ctxDef.localVolumes : null;
                     const modeOpts = (ctxDef && ctxDef.modeOptions && typeof ctxDef.modeOptions === "object") ? ctxDef.modeOptions : (state.modeOptions || null);
-                    const vadAuto = (modeOpts && typeof modeOpts.autoThreshold === "boolean") ? modeOpts.autoThreshold : null;
-                    const vadThresholdDb = (modeOpts && typeof modeOpts.threshold === "number" && Number.isFinite(modeOpts.threshold)) ? modeOpts.threshold : null;
+                    const rawVadAuto = (modeOpts && typeof modeOpts.autoThreshold === "boolean")
+                        ? modeOpts.autoThreshold
+                        : ((modeOpts && typeof modeOpts.vadAutoThreshold === "boolean") ? modeOpts.vadAutoThreshold : null);
+                    const rawVadThresh = (modeOpts && typeof modeOpts.threshold === "number" && Number.isFinite(modeOpts.threshold))
+                        ? modeOpts.threshold
+                        : ((modeOpts && typeof modeOpts.vadThreshold === "number" && Number.isFinite(modeOpts.vadThreshold)) ? modeOpts.vadThreshold : null);
                     const rawNS = (ctxDef && typeof ctxDef.noiseSuppression === "boolean") ? ctxDef.noiseSuppression
                         : (typeof state.noiseSuppression === "boolean" ? state.noiseSuppression : null);
                     const rawNC = (ctxDef && typeof ctxDef.noiseCancellation === "boolean") ? ctxDef.noiseCancellation
@@ -983,6 +987,12 @@ enum DesktopIdentityScripts {
                     const rawProf = (ctxDef && typeof ctxDef.activeInputProfile === "string") ? ctxDef.activeInputProfile
                         : (typeof state.activeInputProfile === "string" ? state.activeInputProfile : null);
                     const inputProfile = rawProf ? rawProf.toLowerCase() : null;
+                    // v12.30: Discord 2026 Custom profile can leave autoThreshold=true in persisted store while
+                    // the visible "Sensibilidad de entrada" slider is manually set (e.g. parked at 0 dB)!
+                    const vadThresholdDb = rawVadThresh;
+                    const vadAuto = (inputProfile && inputProfile.includes("custom") && vadThresholdDb !== null && vadThresholdDb >= -0.5)
+                        ? false
+                        : rawVadAuto;
                     let noiseSuppression = rawNS;
                     let noiseCancellation = rawNC;
                     let echoCancellation = rawEC;
@@ -1133,10 +1143,28 @@ enum DesktopIdentityScripts {
             window.__landerLastLocalAudioIds = window.__landerLastLocalAudioIds || new Set();
             window.__landerDiscordVadAuto = true;
             window.__landerDiscordVadThresholdDb = -50.0;
-            window.__landerSetDiscordVad = function (autoFlag, threshDb) {
+            window.__landerManualSensDomActive = false;
+            window.__landerManualSensDomAt = 0;
+            window.__landerNativeSelfSpeaking = false;
+            window.__landerSetDiscordVad = function (autoFlag, threshDb, source) {
                 let changed = false;
-                if (typeof autoFlag === "boolean" && window.__landerDiscordVadAuto !== autoFlag) {
-                    window.__landerDiscordVadAuto = autoFlag;
+                const src = source || "store";
+                const isCustomProf = !window.__landerDiscordVoicePrefs
+                    || !window.__landerDiscordVoicePrefs.inputProfile
+                    || String(window.__landerDiscordVoicePrefs.inputProfile).includes("custom");
+                if (src === "dom") {
+                    window.__landerManualSensDomActive = true;
+                    window.__landerManualSensDomAt = Date.now();
+                } else if (src === "profile_auto" || src === "flux_auto_explicit") {
+                    window.__landerManualSensDomActive = false;
+                }
+                let effAuto = autoFlag;
+                // v12.30: NEVER let stale MediaEngineStore autoThreshold=true clobber a manual DOM sensitivity slider drag!
+                if (src === "store" && effAuto === true && window.__landerManualSensDomActive && isCustomProf) {
+                    effAuto = false;
+                }
+                if (typeof effAuto === "boolean" && window.__landerDiscordVadAuto !== effAuto) {
+                    window.__landerDiscordVadAuto = effAuto;
                     changed = true;
                 }
                 if (typeof threshDb === "number" && Number.isFinite(threshDb)) {
@@ -1144,7 +1172,9 @@ enum DesktopIdentityScripts {
                     const prevT = (typeof window.__landerDiscordVadThresholdDb === "number" && Number.isFinite(window.__landerDiscordVadThresholdDb))
                         ? window.__landerDiscordVadThresholdDb
                         : -50.0;
-                    if (Math.abs(prevT - cl) > 0.25) {
+                    // Guard against stale store threshold overwriting a fresh DOM drag within 4s
+                    const freshDomLock = (src === "store" && window.__landerManualSensDomActive && (Date.now() - (window.__landerManualSensDomAt || 0)) < 4000);
+                    if (!freshDomLock && Math.abs(prevT - cl) > 0.25) {
                         window.__landerDiscordVadThresholdDb = cl;
                         changed = true;
                     }
@@ -1317,7 +1347,8 @@ enum DesktopIdentityScripts {
             // Event-driven Discord Input Volume Slider + Native Webpack FluxDispatcher & Go Live Quality Unlock
             try {
                 const INPUT_VOL_MATCH_RE = /volumen de entrada|input volume|mic.*volume|volumen del micr[oó]fono/i;
-                const INPUT_VOL_REJECT_RE = /dB|sensib|sensit|salida|output|atenuaci|attenuat|umbral|threshold/i;
+                const INPUT_VOL_REJECT_RE = /dB|sensib|sensit|salida|output|atenuaci|attenuat|umbral|threshold|cu[aá]nto sonido|how much sound/i;
+                const SENSITIVITY_MATCH_RE = /sensibilidad de entrada|input sensitivity|cu[aá]nto sonido transmite|how much sound.*transmit|umbral de voz|voice threshold/i;
                 let activeInputSlider = null;
                 let activeSliderObserver = null;
                 let sliderRafPending = false;
@@ -1454,29 +1485,125 @@ enum DesktopIdentityScripts {
                     return null;
                 }
 
-                function readSensitivityDb(el) {
-                    if (!el) return null;
+                function isSensitivitySlider(el) {
+                    if (!el || typeof el.getAttribute !== "function") return false;
+                    let labelled = "";
+                    const lblBy = el.getAttribute("aria-labelledby");
+                    if (lblBy) {
+                        for (const id of lblBy.split(/\s+/)) {
+                            const ref = id && document.getElementById(id);
+                            if (ref) labelled += " " + (ref.textContent || "");
+                        }
+                    }
+                    const aria = (
+                        (el.getAttribute("aria-label") || "") + " " +
+                        (el.getAttribute("aria-valuetext") || "") + " " +
+                        labelled
+                    ).trim();
+                    if (/dB/i.test(aria) || SENSITIVITY_MATCH_RE.test(aria)) return true;
                     const minAttr = parseFloat((el.getAttribute && el.getAttribute("aria-valuemin")) || el.min || "0");
-                    const rawText = String((el.getAttribute && el.getAttribute("aria-valuetext")) || "");
-                    if (!(Number.isFinite(minAttr) && minAttr < 0) && !/dB/i.test(rawText)) return null;
-                    const rawNow = el.getAttribute && el.getAttribute("aria-valuenow");
-                    if (rawNow !== null && rawNow !== "") {
-                        const num = parseFloat(rawNow);
+                    if (Number.isFinite(minAttr) && minAttr < 0) return true;
+                    let sib = el.previousElementSibling;
+                    for (let s = 0; s < 3 && sib; s++) {
+                        const stxt = (sib.textContent || "").trim();
+                        if (stxt.length > 0 && stxt.length <= 240 && SENSITIVITY_MATCH_RE.test(stxt)) return true;
+                        sib = sib.previousElementSibling;
+                    }
+                    let parent = el.parentElement;
+                    for (let depth = 0; depth < 6 && parent; depth++) {
+                        const slidersInContainer = parent.querySelectorAll
+                            ? parent.querySelectorAll('[role="slider"], input[type="range"]').length
+                            : 1;
+                        if (slidersInContainer > 1) break;
+                        const txt = (parent.textContent || "").trim();
+                        if (txt.length > 0 && txt.length <= 320 && SENSITIVITY_MATCH_RE.test(txt)) return true;
+                        parent = parent.parentElement;
+                    }
+                    return false;
+                }
+
+                function readSensitivityDb(el) {
+                    if (!el || typeof el.getAttribute !== "function") return null;
+                    const rawMin = el.getAttribute("aria-valuemin") || el.min;
+                    const rawMax = el.getAttribute("aria-valuemax") || el.max;
+                    const minAttr = (rawMin !== null && rawMin !== undefined && rawMin !== "") ? parseFloat(rawMin) : NaN;
+                    const maxAttr = (rawMax !== null && rawMax !== undefined && rawMax !== "") ? parseFloat(rawMax) : NaN;
+                    const rawText = String(el.getAttribute("aria-valuetext") || "");
+                    const isDbScale = (Number.isFinite(minAttr) && minAttr < 0) || /dB/i.test(rawText);
+                    const isSens = isDbScale || isSensitivitySlider(el);
+                    if (!isSens) return null;
+
+                    // 1) Explicit dB valuetext (e.g. "-45 dB" or "0 dB")
+                    const mDb = rawText.match(/(-?\d+(?:\.\d+)?)\s*dB/i);
+                    if (mDb) {
+                        const num = parseFloat(mDb[1]);
                         if (Number.isFinite(num) && num <= 0 && num >= -100) return num;
                     }
-                    const m = rawText.match(/(-?\d+(?:\.\d+)?)\s*dB/i);
-                    if (m) {
-                        const num = parseFloat(m[1]);
-                        if (Number.isFinite(num) && num <= 0 && num >= -100) return num;
+
+                    // 2) Numeric aria-valuenow / input.value (supports BOTH -100..0 dB AND Discord 2026 0..100 / 0..1 blue sliders!)
+                    const rawNow = el.getAttribute("aria-valuenow");
+                    const numStr = (rawNow !== null && rawNow !== "") ? rawNow : (typeof el.value === "string" && el.value !== "" ? el.value : null);
+                    if (numStr !== null) {
+                        const num = parseFloat(numStr);
+                        if (Number.isFinite(num)) {
+                            if (num < 0 || isDbScale) {
+                                return Math.max(-100.0, Math.min(0.0, num));
+                            }
+                            const lo = Number.isFinite(minAttr) ? minAttr : 0.0;
+                            const hi = Number.isFinite(maxAttr) && maxAttr > lo ? maxAttr : (num <= 1.01 ? 1.0 : 100.0);
+                            const ratio = Math.max(0.0, Math.min(1.0, (num - lo) / (hi - lo)));
+                            // Left (0%) = -100 dB (transmit all), Right (100%) = 0 dB (block 100%)
+                            return ratio * 100.0 - 100.0;
+                        }
                     }
+
+                    // 3) Percentage valuetext ("100%", "0%") on a confirmed sensitivity slider
+                    const mPct = rawText.match(/(\d+(?:\.\d+)?)\s*%/);
+                    if (mPct) {
+                        const pct = parseFloat(mPct[1]);
+                        if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+                            return pct - 100.0;
+                        }
+                    }
+
+                    // 4) Visual fallback: read Discord's blue barFill width% or grabber left%
+                    try {
+                        const fill = el.querySelector && el.querySelector('[class*="barFill"], [class*="grabber"]');
+                        if (fill && fill.style) {
+                            const cssPct = String(fill.style.width || fill.style.left || "");
+                            const mp = cssPct.match(/(\d+(?:\.\d+)?)\s*%/);
+                            if (mp) {
+                                const pct = parseFloat(mp[1]);
+                                if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+                                    return pct - 100.0;
+                                }
+                            }
+                        }
+                    } catch (_) {}
                     return null;
                 }
+
+                function scanVisibleSensitivitySlider() {
+                    try {
+                        const sliders = document.querySelectorAll('[role="slider"], input[type="range"]');
+                        for (let i = 0; i < sliders.length; i++) {
+                            const sl = sliders[i];
+                            const dbVal = readSensitivityDb(sl);
+                            if (dbVal !== null) {
+                                window.__landerSetDiscordVad(false, dbVal, "dom");
+                                return true;
+                            }
+                        }
+                    } catch (_) {}
+                    return false;
+                }
+                window.__landerScanVisibleSensitivitySlider = scanVisibleSensitivitySlider;
 
                 function applySliderReading(slider) {
                     if (!slider) return;
                     const dbVal = readSensitivityDb(slider);
                     if (dbVal !== null) {
-                        window.__landerSetDiscordVad(false, dbVal);
+                        window.__landerSetDiscordVad(false, dbVal, "dom");
                         return;
                     }
                     const val = readSliderScalar(slider);
@@ -1498,7 +1625,7 @@ enum DesktopIdentityScripts {
                         });
                         activeSliderObserver.observe(slider, {
                             attributes: true,
-                            attributeFilter: ["aria-valuenow", "aria-valuetext"]
+                            attributeFilter: ["aria-valuenow", "aria-valuetext", "style"]
                         });
                     } catch (_) {}
                 }
@@ -1528,6 +1655,11 @@ enum DesktopIdentityScripts {
                             sliderMoveBound = true;
                             window.addEventListener("pointermove", scheduleActiveSliderSync, { capture: true, passive: true });
                             window.addEventListener("touchmove", scheduleActiveSliderSync, { capture: true, passive: true });
+                        }
+                    } else if (e && e.type === "click" && e.target && typeof e.target.closest === "function") {
+                        // Lightweight scan ONLY when user clicks inside Discord Settings / Voice & Video layer
+                        if (e.target.closest('[class*="layer_"], [class*="standardSidebarView"], [role="dialog"], [role="radiogroup"]')) {
+                            setTimeout(scanVisibleSensitivitySlider, 120);
                         }
                     }
                 };
@@ -1935,10 +2067,17 @@ enum DesktopIdentityScripts {
                     } else if (t === "AUDIO_SET_MODE") {
                         const opts = action.options && typeof action.options === "object" ? action.options : null;
                         if (opts) {
-                            const autoFlag = (typeof opts.autoThreshold === "boolean") ? opts.autoThreshold : null;
-                            const threshDb = (typeof opts.threshold === "number" && Number.isFinite(opts.threshold)) ? opts.threshold : null;
-                            if (autoFlag !== null || threshDb !== null) {
-                                window.__landerSetDiscordVad(autoFlag, threshDb);
+                            const autoFlag = (typeof opts.autoThreshold === "boolean")
+                                ? opts.autoThreshold
+                                : ((typeof opts.vadAutoThreshold === "boolean") ? opts.vadAutoThreshold : null);
+                            const threshDb = (typeof opts.threshold === "number" && Number.isFinite(opts.threshold))
+                                ? opts.threshold
+                                : ((typeof opts.vadThreshold === "number" && Number.isFinite(opts.vadThreshold)) ? opts.vadThreshold : null);
+                            const recentDomDrag = (Date.now() - (window.__landerManualSensDomAt || 0)) < 1200;
+                            if (threshDb !== null && (autoFlag === false || !recentDomDrag)) {
+                                window.__landerSetDiscordVad(autoFlag === true ? false : autoFlag, threshDb, "flux");
+                            } else if (autoFlag !== null) {
+                                window.__landerSetDiscordVad(autoFlag, threshDb, autoFlag === true && !recentDomDrag ? "flux_auto_explicit" : "flux");
                             }
                         }
                         scheduleCanonicalStoreResync();
@@ -2032,6 +2171,7 @@ enum DesktopIdentityScripts {
                                     echoCancellation: false,
                                     autoGainControl: false
                                 });
+                                window.__landerSetDiscordVad(true, null, "profile_auto");
                             } else if (prof.includes("voice") || prof.includes("isolation")) {
                                 window.__landerApplyVoicePrefs({
                                     noiseSuppression: true,
@@ -2039,6 +2179,13 @@ enum DesktopIdentityScripts {
                                     echoCancellation: true,
                                     autoGainControl: true
                                 });
+                                window.__landerSetDiscordVad(true, null, "profile_auto");
+                            } else if (prof.includes("custom")) {
+                                setTimeout(() => {
+                                    if (typeof window.__landerScanVisibleSensitivitySlider === "function") {
+                                        window.__landerScanVisibleSensitivitySlider();
+                                    }
+                                }, 140);
                             }
                         }
                         scheduleCanonicalStoreResync();
@@ -2138,10 +2285,16 @@ enum DesktopIdentityScripts {
                             if (typeof store.getModeOptions === "function") {
                                 const mOpts = store.getModeOptions();
                                 if (mOpts && typeof mOpts === "object") {
-                                    const va = (typeof mOpts.autoThreshold === "boolean") ? mOpts.autoThreshold : null;
-                                    const vt = (typeof mOpts.threshold === "number" && Number.isFinite(mOpts.threshold)) ? mOpts.threshold : null;
-                                    if (va !== null || vt !== null) {
-                                        window.__landerSetDiscordVad(va, vt);
+                                    const va = (typeof mOpts.autoThreshold === "boolean")
+                                        ? mOpts.autoThreshold
+                                        : ((typeof mOpts.vadAutoThreshold === "boolean") ? mOpts.vadAutoThreshold : null);
+                                    const vt = (typeof mOpts.threshold === "number" && Number.isFinite(mOpts.threshold))
+                                        ? mOpts.threshold
+                                        : ((typeof mOpts.vadThreshold === "number" && Number.isFinite(mOpts.vadThreshold)) ? mOpts.vadThreshold : null);
+                                    const curProf = (typeof store.getActiveInputProfile === "function" ? String(store.getActiveInputProfile() || "").toLowerCase() : "");
+                                    const effVa = (curProf.includes("custom") && vt !== null && vt >= -0.5) ? false : va;
+                                    if (effVa !== null || vt !== null) {
+                                        window.__landerSetDiscordVad(effVa, vt, "store");
                                     }
                                 }
                             }
@@ -3546,8 +3699,14 @@ enum DesktopIdentityScripts {
                                 window.__landerHookAllMuted ||
                                 (window.__landerHookMicHardMuted && !window.__landerHookMp3Playing)
                             );
-                            if (isMicAn && hardMuted) {
-                                // v12.23: Zero EVERY bin (including DC bins 0..3!) so Input Sensitivity bar & green ring drop to 0% immediately!
+                            var manualGateClosed = Boolean(
+                                window.__landerDiscordVadAuto === false &&
+                                window.__landerNativeVoiceStats &&
+                                window.__landerNativeVoiceStats.ready &&
+                                (Number(window.__landerDiscordVadThresholdDb) >= -0.5 || window.__landerNativeSelfSpeaking === false)
+                            );
+                            if (isMicAn && (hardMuted || manualGateClosed)) {
+                                // v12.30: Zero EVERY bin so DC 1's Input Sensitivity bar & green ring stay 1:1 with manual sensitivity gate!
                                 for (var mi = 0; mi < arr.length; mi++) arr[mi] = -100;
                                 return;
                             }
@@ -4353,6 +4512,26 @@ enum DesktopIdentityScripts {
                                             }
                                             ensureFallbackNativeTxTap();
                                             deliverOp4ForOffer();
+                                        }
+                                        if (ev.type === "selfSpeaking" && typeof ev.speaking === "boolean") {
+                                            window.__landerNativeSelfSpeaking = ev.speaking;
+                                            // v12.30: In manual sensitivity mode, drive DC 1's green ring 1:1 from native SHAKAZ UDP TX!
+                                            if (window.__landerDiscordVadAuto === false && window.__landerSelfUserId) {
+                                                try {
+                                                    var dispSelf = window.__landerFluxDispatcher
+                                                        || (window.Vencord && window.Vencord.Webpack && window.Vencord.Webpack.Common && window.Vencord.Webpack.Common.FluxDispatcher)
+                                                        || null;
+                                                    if (dispSelf && typeof dispSelf.dispatch === "function") {
+                                                        var fnSelf = dispSelf.__landerOrigDispatch || dispSelf.dispatch.bind(dispSelf);
+                                                        fnSelf({
+                                                            type: "SPEAKING",
+                                                            context: "default",
+                                                            userId: String(window.__landerSelfUserId),
+                                                            speakingFlags: ev.speaking ? 1 : 0
+                                                        });
+                                                    }
+                                                } catch (_) {}
+                                            }
                                         }
                                         if (ev.type === "ws_relay" && typeof ev.raw === "string") {
                                             try {

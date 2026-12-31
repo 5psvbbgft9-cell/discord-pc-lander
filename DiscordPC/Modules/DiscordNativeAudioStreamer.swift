@@ -76,6 +76,11 @@ final class DiscordNativeAudioStreamer: NSObject {
     private var slotURLs: [Int: URL] = [:]
     private var slotInfo: [Int: PickedTrackInfo] = [:]
     private var sessions: [Int: SlotReaderSession] = [:]
+    private var slotPlaying: [Int: Bool] = [1: false, 2: false]
+    private var slotLastPos: [Int: Double] = [1: 0.0, 2: 0.0]
+    private var slotLastUpdatedAt: [Int: Double] = [1: 0.0, 2: 0.0]
+    private var pendingSeekTarget: [Int: Double] = [:]
+    private var pendingSeekSetAt: [Int: Double] = [:]
     private var activePickerSlot: Int = 1
     private weak var activePicker: UIDocumentPickerViewController?
 
@@ -110,6 +115,53 @@ final class DiscordNativeAudioStreamer: NSObject {
         return slotInfo[safeSlot]
     }
 
+    func isAnySlotPlaying() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (slotPlaying[1] == true) || (slotPlaying[2] == true)
+    }
+
+    /// v12.30 Live Spotify-style player state snapshot for StealthHookWebView (100% OTA-proof!).
+    func playerSnapshotJSON() -> String {
+        stateLock.lock()
+        let now = CFAbsoluteTimeGetCurrent()
+        func makeSlotDict(_ slot: Int) -> [String: Any] {
+            guard let info = slotInfo[slot] else {
+                return ["loaded": false, "name": "", "pos": 0.0, "dur": 0.0, "playing": false]
+            }
+            let playing = slotPlaying[slot] == true
+            var pos = slotLastPos[slot] ?? 0.0
+            let updatedAt = slotLastUpdatedAt[slot] ?? 0.0
+            if playing && updatedAt > 0 {
+                let elapsed = max(0.0, min(1.5, now - updatedAt))
+                pos += elapsed
+            }
+            let dur = info.durationSeconds
+            if dur > 0.1 {
+                pos = max(0.0, min(dur, pos))
+            } else {
+                pos = max(0.0, pos)
+            }
+            return [
+                "loaded": true,
+                "name": info.fileName,
+                "pos": (pos * 10.0).rounded() / 10.0,
+                "dur": (dur * 10.0).rounded() / 10.0,
+                "playing": playing
+            ]
+        }
+        let obj: [String: Any] = [
+            "s1": makeSlotDict(1),
+            "s2": makeSlotDict(2)
+        ]
+        stateLock.unlock()
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
+    }
+
     @MainActor
     func presentPicker(slot: Int) {
         let safeSlot = (slot == 2) ? 2 : 1
@@ -139,48 +191,77 @@ final class DiscordNativeAudioStreamer: NSObject {
         presenter.present(picker, animated: true)
     }
 
-    /// Resets the decode cursor to 0:00 for `slot` so the next pull starts cleanly from the beginning.
+    /// Resets the decode cursor for `slot` (honoring any freshly armed `pendingSeekTarget` for OTA Hook seek!).
     func resetSession(slot: Int) {
         let safeSlot = (slot == 2) ? 2 : 1
         ioQueue.async { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
             let url = self.slotURLs[safeSlot]
+            let now = CFAbsoluteTimeGetCurrent()
+            let pendingTarget: Double?
+            if let t = self.pendingSeekTarget[safeSlot],
+               let setAt = self.pendingSeekSetAt[safeSlot],
+               (now - setAt) < 4.0 {
+                pendingTarget = t
+                self.pendingSeekTarget.removeValue(forKey: safeSlot)
+                self.pendingSeekSetAt.removeValue(forKey: safeSlot)
+            } else {
+                pendingTarget = nil
+                self.pendingSeekTarget.removeValue(forKey: safeSlot)
+                self.pendingSeekSetAt.removeValue(forKey: safeSlot)
+            }
+            self.slotLastPos[safeSlot] = pendingTarget ?? 0.0
+            self.slotLastUpdatedAt[safeSlot] = now
             self.stateLock.unlock()
             if let existing = self.sessions[safeSlot] {
                 existing.resetAll()
             }
             if let url {
-                self.sessions[safeSlot] = SlotReaderSession(url: url)
+                let fresh = SlotReaderSession(url: url)
+                if let target = pendingTarget, target > 0.001 {
+                    fresh.startTimeSeconds = target
+                }
+                self.sessions[safeSlot] = fresh
             } else {
                 self.sessions.removeValue(forKey: safeSlot)
             }
         }
     }
 
-    /// v12.29 Instant seek (forward/backward) for `slot` to `toSeconds` using AVAssetReader timeRange / AVAudioFile framePosition.
+    /// v12.30 Instant seek (forward/backward) for `slot` to `toSeconds` using AVAssetReader timeRange / AVAudioFile framePosition.
+    /// Also arms `pendingSeekTarget` so even legacy OTA Hooks that seek via stop->play start at `clamped`!
     func seekSession(
         slot: Int,
         toSeconds: Double,
-        completion: @escaping @Sendable ([String: Any]) -> Void
+        armPending: Bool = true,
+        completion: (@Sendable ([String: Any]) -> Void)? = nil
     ) {
         let safeSlot = (slot == 2) ? 2 : 1
         ioQueue.async { [weak self] in
             guard let self else {
-                completion(["ok": false, "pos": 0.0, "dur": 0.0])
+                completion?(["ok": false, "pos": 0.0, "dur": 0.0])
                 return
             }
             self.stateLock.lock()
             let url = self.slotURLs[safeSlot]
             let dur = self.slotInfo[safeSlot]?.durationSeconds ?? 0.0
-            self.stateLock.unlock()
             guard let url else {
-                completion(["ok": false, "pos": 0.0, "dur": dur])
+                self.stateLock.unlock()
+                completion?(["ok": false, "pos": 0.0, "dur": dur])
                 return
             }
             let safeSec = toSeconds.isFinite ? max(0.0, toSeconds) : 0.0
             let maxSeek = dur > 0.25 ? max(0.0, dur - 0.15) : safeSec
             let clamped = max(0.0, min(maxSeek, safeSec))
+            let now = CFAbsoluteTimeGetCurrent()
+            self.slotLastPos[safeSlot] = clamped
+            self.slotLastUpdatedAt[safeSlot] = now
+            if armPending {
+                self.pendingSeekTarget[safeSlot] = clamped
+                self.pendingSeekSetAt[safeSlot] = now
+            }
+            self.stateLock.unlock()
             if let existing = self.sessions[safeSlot] {
                 existing.resetAll()
             }
@@ -188,7 +269,7 @@ final class DiscordNativeAudioStreamer: NSObject {
             fresh.startTimeSeconds = clamped
             fresh.emittedFrames = 0
             self.sessions[safeSlot] = fresh
-            completion(["ok": true, "pos": clamped, "dur": dur])
+            completion?(["ok": true, "pos": clamped, "dur": dur])
         }
     }
 
@@ -196,6 +277,15 @@ final class DiscordNativeAudioStreamer: NSObject {
         let safeSlot = (slot == 2) ? 2 : 1
         ioQueue.async { [weak self] in
             guard let self else { return }
+            self.stateLock.lock()
+            let now = CFAbsoluteTimeGetCurrent()
+            self.slotPlaying[safeSlot] = false
+            // Preserve freshly armed seek target during OTA stop->play flush (< 1.5s), otherwise clear it
+            if let setAt = self.pendingSeekSetAt[safeSlot], (now - setAt) >= 1.5 {
+                self.pendingSeekTarget.removeValue(forKey: safeSlot)
+                self.pendingSeekSetAt.removeValue(forKey: safeSlot)
+            }
+            self.stateLock.unlock()
             if let existing = self.sessions.removeValue(forKey: safeSlot) {
                 existing.resetAll()
             }
@@ -205,6 +295,12 @@ final class DiscordNativeAudioStreamer: NSObject {
     func stopAll() {
         ioQueue.async { [weak self] in
             guard let self else { return }
+            self.stateLock.lock()
+            self.slotPlaying[1] = false
+            self.slotPlaying[2] = false
+            self.pendingSeekTarget.removeAll()
+            self.pendingSeekSetAt.removeAll()
+            self.stateLock.unlock()
             for (_, session) in self.sessions {
                 session.resetAll()
             }
@@ -278,7 +374,9 @@ final class DiscordNativeAudioStreamer: NSObject {
             AVLinearPCMIsNonInterleaved: false
         ]
         // Tier 1: AVAssetReader (MP3, M4A, AAC, MP4, MOV, WAV, AIFF, CAF, FLAC, ALAC, AMR, 3GP)
-        let asset = AVURLAsset(url: session.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: session.url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let needPreciseTiming = (session.startTimeSeconds > 0.001) && (fileSize > 0 && fileSize < 80 * 1024 * 1024)
+        let asset = AVURLAsset(url: session.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: needPreciseTiming])
         if let track = asset.tracks(withMediaType: .audio).first,
            let reader = try? AVAssetReader(asset: asset) {
             if session.startTimeSeconds > 0.001 {
@@ -516,6 +614,9 @@ final class DiscordNativeAudioStreamer: NSObject {
 
         let alignedCount = outData.count - (outData.count % frameBytes)
         guard alignedCount > 0 else {
+            stateLock.lock()
+            slotPlaying[slot] = false
+            stateLock.unlock()
             return ["ok": false, "eof": true, "pos": 0.0, "dur": trackDur]
         }
         if alignedCount < outData.count {
@@ -524,6 +625,14 @@ final class DiscordNativeAudioStreamer: NSObject {
         let framesOut = alignedCount / frameBytes
         let chunkStartPos = session.startTimeSeconds + Double(session.emittedFrames) / Double(targetSampleRate)
         session.emittedFrames += Int64(framesOut)
+        stateLock.lock()
+        slotPlaying[slot] = !hitTerminalEOF
+        slotLastPos[slot] = chunkStartPos
+        slotLastUpdatedAt[slot] = CFAbsoluteTimeGetCurrent()
+        // Consume any stale pending target once streaming is actively pulling chunks
+        pendingSeekTarget.removeValue(forKey: slot)
+        pendingSeekSetAt.removeValue(forKey: slot)
+        stateLock.unlock()
         let b64 = outData.base64EncodedString()
         return [
             "ok": true,
@@ -619,6 +728,13 @@ final class DiscordNativeAudioStreamer: NSObject {
                             cleanDuration = sec
                         }
                     }
+                    // Fallback duration probe for VBR MP3s whose non-precise AVURLAsset header omits duration
+                    if cleanDuration <= 0.05, let af = try? AVAudioFile(forReading: destURL) {
+                        let sr = af.fileFormat.sampleRate
+                        if sr > 0 && af.length > 0 {
+                            cleanDuration = Double(af.length) / sr
+                        }
+                    }
                 } else if let af = try? AVAudioFile(forReading: destURL) {
                     // Tier 2: CoreAudio AVAudioFile fallback (24/32-bit float WAV, ADPCM, CAF, exotic headers)
                     nativeSupported = true
@@ -661,6 +777,11 @@ final class DiscordNativeAudioStreamer: NSObject {
                 self.stateLock.lock()
                 self.slotURLs[safeSlot] = destURL
                 self.slotInfo[safeSlot] = info
+                self.slotPlaying[safeSlot] = false
+                self.slotLastPos[safeSlot] = 0.0
+                self.slotLastUpdatedAt[safeSlot] = CFAbsoluteTimeGetCurrent()
+                self.pendingSeekTarget.removeValue(forKey: safeSlot)
+                self.pendingSeekSetAt.removeValue(forKey: safeSlot)
                 self.stateLock.unlock()
                 self.resetSession(slot: safeSlot)
 

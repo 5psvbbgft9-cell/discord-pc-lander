@@ -349,8 +349,10 @@ final class DiscordUpdaterModule: ObservableObject {
                         if (typeof br.applyFromStealthUI === "function") {
                             var origApply = br.applyFromStealthUI;
                             br.applyFromStealthUI = function (rawJson) {
+                                var parsedMsg = null;
                                 try {
                                     var msg = (typeof rawJson === "string") ? JSON.parse(rawJson) : rawJson;
+                                    parsedMsg = msg;
                                     if (msg && typeof msg === "object") {
                                         if (msg.action === "resetParams") {
                                             st.micMutedManual = false;
@@ -364,6 +366,52 @@ final class DiscordUpdaterModule: ObservableObject {
                                         if (msg.action === "stopMp3" || msg.action === "stopMp32") st.mp3 = false;
                                     }
                                 } catch (_) {}
+                                // v12.30 OTA-PROOF MP3 SEEK: works on BOTH bundled v12.29+ Hook AND older LanderGuard OTA payloads!
+                                if (parsedMsg && parsedMsg.action === "seekMp3") {
+                                    var seekSlot = (parsedMsg.slot === 2) ? 2 : 1;
+                                    var seekSec = Number(parsedMsg.seconds);
+                                    if (isFinite(seekSec) && seekSec >= 0) {
+                                        if (typeof br.seekMp3 === "function") {
+                                            try { br.seekMp3(seekSlot, seekSec); } catch (_) {}
+                                            return;
+                                        }
+                                        // Legacy OTA Hook fallback: seek native reader + flush WebAudio queue via stop -> play!
+                                        var wasPlayingSlot = false;
+                                        try {
+                                            if (typeof br.getMeter === "function") {
+                                                var gmNow = JSON.parse(br.getMeter() || "{}");
+                                                wasPlayingSlot = Boolean(seekSlot === 2 ? gmNow.isMp3Playing2 : gmNow.isMp3Playing);
+                                            }
+                                        } catch (_) {}
+                                        if (!wasPlayingSlot && st.mp3 && seekSlot === 1) wasPlayingSlot = true;
+                                        try {
+                                            var pullH = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.landerAudioPull;
+                                            if (pullH && typeof pullH.postMessage === "function") {
+                                                pullH.postMessage({ op: "seek", slot: seekSlot, seconds: seekSec }).catch(function () {});
+                                            }
+                                        } catch (_) {}
+                                        // Also seek any active HTMLAudioElement fallback
+                                        try {
+                                            var auds = document.querySelectorAll("audio");
+                                            for (var ai = 0; ai < auds.length; ai++) {
+                                                if (auds[ai] && !auds[ai].paused && isFinite(auds[ai].duration) && auds[ai].duration > 0) {
+                                                    auds[ai].currentTime = Math.max(0, Math.min(auds[ai].duration - 0.1, seekSec));
+                                                }
+                                            }
+                                        } catch (_) {}
+                                        if (wasPlayingSlot) {
+                                            var stopAct = seekSlot === 2 ? "stopMp32" : "stopMp3";
+                                            var playAct = seekSlot === 2 ? "playMp32" : "playMp3";
+                                            try { origApply.call(this, JSON.stringify({ action: stopAct })); } catch (_) {}
+                                            setTimeout(function () {
+                                                try { origApply.call(br, JSON.stringify({ action: playAct })); } catch (_) {}
+                                                st.mp3 = true;
+                                                applyHardMicSeal();
+                                            }, 55);
+                                        }
+                                        return;
+                                    }
+                                }
                                 var res = origApply.apply(this, arguments);
                                 applyHardMicSeal();
                                 setTimeout(syncFromBridge, 80);
