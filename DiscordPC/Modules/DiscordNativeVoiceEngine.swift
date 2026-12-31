@@ -183,7 +183,10 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         remoteGain: Float? = nil,
         vadAuto: Bool? = nil,
         vadThresholdDb: Float? = nil,
-        mp3Playing: Bool? = nil
+        mp3Playing: Bool? = nil,
+        noiseSuppression: Bool? = nil,
+        echoCancellation: Bool? = nil,
+        autoGainControl: Bool? = nil
     ) {
         var didMute = false
         stateLock.lock()
@@ -217,6 +220,19 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 DiscordVoiceModule.shared.updateNativeMicVoiceGate(
                     vadAuto: vaCopy,
                     vadThresholdDb: vtCopy
+                )
+            }
+        }
+
+        if noiseSuppression != nil || echoCancellation != nil || autoGainControl != nil {
+            let nsCopy = noiseSuppression
+            let ecCopy = echoCancellation
+            let agcCopy = autoGainControl
+            Task { @MainActor in
+                DiscordVoiceModule.shared.updateNativeMicVoiceProcessing(
+                    noiseSuppression: nsCopy,
+                    echoCancellation: ecCopy,
+                    autoGainControl: agcCopy
                 )
             }
         }

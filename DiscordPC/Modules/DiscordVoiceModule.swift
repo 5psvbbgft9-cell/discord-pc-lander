@@ -103,6 +103,9 @@ final class DiscordVoiceModule: ObservableObject {
     private var activeMicProcessor: NativeMicTapProcessor?
     private var syncedVadAuto: Bool = true
     private var syncedVadThresholdDb: Float = -50.0
+    private var syncedNoiseSuppression: Bool = true
+    private var syncedAutoGainControl: Bool = true
+    private var syncedEchoCancellation: Bool = true
     /// Callback delivering compact Base64 Int16 mono PCM frames (48 kHz / hardware rate) to WKWebView AudioBridge.
     var onNativeMicPCMChunk: (@Sendable (String, Double) -> Void)?
     var onNativeMicFailed: (@MainActor () -> Void)?
@@ -753,6 +756,27 @@ final class DiscordVoiceModule: ObservableObject {
         activeMicProcessor?.updateGate(
             manualActive: !syncedVadAuto,
             thresholdDb: syncedVadThresholdDb
+        )
+    }
+
+    func updateNativeMicVoiceProcessing(
+        noiseSuppression: Bool?,
+        echoCancellation: Bool?,
+        autoGainControl: Bool?
+    ) {
+        if let ns = noiseSuppression {
+            syncedNoiseSuppression = ns
+        }
+        if let ec = echoCancellation {
+            syncedEchoCancellation = ec
+        }
+        if let agc = autoGainControl {
+            syncedAutoGainControl = agc
+        }
+        activeMicProcessor?.updateVoiceProcessing(
+            noiseSuppression: syncedNoiseSuppression,
+            echoCancellation: syncedEchoCancellation,
+            autoGainControl: syncedAutoGainControl
         )
     }
 
@@ -1459,6 +1483,11 @@ final class DiscordVoiceModule: ObservableObject {
             manualActive: !syncedVadAuto,
             thresholdDb: syncedVadThresholdDb
         )
+        processor.updateVoiceProcessing(
+            noiseSuppression: syncedNoiseSuppression,
+            echoCancellation: syncedEchoCancellation,
+            autoGainControl: syncedAutoGainControl
+        )
         activeMicProcessor = processor
         let delegate = NativeCaptureMicDelegate(
             processor: processor,
@@ -1700,6 +1729,11 @@ final class DiscordVoiceModule: ObservableObject {
         processor.updateGate(
             manualActive: !syncedVadAuto,
             thresholdDb: syncedVadThresholdDb
+        )
+        processor.updateVoiceProcessing(
+            noiseSuppression: syncedNoiseSuppression,
+            echoCancellation: syncedEchoCancellation,
+            autoGainControl: syncedAutoGainControl
         )
         activeMicProcessor = processor
 
@@ -1986,6 +2020,9 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     private let gateLock = NSLock()
     private var manualGateActive: Bool = false
     private var manualGateThresholdDb: Float = -50.0
+    private var voiceNoiseSuppressionOn: Bool = true
+    private var voiceAutoGainControlOn: Bool = true
+    private var voiceEchoCancellationOn: Bool = true
 
     private let signalLock = NSLock()
     private var sawNonZero: Bool = false
@@ -2014,10 +2051,22 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         gateLock.unlock()
     }
 
-    private func readGate() -> (manualActive: Bool, thresholdDb: Float) {
+    func updateVoiceProcessing(
+        noiseSuppression: Bool,
+        echoCancellation: Bool,
+        autoGainControl: Bool
+    ) {
+        gateLock.lock()
+        voiceNoiseSuppressionOn = noiseSuppression
+        voiceEchoCancellationOn = echoCancellation
+        voiceAutoGainControlOn = autoGainControl
+        gateLock.unlock()
+    }
+
+    private func readGate() -> (manualActive: Bool, thresholdDb: Float, nsOn: Bool, agcOn: Bool) {
         gateLock.lock()
         defer { gateLock.unlock() }
-        return (manualGateActive, manualGateThresholdDb)
+        return (manualGateActive, manualGateThresholdDb, voiceNoiseSuppressionOn, voiceAutoGainControlOn)
     }
 
     private func markNonZeroSignal() {
@@ -2125,7 +2174,10 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     }
 
     @inline(__always)
-    private func updateGateBlock(blockRmsDb: Float, gateCfg: (manualActive: Bool, thresholdDb: Float)) {
+    private func updateGateBlock(
+        blockRmsDb: Float,
+        gateCfg: (manualActive: Bool, thresholdDb: Float, nsOn: Bool, agcOn: Bool)
+    ) {
         if gateCfg.manualActive {
             // 1:1 with Discord's manual Input Sensitivity slider white dot
             let openDb = gateCfg.thresholdDb
@@ -2146,7 +2198,8 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             return
         }
 
-        if !cleanCalibrationActive && !appleIsolationActive {
+        // Studio / Noise Suppression OFF mode: leave mic naturally open when user disabled NS
+        if !gateCfg.nsOn || (!cleanCalibrationActive && !appleIsolationActive) {
             gateOpen = true
             return
         }
@@ -2220,14 +2273,19 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         if abs(hwSr - cachedSampleRate) > 1.0 {
             cachedSampleRate = hwSr
             let srFloat = Float(hwSr)
-            // Original v12.10 clean 80 Hz 1st-order HPF + 1.8 kHz presence shelf (zero gate, zero muffling)
+            // v12.23 clean 80 Hz 1st-order HPF + 1.8 kHz presence shelf + real 10 ms source-level gate
             hpB0 = 1.0 / (1.0 + (2.0 * Float.pi * 80.0) / srFloat)
             hpB1 = 1.0 - expf((-2.0 * Float.pi * 1_800.0) / srFloat)
+            blockSamples = max(128, Int(round(hwSr * 0.010)))
+            alphaAtk = 1.0 - expf(-1.0 / max(1.0, srFloat * 0.0025))
+            alphaRel = 1.0 - expf(-1.0 / max(1.0, srFloat * 0.045))
             hpX1 = 0.0; hpY1 = 0.0; hpY2 = 0.0
+            blockSqSum = 0.0; blockCount = 0
             accumulatedSamples = 0
             accumulatedPeak = 0.0
         }
 
+        let gateCfg = readGate()
         var dcX = dcPrevX
         var dcY = dcPrevY
         var hpX = hpX1
@@ -2236,12 +2294,14 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         let hpA = hpB0
         let lpA = hpB1
 
-        // Original v12.10 Pro clean baseline: +6.2 dB headroom lift + +1.8 dB voice presence clarity
-        // with transparent soft-knee tanh ceiling (0.995) — zero noise gate, zero spectral muffling!
-        let baseGain: Float = 2.05
-        let presenceBoost: Float = 0.26
+        // v12.23 Pro: respect Discord's Auto Gain Control toggle (1.75x with AGC ON, 1.15x natural unity when OFF)
+        let baseGain: Float = gateCfg.agcOn ? 1.75 : 1.15
+        let presenceBoost: Float = gateCfg.nsOn ? 0.22 : 0.08
         let limiterKnee: Float = 0.90
         let limiterHeadroom: Float = 0.095
+        let blkN = blockSamples
+        let atk = alphaAtk
+        let rel = alphaRel
 
         var emitted: [EncodedChunk] = []
         let target = targetChunkSamples
@@ -2264,19 +2324,36 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             hpX = dcOut
             hpY = hpOut
 
-            // 3. Clean voice presence lift (+1.8 dB clarity shelf above ~1.8 kHz)
+            // 3. Clean voice presence lift
             lp += lpA * (hpOut - lp)
             let present = hpOut + presenceBoost * (hpOut - lp)
 
-            // 4. 2.05x baseline boost + transparent soft-knee tanh peak ceiling (max 0.995)
+            // 4. Gain + LIVE 10 ms source-level adaptive/manual noise gate (drops quiet floor to true 0.0!)
             let boosted = present * baseGain
-            let absVal = abs(boosted)
+            blockSqSum += boosted * boosted
+            blockCount += 1
+            if blockCount >= blkN {
+                let rms = sqrtf(blockSqSum / Float(blockCount))
+                let blockRmsDb: Float = rms > 1e-6 ? max(-80.0 as Float, 20.0 * log10f(rms)) : -80.0
+                updateGateBlock(blockRmsDb: blockRmsDb, gateCfg: gateCfg)
+                blockSqSum = 0.0
+                blockCount = 0
+            }
+
+            let targetGate: Float = gateOpen ? 1.0 : 0.0
+            gateGain += (targetGate > gateGain ? atk : rel) * (targetGate - gateGain)
+            if !gateOpen && gateGain < 0.0002 {
+                gateGain = 0.0
+            }
+
+            let gated = boosted * gateGain
+            let absVal = abs(gated)
             let limited: Float
             if absVal <= limiterKnee {
-                limited = boosted
+                limited = gated
             } else {
                 let shaped = limiterKnee + limiterHeadroom * tanhf((absVal - limiterKnee) / limiterHeadroom)
-                limited = boosted >= 0.0 ? shaped : -shaped
+                limited = gated >= 0.0 ? shaped : -shaped
             }
 
             let clamped = max(-1.0 as Float, min(1.0 as Float, limited))

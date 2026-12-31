@@ -2481,13 +2481,19 @@ struct DesktopWebView: UIViewRepresentable {
                     let vAuto = body["vadAuto"] as? Bool
                     let vThresh = (body["vadThresholdDb"] as? NSNumber)?.floatValue
                     let mp3On = body["mp3Playing"] as? Bool
+                    let nsOn = body["noiseSuppression"] as? Bool
+                    let ecOn = body["echoCancellation"] as? Bool
+                    let agcOn = body["autoGainControl"] as? Bool
                     DiscordNativeVoiceEngine.shared.setAudioState(
                         selfMute: sMute,
                         selfDeaf: sDeaf,
                         remoteGain: rGain,
                         vadAuto: vAuto,
                         vadThresholdDb: vThresh,
-                        mp3Playing: mp3On
+                        mp3Playing: mp3On,
+                        noiseSuppression: nsOn,
+                        echoCancellation: ecOn,
+                        autoGainControl: agcOn
                     )
                     replyHandler(["ok": true], nil)
                 case "nativeUserAudio":

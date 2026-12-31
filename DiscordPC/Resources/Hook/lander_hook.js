@@ -1966,6 +1966,17 @@ _applyX10ToFastBus:function(){
     var xEff=x10Od?Math.min(24.0,x10g*1.8):x10g;
     var totalGain=Math.min(48.0,xEff*hookLin*modeBoost);
 
+    try{
+      var hardMuteChanged = (window.__landerHookAllMuted !== muteMic);
+      window.__landerHookAllMuted = muteMic;
+      if(hardMuteChanged && typeof window.__landerSetHookMicHardMuted === 'function'){
+        window.__landerSetHookMicHardMuted(muteMic);
+      }
+      if(hardMuteChanged && typeof window.__landerSyncNativeAudioState === 'function'){
+        window.__landerSyncNativeAudioState();
+      }
+    }catch(_){}
+
     if(this._fbMicMuteGain){
       try{this._fbMicMuteGain.gain.cancelScheduledValues(t0);}catch(_){}
       if(muteMic){
@@ -3458,8 +3469,23 @@ if(C._dspEngaged&&wantNativeBT===curIsNativeBT){
   var rawLive=Boolean(C._rawStream&&(C._rawStream.__landerIsNativeMicStream||(C._rawStream.active&&C._rawStream.getAudioTracks&&C._rawStream.getAudioTracks().some(function(t){return t.readyState==='live';}))));
   var live=rawLive&&C.processedStream&&C.processedStream.active&&C.processedStream.getAudioTracks().some(function(t){return t.readyState==='live';})&&C.engineCtx&&C.engineCtx.state!=='closed';
   if(live){
-    P.micMuted=false;C._lastMuteState=false;
-    try{C.processedStream.getAudioTracks().forEach(function(t){t.enabled=true;});}catch(_){}
+    var keepMuted=Boolean(window.__yexSelfMuted||window.__landerDiscordSelfMuted||window.__landerHookAllMuted||P.micMutedManual);
+    if(!keepMuted){
+      P.micMuted=false;C._lastMuteState=false;
+      try{C.processedStream.getAudioTracks().forEach(function(t){t.enabled=true;});}catch(_){}
+    }
+    try{
+      if(constraints&&constraints.audio&&typeof constraints.audio==='object'&&C._rawStream&&!C._rawStream.__landerIsNativeMicStream){
+        var rawTk=C._rawStream.getAudioTracks&&C._rawStream.getAudioTracks()[0];
+        if(rawTk&&typeof rawTk.applyConstraints==='function'){
+          var fwdC={};
+          if(typeof constraints.audio.echoCancellation==='boolean')fwdC.echoCancellation=constraints.audio.echoCancellation;
+          if(typeof constraints.audio.noiseSuppression==='boolean')fwdC.noiseSuppression=constraints.audio.noiseSuppression;
+          if(typeof constraints.audio.autoGainControl==='boolean')fwdC.autoGainControl=constraints.audio.autoGainControl;
+          if(Object.keys(fwdC).length>0){rawTk.applyConstraints(fwdC).catch(function(){});}
+        }
+      }
+    }catch(_){}
     if(C.engineCtx.state!=='running')C.engineCtx.resume().catch(function(){});
     try{C.update();}catch(_){}
     if(wantDSP&&C._isFastBus&&typeof C._upgradeFromFastBus==='function'){

@@ -648,9 +648,55 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
                 if (protectConstraints && !track.__landerSafeConstraints) {
                     track.__landerSafeConstraints = true;
-                    // Prevent Discord's Input Volume / Voice Settings applyConstraints from dropping processed audio on iOS WebKit
-                    track.applyConstraints = function () {
+                    const origApply = typeof track.applyConstraints === "function"
+                        ? track.applyConstraints.bind(track)
+                        : null;
+                    // v12.23: Obey real Discord Voice Settings toggles (EC/NS/AGC) instead of swallowing them!
+                    track.applyConstraints = function (nextC) {
                         resumeAllAudioContexts();
+                        try {
+                            if (nextC && typeof nextC === "object") {
+                                const prefs = window.__landerDiscordVoicePrefs || (window.__landerDiscordVoicePrefs = {
+                                    noiseSuppression: true,
+                                    echoCancellation: true,
+                                    autoGainControl: true,
+                                    noiseCancellation: false,
+                                    inputProfile: "custom"
+                                });
+                                let prefChanged = false;
+                                if (typeof nextC.echoCancellation === "boolean" && prefs.echoCancellation !== nextC.echoCancellation) {
+                                    prefs.echoCancellation = nextC.echoCancellation;
+                                    prefChanged = true;
+                                }
+                                if (typeof nextC.noiseSuppression === "boolean" && prefs.noiseSuppression !== nextC.noiseSuppression) {
+                                    prefs.noiseSuppression = nextC.noiseSuppression;
+                                    prefChanged = true;
+                                }
+                                if (typeof nextC.autoGainControl === "boolean" && prefs.autoGainControl !== nextC.autoGainControl) {
+                                    prefs.autoGainControl = nextC.autoGainControl;
+                                    prefChanged = true;
+                                }
+                                if (prefChanged && typeof window.__landerSyncNativeAudioState === "function") {
+                                    try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                                }
+                                const x10Gain = Number((VOICE_X10_CONFIG && VOICE_X10_CONFIG.gain) || 1.0);
+                                const x10Overdrive = Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.overdrive);
+                                const shakazBypass = Boolean(
+                                    VOICE_X10_CONFIG &&
+                                    VOICE_X10_CONFIG.enabled &&
+                                    (VOICE_X10_CONFIG.bypassProcessing || x10Overdrive || x10Gain > 1.05)
+                                );
+                                if (origApply && !shakazBypass && !track.__landerIsVirtualOutTrack) {
+                                    const safeC = {};
+                                    if (typeof nextC.echoCancellation === "boolean") safeC.echoCancellation = nextC.echoCancellation;
+                                    if (typeof nextC.noiseSuppression === "boolean") safeC.noiseSuppression = nextC.noiseSuppression;
+                                    if (typeof nextC.autoGainControl === "boolean") safeC.autoGainControl = nextC.autoGainControl;
+                                    if (Object.keys(safeC).length > 0) {
+                                        return Promise.resolve(origApply(safeC)).catch(() => {});
+                                    }
+                                }
+                            }
+                        } catch (_) {}
                         return Promise.resolve();
                     };
                 }
@@ -867,7 +913,26 @@ enum DesktopIdentityScripts {
                     const modeOpts = (ctxDef && ctxDef.modeOptions && typeof ctxDef.modeOptions === "object") ? ctxDef.modeOptions : (state.modeOptions || null);
                     const vadAuto = (modeOpts && typeof modeOpts.autoThreshold === "boolean") ? modeOpts.autoThreshold : null;
                     const vadThresholdDb = (modeOpts && typeof modeOpts.threshold === "number" && Number.isFinite(modeOpts.threshold)) ? modeOpts.threshold : null;
-                    return { rawVol, inputDev, outputDev, rawOutVol, localMutes, localVolumes, vadAuto, vadThresholdDb };
+                    const noiseSuppression = (ctxDef && typeof ctxDef.noiseSuppression === "boolean") ? ctxDef.noiseSuppression : null;
+                    const noiseCancellation = (ctxDef && typeof ctxDef.noiseCancellation === "boolean") ? ctxDef.noiseCancellation : null;
+                    const echoCancellation = (ctxDef && typeof ctxDef.echoCancellation === "boolean") ? ctxDef.echoCancellation : null;
+                    const autoGainControl = (ctxDef && typeof ctxDef.automaticGainControl === "boolean") ? ctxDef.automaticGainControl : null;
+                    const inputProfile = (ctxDef && typeof ctxDef.activeInputProfile === "string") ? ctxDef.activeInputProfile : null;
+                    return {
+                        rawVol,
+                        inputDev,
+                        outputDev,
+                        rawOutVol,
+                        localMutes,
+                        localVolumes,
+                        vadAuto,
+                        vadThresholdDb,
+                        noiseSuppression,
+                        noiseCancellation,
+                        echoCancellation,
+                        autoGainControl,
+                        inputProfile
+                    };
                 } catch (_) {
                     return null;
                 }
@@ -1005,12 +1070,55 @@ enum DesktopIdentityScripts {
                     try { window.__landerSyncNativeAudioState(); } catch (_) {}
                 }
             };
+            window.__landerDiscordVoicePrefs = window.__landerDiscordVoicePrefs || {
+                noiseSuppression: true,
+                echoCancellation: true,
+                autoGainControl: true,
+                noiseCancellation: false,
+                inputProfile: "custom"
+            };
+            window.__landerApplyVoicePrefs = function (patch) {
+                if (!patch || typeof patch !== "object") return;
+                const prefs = window.__landerDiscordVoicePrefs;
+                let changed = false;
+                if (typeof patch.noiseSuppression === "boolean" && prefs.noiseSuppression !== patch.noiseSuppression) {
+                    prefs.noiseSuppression = patch.noiseSuppression;
+                    changed = true;
+                }
+                if (typeof patch.noiseCancellation === "boolean" && prefs.noiseCancellation !== patch.noiseCancellation) {
+                    prefs.noiseCancellation = patch.noiseCancellation;
+                    changed = true;
+                }
+                if (typeof patch.echoCancellation === "boolean" && prefs.echoCancellation !== patch.echoCancellation) {
+                    prefs.echoCancellation = patch.echoCancellation;
+                    changed = true;
+                }
+                if (typeof patch.autoGainControl === "boolean" && prefs.autoGainControl !== patch.autoGainControl) {
+                    prefs.autoGainControl = patch.autoGainControl;
+                    changed = true;
+                }
+                if (typeof patch.inputProfile === "string" && patch.inputProfile && prefs.inputProfile !== patch.inputProfile) {
+                    prefs.inputProfile = patch.inputProfile;
+                    changed = true;
+                }
+                if (changed && typeof window.__landerSyncNativeAudioState === "function") {
+                    try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                }
+            };
+
             window.__landerApplyMediaEngineSnapshot = function (info) {
                 try {
                     if (!info) return;
                     if (typeof info.vadAuto === "boolean" || typeof info.vadThresholdDb === "number") {
                         window.__landerSetDiscordVad(info.vadAuto, info.vadThresholdDb);
                     }
+                    window.__landerApplyVoicePrefs({
+                        noiseSuppression: info.noiseSuppression,
+                        noiseCancellation: info.noiseCancellation,
+                        echoCancellation: info.echoCancellation,
+                        autoGainControl: info.autoGainControl,
+                        inputProfile: info.inputProfile
+                    });
                     if (typeof info.rawOutVol === "number" && info.rawOutVol >= 0 && info.rawOutVol <= 200) {
                         window.__landerSetDiscordOutputVol(info.rawOutVol / 100.0);
                     }
@@ -1680,6 +1788,48 @@ enum DesktopIdentityScripts {
                             window.__yexSelfDeaf = action.deaf;
                             notifyHookTxGate();
                         }
+                    } else if (t === "AUDIO_SET_NOISE_SUPPRESSION") {
+                        if (typeof action.enabled === "boolean") {
+                            window.__landerApplyVoicePrefs({ noiseSuppression: action.enabled });
+                        }
+                    } else if (t === "AUDIO_SET_NOISE_CANCELLATION") {
+                        if (typeof action.enabled === "boolean") {
+                            window.__landerApplyVoicePrefs({ noiseCancellation: action.enabled });
+                            if (action.enabled) {
+                                // v12.23 Jetsam guard: shed cached chat bitmaps before Krisp WASM AudioWorklet allocates RAM
+                                try { postNative(NATIVE_HANDLER, { event: "chatNavInVC" }); } catch (_) {}
+                            }
+                        }
+                    } else if (t === "AUDIO_SET_ECHO_CANCELLATION") {
+                        if (typeof action.enabled === "boolean") {
+                            window.__landerApplyVoicePrefs({ echoCancellation: action.enabled });
+                        }
+                    } else if (t === "AUDIO_SET_AUTOMATIC_GAIN_CONTROL") {
+                        if (typeof action.enabled === "boolean") {
+                            window.__landerApplyVoicePrefs({ autoGainControl: action.enabled });
+                        }
+                    } else if (t === "AUDIO_SET_ACTIVE_INPUT_PROFILE" || t === "AUDIO_SET_INPUT_PROFILE") {
+                        const prof = String(action.inputProfile || action.profile || "").toLowerCase();
+                        if (prof) {
+                            window.__landerApplyVoicePrefs({ inputProfile: prof });
+                            if (prof.includes("studio")) {
+                                window.__landerApplyVoicePrefs({
+                                    noiseSuppression: false,
+                                    noiseCancellation: false,
+                                    echoCancellation: false,
+                                    autoGainControl: false
+                                });
+                            } else if (prof.includes("voice") || prof.includes("isolation")) {
+                                window.__landerApplyVoicePrefs({
+                                    noiseSuppression: true,
+                                    noiseCancellation: true,
+                                    echoCancellation: true,
+                                    autoGainControl: true
+                                });
+                            }
+                        }
+                        // v12.23 Jetsam guard: flush bitmap cache proactively on Input Profile transitions
+                        try { postNative(NATIVE_HANDLER, { event: "chatNavInVC" }); } catch (_) {}
                     } else if (t === "AUDIO_TOGGLE_SELF_MUTE" || t === "AUDIO_TOGGLE_SELF_DEAF") {
                         if (cachedMediaEngineStore) {
                             setTimeout(() => {
@@ -1718,6 +1868,12 @@ enum DesktopIdentityScripts {
                         disp.subscribe("AUDIO_TOGGLE_SELF_MUTE", handleFluxAudioAction);
                         disp.subscribe("AUDIO_SET_SELF_DEAF", handleFluxAudioAction);
                         disp.subscribe("AUDIO_TOGGLE_SELF_DEAF", handleFluxAudioAction);
+                        disp.subscribe("AUDIO_SET_NOISE_SUPPRESSION", handleFluxAudioAction);
+                        disp.subscribe("AUDIO_SET_NOISE_CANCELLATION", handleFluxAudioAction);
+                        disp.subscribe("AUDIO_SET_ECHO_CANCELLATION", handleFluxAudioAction);
+                        disp.subscribe("AUDIO_SET_AUTOMATIC_GAIN_CONTROL", handleFluxAudioAction);
+                        disp.subscribe("AUDIO_SET_ACTIVE_INPUT_PROFILE", handleFluxAudioAction);
+                        disp.subscribe("AUDIO_SET_INPUT_PROFILE", handleFluxAudioAction);
                     } catch (_) {}
                     try {
                         if (!disp.__landerDispatchWrapped) {
@@ -2928,16 +3084,27 @@ enum DesktopIdentityScripts {
                             ? Math.max(0.0, Math.min(300.0, window.__landerRemoteVoiceBoostPct))
                             : 100.0;
                         var effRemoteGain = Math.max(0.0, Math.min(3.0, outVol * (boostPct / 100.0)));
+                        var vp = window.__landerDiscordVoicePrefs || {};
+                        var effSelfMute = Boolean(
+                            window.__landerVoiceSelfMute ||
+                            window.__landerDiscordSelfMuted ||
+                            window.__yexSelfMuted ||
+                            window.__landerHookAllMuted ||
+                            (window.__landerHookMicHardMuted && !window.__landerHookMp3Playing)
+                        );
                         h.postMessage({
                             op: "nativeState",
-                            selfMute: Boolean(window.__landerVoiceSelfMute),
+                            selfMute: effSelfMute,
                             selfDeaf: Boolean(window.__landerVoiceSelfDeaf),
                             remoteGain: effRemoteGain,
                             vadAuto: window.__landerDiscordVadAuto !== false,
                             vadThresholdDb: (typeof window.__landerDiscordVadThresholdDb === "number" && isFinite(window.__landerDiscordVadThresholdDb))
                                 ? window.__landerDiscordVadThresholdDb
                                 : -50.0,
-                            mp3Playing: Boolean(window.__landerHookMp3Playing)
+                            mp3Playing: Boolean(window.__landerHookMp3Playing),
+                            noiseSuppression: vp.noiseSuppression !== false,
+                            echoCancellation: vp.echoCancellation !== false,
+                            autoGainControl: vp.autoGainControl !== false
                         }).catch(function () {});
                     } catch (_) {}
                 }
@@ -3041,17 +3208,28 @@ enum DesktopIdentityScripts {
                                         window.__landerMasterTxBus = entry;
                                     }
                                 }
-                            } else if (dest && typeof AnalyserNode !== "undefined" && dest instanceof AnalyserNode && typeof MediaStreamAudioSourceNode !== "undefined" && this instanceof MediaStreamAudioSourceNode) {
-                                var ms = this.mediaStream;
-                                var isLocal = Boolean(ms && (ms.__landerIsLocalMic || (window.BienNodes && window.BienNodes.dest && window.BienNodes.dest.stream === ms)));
-                                if (!isLocal && ms && typeof ms.getAudioTracks === "function") {
-                                    var trs = ms.getAudioTracks();
-                                    for (var ti = 0; ti < trs.length; ti++) {
-                                        if (trs[ti] && trs[ti].__landerIsLocalMic) { isLocal = true; break; }
+                            } else if (dest && typeof dest === "object") {
+                                var srcIsLocal = Boolean(this.__landerIsLocalMicNode);
+                                if (!srcIsLocal && typeof MediaStreamAudioSourceNode !== "undefined" && this instanceof MediaStreamAudioSourceNode) {
+                                    var ms = this.mediaStream;
+                                    srcIsLocal = Boolean(ms && (ms.__landerIsLocalMic || (window.BienNodes && window.BienNodes.dest && window.BienNodes.dest.stream === ms)));
+                                    if (!srcIsLocal && ms && typeof ms.getAudioTracks === "function") {
+                                        var trs = ms.getAudioTracks();
+                                        for (var ti = 0; ti < trs.length; ti++) {
+                                            if (trs[ti] && trs[ti].__landerIsLocalMic) { srcIsLocal = true; break; }
+                                        }
                                     }
+                                    if (srcIsLocal) this.__landerIsLocalMicNode = true;
                                 }
-                                if (isLocal) {
-                                    dest.__landerIsDiscordMicAnalyser = true;
+                                if (srcIsLocal) {
+                                    // v12.23: Propagate local mic ancestry through Krisp AudioWorkletNode / GainNode / BiquadFilterNode
+                                    // so Discord Web's Input Sensitivity & VAD AnalyserNode is ALWAYS tagged even with Krisp ON!
+                                    if (!(dest instanceof MediaStreamAudioDestinationNode) && dest !== (dest.context && dest.context.destination)) {
+                                        dest.__landerIsLocalMicNode = true;
+                                    }
+                                    if (typeof AnalyserNode !== "undefined" && dest instanceof AnalyserNode) {
+                                        dest.__landerIsDiscordMicAnalyser = true;
+                                    }
                                 }
                             }
                         } catch (_) {}
@@ -3066,36 +3244,55 @@ enum DesktopIdentityScripts {
                         origGetFloatFreq.call(this, arr);
                         if (!arr || !arr.length) return;
                         try {
-                            // 1) Clamp >= 0 dB FFT bins (from >0 dBFS Shakaz Float32) to -0.5 dB so Discord Web's
-                            //    `t[e] > n && t[e] < 0` check NEVER discards >0 dBFS speech!
-                            for (var fi = 0; fi < arr.length; fi++) {
-                                if (arr[fi] >= 0) arr[fi] = -0.5;
+                            var isMicAn = Boolean(this.__landerIsDiscordMicAnalyser);
+                            var hardMuted = Boolean(
+                                window.__landerVoiceSelfMute ||
+                                window.__landerDiscordSelfMuted ||
+                                window.__yexSelfMuted ||
+                                window.__landerHookAllMuted ||
+                                (window.__landerHookMicHardMuted && !window.__landerHookMp3Playing)
+                            );
+                            if (isMicAn && hardMuted) {
+                                // v12.23: Zero EVERY bin (including DC bins 0..3!) so Input Sensitivity bar & green ring drop to 0% immediately!
+                                for (var mi = 0; mi < arr.length; mi++) arr[mi] = -100;
+                                return;
                             }
-                            // 2) For Discord Web's local mic VAD AnalyserNode while Native UDP is active:
-                            //    NEVER inject raw time-domain peakDb (which is +20 dB hotter than FFT bins and pegged
-                            //    Discord's Input Level bar to 100% green even on silence!). Only enforce hard mute, or
-                            //    inject calibrated RMS-equivalent FFT bins if WebKit's cloned track stalled silent while
-                            //    real >0 dBFS / MP3 / voice RMS is actively transmitting.
-                            if (this.__landerIsDiscordMicAnalyser && window.__landerNativeVoiceStats && window.__landerNativeVoiceStats.ready) {
-                                if (window.__landerVoiceSelfMute || (window.__landerHookMicHardMuted && !window.__landerHookMp3Playing)) {
-                                    for (var mi = 4; mi < arr.length; mi++) arr[mi] = -100;
-                                } else {
-                                    var fresh = (Date.now() - (window.__landerLiveTxPeakAt || 0)) < 240;
-                                    var liveRmsDb = fresh ? Number(window.__landerLiveTxRmsDb) : -80;
-                                    var livePeakDb = fresh ? Number(window.__landerLiveTxPeakDb) : -80;
-                                    var maxExisting = -100;
-                                    var hiCheck = Math.min(arr.length, 32);
-                                    for (var ci = 4; ci < hiCheck; ci++) {
-                                        if (arr[ci] > maxExisting) maxExisting = arr[ci];
-                                    }
-                                    // v12.22: ONLY inject fallback bins when WebKit's cloned AnalyserNode actually stalled
-                                    // silent (maxExisting <= -92). NEVER override live FFT bins just because livePeakDb > 0!
-                                    if (maxExisting <= -92 && fresh && isFinite(liveRmsDb) && liveRmsDb > -52) {
-                                        var injectDb = Math.min(-12.0, Math.max(-72, liveRmsDb - 10.0));
-                                        var hi = Math.min(arr.length, 24);
-                                        for (var bi = 4; bi < hi; bi++) {
-                                            if (!(arr[bi] > injectDb && arr[bi] < 0)) arr[bi] = injectDb;
-                                        }
+
+                            var fresh = (Date.now() - (window.__landerLiveTxPeakAt || 0)) < 240;
+                            var liveRmsDb = fresh ? Number(window.__landerLiveTxRmsDb) : -80;
+                            var allowHotClamp = Boolean(fresh && isFinite(liveRmsDb) && liveRmsDb > -42 && !hardMuted);
+
+                            // 1) Sanitize non-finite / DC / Krisp rail overflow bins so Input Sensitivity NEVER pegs 100% green on silence!
+                            for (var fi = 0; fi < arr.length; fi++) {
+                                var v = arr[fi];
+                                if (!isFinite(v)) {
+                                    arr[fi] = -100;
+                                } else if (isMicAn && fi < 2) {
+                                    // Suppress DC / sub-25Hz bin offset from pinning Discord's sensitivity meter
+                                    if (v > -65) arr[fi] = -65;
+                                } else if (v >= 0) {
+                                    // Only clamp genuine live >0 dBFS Shakaz speech peaks; treat overflow/DC rail as -100 dB!
+                                    arr[fi] = (allowHotClamp && v < 36) ? -0.5 : -100;
+                                }
+                            }
+
+                            // 2) For Discord Web's local mic VAD & Sensitivity AnalyserNode while Native UDP is active:
+                            if (isMicAn && window.__landerNativeVoiceStats && window.__landerNativeVoiceStats.ready) {
+                                var maxExisting = -100;
+                                var hiCheck = Math.min(arr.length, 32);
+                                for (var ci = 2; ci < hiCheck; ci++) {
+                                    if (arr[ci] > maxExisting) maxExisting = arr[ci];
+                                }
+                                // If calibrated live mic RMS is truly silent (<= -68 dB) while FFT is stuck hot (e.g. Krisp rail),
+                                // drop bins cleanly to -100 dB so the bar & green ring NEVER lock at max!
+                                if (fresh && isFinite(liveRmsDb) && liveRmsDb <= -68 && maxExisting > -35) {
+                                    for (var si = 0; si < arr.length; si++) arr[si] = -100;
+                                } else if (maxExisting <= -92 && fresh && isFinite(liveRmsDb) && liveRmsDb > -52) {
+                                    // Fallback ONLY when WebKit's cloned AnalyserNode stalled silent during real speech
+                                    var injectDb = Math.min(-12.0, Math.max(-72, liveRmsDb - 10.0));
+                                    var hi = Math.min(arr.length, 24);
+                                    for (var bi = 4; bi < hi; bi++) {
+                                        if (!(arr[bi] > injectDb && arr[bi] < 0)) arr[bi] = injectDb;
                                     }
                                 }
                             }
@@ -4332,12 +4529,20 @@ enum DesktopIdentityScripts {
                     delete rawAudio.sampleRate;
                     delete rawAudio.sampleSize;
                 } else {
-                    // v12.18 SAFARI-IDENTICAL CLEAN MIC:
-                    // Keep Apple WebKit's native VoiceIO noiseSuppression + echoCancellation + autoGainControl
-                    // enabled on normal calls so non-BT audio matches Safari 1:1 (zero raw fan bleed!).
-                    rawAudio.noiseSuppression = true;
-                    rawAudio.echoCancellation = true;
-                    rawAudio.autoGainControl = true;
+                    // v12.23: Respect Discord's real Voice Settings (Noise Suppression, Echo Cancellation, AGC)!
+                    const vp = window.__landerDiscordVoicePrefs || {};
+                    const reqNS = typeof rawAudio.noiseSuppression === "boolean"
+                        ? rawAudio.noiseSuppression
+                        : (vp.noiseSuppression !== false);
+                    const reqEC = typeof rawAudio.echoCancellation === "boolean"
+                        ? rawAudio.echoCancellation
+                        : (vp.echoCancellation !== false);
+                    const reqAGC = typeof rawAudio.autoGainControl === "boolean"
+                        ? rawAudio.autoGainControl
+                        : (vp.autoGainControl !== false);
+                    rawAudio.noiseSuppression = reqNS;
+                    rawAudio.echoCancellation = reqEC;
+                    rawAudio.autoGainControl = reqAGC;
                 }
                 return Object.assign({}, constraints, { audio: rawAudio });
             }
@@ -4651,14 +4856,15 @@ enum DesktopIdentityScripts {
                         try {
                             const baseSettings = typeof track.getSettings === "function" ? track.getSettings() : {};
                             track.getSettings = function () {
+                                const vp = window.__landerDiscordVoicePrefs || {};
                                 return Object.assign({}, baseSettings, {
                                     deviceId: "default",
                                     groupId: "lander-yeti-x",
                                     channelCount: 2,
                                     sampleRate: 48000,
-                                    autoGainControl: false,
-                                    echoCancellation: false,
-                                    noiseSuppression: false
+                                    autoGainControl: Boolean(vp.autoGainControl),
+                                    echoCancellation: Boolean(vp.echoCancellation),
+                                    noiseSuppression: Boolean(vp.noiseSuppression)
                                 });
                             };
                         } catch (_) {}
@@ -4671,9 +4877,15 @@ enum DesktopIdentityScripts {
                     }
                 }
 
+                let pendingAudioGUMPromise = null;
+
                 async function acquireRawUncappedMedia(constraints) {
                     const wantsAudio = Boolean(constraints && constraints.audio);
                     const wantsVideo = Boolean(constraints && constraints.video);
+                    if (wantsAudio && !wantsVideo && pendingAudioGUMPromise) {
+                        try { await pendingAudioGUMPromise; } catch (_) {}
+                    }
+                    const execAcquire = async () => {
                     if (wantsAudio && typeof window.__landerEnsureWebpackHooks === "function") {
                         try { window.__landerEnsureWebpackHooks(); } catch (_) {}
                     }
@@ -4779,6 +4991,19 @@ enum DesktopIdentityScripts {
                         }
                         throw err1;
                     }
+                    };
+                    if (wantsAudio && !wantsVideo) {
+                        const run = execAcquire();
+                        pendingAudioGUMPromise = run;
+                        try {
+                            return await run;
+                        } finally {
+                            if (pendingAudioGUMPromise === run) {
+                                pendingAudioGUMPromise = null;
+                            }
+                        }
+                    }
+                    return await execAcquire();
                 }
 
                 // Universal Self-Healing Promoter: if WebKit's GPUProcess getUserMedia stream
@@ -6433,12 +6658,21 @@ enum DesktopIdentityScripts {
                 window.visualViewport.addEventListener("resize", onVisualViewportShift, { passive: true });
             }
 
-            // v12.16 Effortless tap-outside keyboard dismissal on iOS (never interferes with scrolling or buttons)
+            // v12.23 Safe tap-outside keyboard dismissal on iOS:
+            // NEVER treat [role='combobox'], <select>, checkboxes, radios, or sliders as text keyboards,
+            // and NEVER blur before React's click fires on [role='option'] / [role='listbox'] / [role='switch']!
             try {
                 let kbTapX = 0, kbTapY = 0;
-                const isEditableNode = (n) => {
+                const isTextKeyboardNode = (n) => {
                     if (!n || n.nodeType !== 1) return false;
-                    if (n.closest && n.closest("input, textarea, select, [contenteditable='true'], [role='textbox'], [role='combobox'], [role='searchbox']")) {
+                    if (n.closest && n.closest("textarea, [contenteditable='true'], [role='textbox'], [role='searchbox'], input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='button']):not([type='submit']):not([type='reset']):not([type='file']):not([type='color']):not([type='hidden'])")) {
+                        return true;
+                    }
+                    return false;
+                };
+                const isInteractiveControlNode = (n) => {
+                    if (!n || n.nodeType !== 1) return false;
+                    if (n.closest && n.closest("button, [role='button'], [role='option'], [role='listbox'], [role='menu'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox'], [role='combobox'], [role='switch'], [role='checkbox'], [role='radio'], [role='slider'], [role='tab'], label, a, [class*='popout'], [class*='select'], [class*='emoji'], [class*='attachButton'], [class*='submitButton']")) {
                         return true;
                     }
                     return false;
@@ -6450,14 +6684,11 @@ enum DesktopIdentityScripts {
                 document.addEventListener("touchend", (e) => {
                     try {
                         const ae = document.activeElement;
-                        if (!ae || !isEditableNode(ae)) return;
+                        if (!ae || !isTextKeyboardNode(ae)) return;
                         const t = e.changedTouches && e.changedTouches[0];
                         if (t && (Math.abs(t.clientX - kbTapX) > 12 || Math.abs(t.clientY - kbTapY) > 12)) return;
                         const target = e.target;
-                        if (isEditableNode(target)) return;
-                        if (target && target.closest && target.closest("button, [role='button'], [class*='emoji'], [class*='attachButton'], [class*='submitButton']")) {
-                            return;
-                        }
+                        if (isTextKeyboardNode(target) || isInteractiveControlNode(target)) return;
                         if (typeof ae.blur === "function") ae.blur();
                     } catch (_) {}
                 }, { capture: true, passive: true });
