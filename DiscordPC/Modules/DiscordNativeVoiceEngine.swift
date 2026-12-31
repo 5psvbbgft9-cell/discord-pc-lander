@@ -1321,7 +1321,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             lastTxSentAt = CFAbsoluteTimeGetCurrent()
         } else if lastSpeakingState {
             quietFrameStreak += 1
-            if quietFrameStreak <= hangFrames && dspGain >= 0.01 {
+            if quietFrameStreak <= hangFrames && effGain >= 0.01 {
                 conn.send(content: Data(outPkt[0..<pktLen]), completion: .contentProcessed { _ in })
                 lastTxSentAt = CFAbsoluteTimeGetCurrent()
             } else {
@@ -1553,16 +1553,20 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 self.audioEngine = nil
             }
             self.sourceNode = nil
-            if hadStandaloneEngine && !self.isActive && !self.isUnifiedHostActive && !DiscordVoiceModule.shared.isBluetoothConnected {
-                // v12.31: Hand AVAudioSession cleanly back to iOS WebKit hardware VoiceProcessingIO (.voiceChat)
-                // when switching from Shakaz UDP back to Safari Real WebRTC on speaker/wired headphones!
-                let session = AVAudioSession.sharedInstance()
-                if session.mode == .default {
-                    var restoreOpts: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
-                    if DiscordPreferences.shared.speakerRoutePreferred && DiscordPreferences.shared.audioOutputRoute != .receiver {
-                        restoreOpts.insert(.defaultToSpeaker)
+            if hadStandaloneEngine && !self.isActive && !self.isUnifiedHostActive {
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isActive, !self.isUnifiedHostActive else { return }
+                    guard !DiscordVoiceModule.shared.isBluetoothConnected else { return }
+                    // v12.31: Hand AVAudioSession cleanly back to iOS WebKit hardware VoiceProcessingIO (.voiceChat)
+                    // when switching from Shakaz UDP back to Safari Real WebRTC on speaker/wired headphones!
+                    let session = AVAudioSession.sharedInstance()
+                    if session.mode == .default {
+                        var restoreOpts: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
+                        if DiscordPreferences.shared.speakerRoutePreferred && DiscordPreferences.shared.audioOutputRoute != .receiver {
+                            restoreOpts.insert(.defaultToSpeaker)
+                        }
+                        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: restoreOpts)
                     }
-                    try? session.setCategory(.playAndRecord, mode: .voiceChat, options: restoreOpts)
                 }
             }
         }
