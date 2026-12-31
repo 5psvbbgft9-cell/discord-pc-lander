@@ -1060,7 +1060,7 @@ enum DesktopIdentityScripts {
                     changed = true;
                 }
                 if (typeof threshDb === "number" && Number.isFinite(threshDb)) {
-                    const cl = Math.max(-75.0, Math.min(-5.0, threshDb));
+                    const cl = Math.max(-100.0, Math.min(0.0, threshDb));
                     if (Math.abs((window.__landerDiscordVadThresholdDb || -50.0) - cl) > 0.25) {
                         window.__landerDiscordVadThresholdDb = cl;
                         changed = true;
@@ -3092,6 +3092,9 @@ enum DesktopIdentityScripts {
                             window.__landerHookAllMuted ||
                             (window.__landerHookMicHardMuted && !window.__landerHookMp3Playing)
                         );
+                        var effNS = (vp.noiseSuppression === undefined && vp.noiseCancellation === undefined)
+                            ? true
+                            : Boolean(vp.noiseSuppression || vp.noiseCancellation);
                         h.postMessage({
                             op: "nativeState",
                             selfMute: effSelfMute,
@@ -3102,7 +3105,7 @@ enum DesktopIdentityScripts {
                                 ? window.__landerDiscordVadThresholdDb
                                 : -50.0,
                             mp3Playing: Boolean(window.__landerHookMp3Playing),
-                            noiseSuppression: vp.noiseSuppression !== false,
+                            noiseSuppression: effNS,
                             echoCancellation: vp.echoCancellation !== false,
                             autoGainControl: vp.autoGainControl !== false
                         }).catch(function () {});
@@ -3442,7 +3445,14 @@ enum DesktopIdentityScripts {
                                 if (rv > 0.00001) rmsDb = Math.max(-80, Math.min(20, 20 * Math.log10(rv)));
                             }
                         } catch (_) {}
-                        if (window.__landerVoiceSelfMute) {
+                        var isHardMuted = Boolean(
+                            window.__landerVoiceSelfMute ||
+                            window.__landerDiscordSelfMuted ||
+                            window.__yexSelfMuted ||
+                            window.__landerHookAllMuted ||
+                            (window.__landerHookMicHardMuted && !window.__landerHookMp3Playing)
+                        );
+                        if (isHardMuted) {
                             window.__landerLiveTxPeakDb = -80;
                             window.__landerLiveTxRmsDb = -80;
                             window.__landerLiveTxPeakAt = 0;
@@ -3463,8 +3473,8 @@ enum DesktopIdentityScripts {
                             window.__landerShakazTapStats.peakDb = inDb;
                             window.__landerShakazTapStats.peakAt = nowPeakMs;
                         }
-                        if (pk >= 0.00025) { quietBatches = 0; }
-                        else { quietBatches++; if (quietBatches > 15) return; }
+                        if (pk >= 0.0008 || window.__landerHookMp3Playing) { quietBatches = 0; }
+                        else { quietBatches++; if (quietBatches > 12) return; }
                         if (inFlight >= 6) return;
                         inFlight++;
                         try {
@@ -3967,7 +3977,7 @@ enum DesktopIdentityScripts {
                                 return;
                             }
                             if (nativeConnected) {
-                                var wantMs = (document.hidden || window.__landerDualDCBg) ? 900 : 140;
+                                var wantMs = (document.hidden || window.__landerDualDCBg) ? 1100 : 220;
                                 if (currentPollMs !== wantMs) {
                                     schedulePolling(wantMs);
                                     return;
@@ -4529,11 +4539,14 @@ enum DesktopIdentityScripts {
                     delete rawAudio.sampleRate;
                     delete rawAudio.sampleSize;
                 } else {
-                    // v12.23: Respect Discord's real Voice Settings (Noise Suppression, Echo Cancellation, AGC)!
+                    // v12.25: Respect Discord's real Voice Settings (Noise Suppression / Krisp, Echo Cancellation, AGC)!
                     const vp = window.__landerDiscordVoicePrefs || {};
+                    const vpNS = (vp.noiseSuppression === undefined && vp.noiseCancellation === undefined)
+                        ? true
+                        : Boolean(vp.noiseSuppression || vp.noiseCancellation);
                     const reqNS = typeof rawAudio.noiseSuppression === "boolean"
                         ? rawAudio.noiseSuppression
-                        : (vp.noiseSuppression !== false);
+                        : vpNS;
                     const reqEC = typeof rawAudio.echoCancellation === "boolean"
                         ? rawAudio.echoCancellation
                         : (vp.echoCancellation !== false);
@@ -4586,8 +4599,8 @@ enum DesktopIdentityScripts {
                     "    this.primed = false;",
                     "    this.lastOut = 0.0;",
                     "    this.muted = false;",
-                    "    this.targetPre = Math.max(512, Math.round((sampleRate || 48000) * 0.032));",
-                    "    this.maxLag = Math.max(4096, Math.round((sampleRate || 48000) * 0.140));",
+                    "    this.targetPre = Math.max(2560, Math.round((sampleRate || 48000) * 0.056));",
+                    "    this.maxLag = Math.max(6144, Math.round((sampleRate || 48000) * 0.180));",
                     "    this.port.onmessage = (e) => {",
                     "      const d = e.data;",
                     "      if (!d) return;",
@@ -5036,7 +5049,7 @@ enum DesktopIdentityScripts {
                                     sampleRate: 48000,
                                     autoGainControl: Boolean(vp.autoGainControl),
                                     echoCancellation: Boolean(vp.echoCancellation),
-                                    noiseSuppression: Boolean(vp.noiseSuppression)
+                                    noiseSuppression: Boolean(vp.noiseSuppression || vp.noiseCancellation)
                                 });
                             };
                         } catch (_) {}
@@ -6332,15 +6345,16 @@ enum DesktopIdentityScripts {
                     "  --ios-safe-left: 0px;",
                     "  --ios-safe-right: 0px;",
                     "}",
-                    "/* iOS v12.12 Ultra-Fluid 60 FPS GPU Diet + Instant Modals/Edit Channel + Dual-DC Background Freeze (100% preserves green speaking rings!) */",
+                    "/* iOS v12.25 Ultra-Fluid 60/120 FPS GPU Diet + Instant Modals/Edit Channel + Dual-DC Background Freeze (100% preserves green speaking rings!) */",
                     "/* ZERO universal '*' or ':has()' selectors so opening Edit Channel / Settings / switching servers is instant! */",
                     "[class*='backdrop_'], [class*='blur_'], [class*='glass_'], [class*='popout_'], [class*='menu_'] { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; -webkit-filter: none !important; filter: none !important; }",
-                    "[class*='scroller_'] { -webkit-overflow-scrolling: touch !important; overscroll-behavior: contain !important; contain: layout style !important; }",
+                    "[class*='scroller_'] { -webkit-overflow-scrolling: touch !important; overscroll-behavior: contain !important; scroll-behavior: auto !important; contain: layout style !important; }",
                     "/* v12.13: NO content-visibility on chat messages (it caused cascading ResizeObserver relayouts on every channel switch) */",
                     "[class*='membersWrap_'], [class*='tile_'], [class*='participant_'], [class*='member_'], [class*='voiceUser_'] { contain: layout style !important; }",
-                    "[class*='messageListItem_'], [class*='channel_'], [class*='listItem_'], [class*='member_'], [class*='voiceUser_'], [class*='interactive_'], [class*='containerDefault_'] { transition: none !important; }",
+                    "[class*='messageListItem_'], [class*='channel_'], [class*='listItem_'], [class*='member_'], [class*='voiceUser_'], [class*='interactive_'], [class*='containerDefault_'] { transition: none !important; box-shadow: none !important; }",
                     "[class*='layer_'], [class*='standardSidebarView_'], [class*='modal_'], [class*='modalRoot_'], [class*='popout_'], [class*='menu_'], [class*='backdrop_'] { transition: none !important; animation: none !important; }",
                     "[class*='avatarDecoration_'], [class*='profileEffects_'], [class*='profileEffect_'], [class*='nameplate_'], [class*='effect_'] { display: none !important; animation: none !important; }",
+                    "[class*='shimmer_'], [class*='skeleton_'], [class*='typingDots_'], [class*='sparkles_'], [class*='confetti_'], [class*='lottie_'] { animation: none !important; }",
                     "html.lander-dc1-bg #app-mount { visibility: hidden !important; pointer-events: none !important; }",
                     "img { decoding: async; }",
                     "html, body, #app-mount {",

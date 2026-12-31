@@ -998,9 +998,12 @@ struct StealthHookWebView: UIViewRepresentable {
                 var lastPayload = ""
                 var lastRealKey = ""
                 while !Task.isCancelled {
-                    let sleepNs: UInt64 = (self?.isHookMinimized == true) ? 700_000_000 : 300_000_000
+                    // v12.25 FPS Diet: 500ms active / 1200ms minimized, and skip JS bridge entirely when idle outside VC!
+                    let sleepNs: UInt64 = (self?.isHookMinimized == true) ? 1_200_000_000 : 500_000_000
                     try? await Task.sleep(nanoseconds: sleepNs)
                     guard !Task.isCancelled, let self, let hookWV = self.hookWebView else { break }
+                    let nativeActive = DiscordNativeVoiceEngine.shared.isActive
+                    let voiceCallActive = DiscordVoiceModule.shared.isCallActive
                     if !self.isVisibleState
                         || self.isHookMinimized
                         || hookWV.isHidden
@@ -1009,13 +1012,13 @@ struct StealthHookWebView: UIViewRepresentable {
                         || self.controller.isScreenSharing
                         || UIApplication.shared.applicationState != .active
                         || CFAbsoluteTimeGetCurrent() < self.memoryWarningPauseUntil
-                        || self.isMeterInFlight {
+                        || self.isMeterInFlight
+                        || (!nativeActive && !voiceCallActive) {
                         continue
                     }
                     self.isMeterInFlight = true
                     let nativeStats = DiscordNativeVoiceEngine.shared.statsJSON()
                     let nativeReady = DiscordNativeVoiceEngine.shared.isTransportReady
-                    let nativeActive = DiscordNativeVoiceEngine.shared.isActive
                     let nativeErr = DiscordNativeVoiceEngine.shared.liveLastError
                     let nativeStage = DiscordNativeVoiceEngine.shared.liveStage
                     let nativeDiag = !nativeErr.isEmpty ? nativeErr : (nativeActive && !nativeReady ? nativeStage : "")

@@ -778,6 +778,9 @@ final class DiscordVoiceModule: ObservableObject {
             echoCancellation: syncedEchoCancellation,
             autoGainControl: syncedAutoGainControl
         )
+        if let isoUnit = nativeMicSoundIsolationUnit {
+            isoUnit.auAudioUnit.shouldBypassEffect = !syncedNoiseSuppression
+        }
     }
 
     func refreshMicOrientationIfNeeded() {
@@ -1413,11 +1416,14 @@ final class DiscordVoiceModule: ObservableObject {
         // Stage 1: Apple built-in Neural Engine AUSoundIsolation (kAudioUnitSubType_AUSoundIsolation / 'vois')
         //          inserted ONLY on the mic input branch inside AVAudioEngine (never touches A2DP output!).
         // Stage 2: Clean unity-gain RemoteIO fallback (never silent, never boosts background noise by +6 dB).
-        // v12.22 RESTORED ORIGINAL CLEAN MIC (v12.10 RemoteIO, ZERO VPIO, ZERO gate, ZERO muffling):
-        // Keeps the single unified AVAudioEngine (rxNode -> 48 kHz Stereo BT A2DP) + clean .bottom
-        // omnidirectional built-in mic directly into the original DC-blocker / 80 Hz HPF / +1.8 dB presence
-        // / 2.05x headroom chain at full 48 kHz (21 ms zero-drop FIFO IPC batching preserved).
-        _ = wantIsolation
+        // v12.25 REAL APPLE NEURAL ENGINE AUSoundIsolation (48 kHz BT A2DP Stereo, ZERO VPIO!)
+        // When user has Noise Suppression ON, attach Apple's hardware Neural Engine 'vois' unit on the
+        // mic branch with live `shouldBypassEffect = !syncedNoiseSuppression` so toggling Supresión de ruido
+        // in Discord Settings has an INSTANT, REAL audible effect with ZERO audio drop!
+        if wantIsolation && nativeMicIsolationStage < 2 {
+            beginAppleSoundIsolationEngine(btPresentNow: btPresentNow, generation: generation)
+            return
+        }
         beginDirectUnifiedAudioEngine(
             btPresentNow: btPresentNow,
             generation: generation,
@@ -1713,8 +1719,13 @@ final class DiscordVoiceModule: ObservableObject {
             tapFormat = nil
         }
 
-        // v12.21: Keep ~21 ms chunk cadence whether Apple VPIO runs at 48 kHz (1024) or 24 kHz (512).
-        let chunkSamples = hwFormat.sampleRate >= 40_000 ? 1024 : 512
+        if let isoUnit = attachedIsolationUnit {
+            isoUnit.auAudioUnit.shouldBypassEffect = !syncedNoiseSuppression
+        }
+
+        // v12.25 60 FPS IPC Optimization: 2048 samples (~42.6 ms at 48 kHz) halves WebKit XPC wakeups (23/s vs 47/s)
+        // while playing seamlessly through our AudioWorklet continuous ring buffer!
+        let chunkSamples = hwFormat.sampleRate >= 40_000 ? 2048 : 1024
         let bufferFrames = AVAudioFrameCount(chunkSamples)
         let chunkCallback = onNativeMicPCMChunk
         let counter = NativeMicChunkCounter()

@@ -80,6 +80,13 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private var autoVadMinFrames: Int = 0
     private var autoVadWarmupFrames: Int = 0
     private var autoVadSpeechStreak: Int = 0
+    private var txNoiseFloorDb: Float = -54.0
+    private var txNoiseMinA: Float = 0.0
+    private var txNoiseMinB: Float = 0.0
+    private var txNoiseMinFrames: Int = 0
+    private var txNsGain: Float = 1.0
+    private var txEchoGain: Float = 1.0
+    private var txDspScratch: [Float] = [Float](repeating: 0.0, count: 1920)
 
     // Lock-protected atomic flags shared across WKWebView IPC, UDP, and CoreAudio render thread
     private let stateLock = NSLock()
@@ -92,6 +99,10 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     private var _vadAuto: Bool = true
     private var _vadThresholdDb: Float = -50.0
     private var _mp3Playing: Bool = false
+    private var _noiseSuppression: Bool = true
+    private var _echoCancellation: Bool = true
+    private var _autoGainControl: Bool = true
+    private var _farEndRmsEnvelope: Float = 0.0
     private var _activeUDPConn: NWConnection? = nil
     private var _latestTxPeakDb: Float = -80.0
 
@@ -141,10 +152,40 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         return (_selfMute, _selfDeaf || _dualDCRemoteMuted, _remoteGain)
     }
 
-    private func readVadState() -> (vadAuto: Bool, vadThresholdDb: Float, mp3Playing: Bool) {
+    private func readVadState() -> (
+        vadAuto: Bool,
+        vadThresholdDb: Float,
+        mp3Playing: Bool,
+        noiseSuppression: Bool,
+        echoCancellation: Bool,
+        autoGainControl: Bool,
+        farEndRms: Float
+    ) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (_vadAuto, _vadThresholdDb, _mp3Playing)
+        return (
+            _vadAuto,
+            _vadThresholdDb,
+            _mp3Playing,
+            _noiseSuppression,
+            _echoCancellation,
+            _autoGainControl,
+            _farEndRmsEnvelope
+        )
+    }
+
+    private func updateFarEndRmsEnvelope(_ blockRms: Float) {
+        stateLock.lock()
+        if blockRms >= _farEndRmsEnvelope {
+            _farEndRmsEnvelope = _farEndRmsEnvelope * 0.30 + blockRms * 0.70
+        } else {
+            // ~220 ms room echo tail decay so acoustic echo doesn't leak right after remote speech stops
+            _farEndRmsEnvelope = _farEndRmsEnvelope * 0.92 + blockRms * 0.08
+            if _farEndRmsEnvelope < 0.0005 {
+                _farEndRmsEnvelope = 0.0
+            }
+        }
+        stateLock.unlock()
     }
 
     func setDualDCRemoteMuted(_ muted: Bool) {
@@ -204,10 +245,19 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             _vadAuto = va
         }
         if let vt = vadThresholdDb, vt.isFinite {
-            _vadThresholdDb = max(-75.0, min(-5.0, vt))
+            _vadThresholdDb = max(-100.0, min(0.0, vt))
         }
         if let mp = mp3Playing {
             _mp3Playing = mp
+        }
+        if let ns = noiseSuppression {
+            _noiseSuppression = ns
+        }
+        if let ec = echoCancellation {
+            _echoCancellation = ec
+        }
+        if let agc = autoGainControl {
+            _autoGainControl = agc
         }
         let ready = _isTransportReady
         let conn = _activeUDPConn
@@ -1049,65 +1099,112 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         var outPkt = [UInt8](repeating: 0, count: 1600)
         var peakDb: Float = -80.0
         var rmsDb: Float = -80.0
+        var txRmsLinear: Float = 0.0
         let floatCount = item.pcm.count / MemoryLayout<Float>.size
-        let pktLen: Int = item.pcm.withUnsafeBytes { rawBuf in
-            guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return 0 }
-            if floatCount > 0 {
-                var sumSq: Float = 0.0
-                let g = item.gain.isFinite ? item.gain : 1.0
-                var idx = 0
-                while idx < floatCount {
-                    let v = fPtr[idx] * g
-                    sumSq += v * v
-                    idx += 2
-                }
-                let countSampled = max(1, (floatCount + 1) / 2)
-                let rms = sqrtf(sumSq / Float(countSampled))
-                if rms > 0.00001 {
-                    rmsDb = max(-80.0, min(20.0, 20.0 * log10f(rms)))
-                }
+        guard floatCount > 0 else { return }
+
+        let vad = readVadState()
+        let baseG = item.gain.isFinite ? item.gain : 1.0
+
+        item.pcm.withUnsafeBytes { rawBuf in
+            guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return }
+            var sumSq: Float = 0.0
+            var idx = 0
+            while idx < floatCount {
+                let v = fPtr[idx] * baseG
+                sumSq += v * v
+                idx += 2
             }
-            return outPkt.withUnsafeMutableBytes { outBuf in
-                guard let oPtr = outBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return discord_rs_voice_encode_tx_packet(
-                    fPtr,
-                    floatCount,
-                    item.gain,
-                    item.bitrateBps,
-                    oPtr,
-                    outBuf.count,
-                    &peakDb
-                )
+            let countSampled = max(1, (floatCount + 1) / 2)
+            let rms = sqrtf(sumSq / Float(countSampled))
+            txRmsLinear = rms
+            if rms > 0.00001 {
+                rmsDb = max(-80.0, min(20.0, 20.0 * log10f(rms)))
             }
         }
-        setLatestTxPeakDb(peakDb)
-        guard pktLen > 0 else { return }
 
-        // v12.16 RMS-CALIBRATED DISCORD VOICE ACTIVITY SENSITIVITY:
-        // Discord Web compares FFT bin magnitude (not raw single-sample time-domain peaks, which are
-        // +14..+22 dB hotter on room noise!). Calibrating `vadLevelDb = rmsDb - 5.0` matches Discord's
-        // -100..0 dB Input Sensitivity slider 1:1 so background noise NEVER opens the gate!
-        let vad = readVadState()
-        // v12.20: Calibrated RMS VAD — cleanly follows NativeMicTapProcessor's true 0.0 silence (drops floor to -76 dB
-        // so already-gated BT speech NEVER gets double-chopped!) while still tracking room floor on non-BT calls.
-        let vadLevelDb: Float = max(-80.0, rmsDb - 1.0)
+        // v12.25 REAL TX VOICE PROCESSING (applied to ACTUAL UDP TX audio sent to remote listeners!):
+        // 1) Far-End Acoustic Echo Suppressor (honors Discord's "Cancelación de eco" toggle 1:1)
+        var echoThresholdBoostDb: Float = 0.0
+        if vad.echoCancellation && !vad.mp3Playing && vad.farEndRms > 0.0025 {
+            // Double-talk ratio: if local mic is quieter than far-end speaker * 1.45, suppress echo cleanly!
+            let echoCeiling = vad.farEndRms * 1.45
+            if txRmsLinear < echoCeiling {
+                let ratio = max(0.0 as Float, min(1.0 as Float, txRmsLinear / max(0.0001 as Float, echoCeiling)))
+                let targetEchoGain: Float = ratio < 0.55 ? 0.0 : (ratio - 0.55) * 0.45
+                txEchoGain = txEchoGain * 0.45 + targetEchoGain * 0.55
+                echoThresholdBoostDb = 14.0
+            } else {
+                // Strong near-end double-talk -> open smoothly
+                txEchoGain = txEchoGain * 0.35 + 1.0 * 0.65
+                echoThresholdBoostDb = 4.0
+            }
+        } else {
+            txEchoGain = txEchoGain * 0.35 + 1.0 * 0.65
+        }
+        if txEchoGain < 0.005 { txEchoGain = 0.0 }
+
+        // 2) Real-Time Adaptive Noise Suppressor (honors Discord's "Supresión de ruido / Krisp" toggle 1:1)
+        if vad.noiseSuppression && !vad.mp3Playing {
+            let sampleFloor = max(-76.0 as Float, rmsDb)
+            if sampleFloor < txNoiseMinA { txNoiseMinA = sampleFloor }
+            if sampleFloor < txNoiseMinB { txNoiseMinB = sampleFloor }
+            txNoiseMinFrames += 1
+            if txNoiseMinFrames >= 25 {
+                txNoiseMinFrames = 0
+                let minRef = min(txNoiseMinA, txNoiseMinB)
+                if minRef < -14.0 {
+                    let clampedMin = max(-74.0 as Float, min(-22.0 as Float, minRef))
+                    txNoiseFloorDb = txNoiseFloorDb * 0.35 + clampedMin * 0.65
+                }
+                txNoiseMinA = txNoiseMinB
+                txNoiseMinB = 0.0
+            } else if !lastSpeakingState && sampleFloor < txNoiseFloorDb {
+                txNoiseFloorDb = txNoiseFloorDb * 0.80 + sampleFloor * 0.20
+            }
+
+            let snrDb = rmsDb - txNoiseFloorDb
+            let targetNsGain: Float
+            if snrDb >= 10.5 {
+                targetNsGain = 1.0
+            } else if snrDb <= 4.0 {
+                targetNsGain = 0.0
+            } else {
+                let norm = (snrDb - 4.0) / 6.5
+                targetNsGain = norm * norm
+            }
+            let coeff: Float = targetNsGain > txNsGain ? 0.55 : 0.22
+            txNsGain += coeff * (targetNsGain - txNsGain)
+            if txNsGain < 0.005 { txNsGain = 0.0 }
+        } else {
+            txNsGain = 1.0
+        }
+
+        let dspGain = txNsGain * txEchoGain
+
+        // 3) 1:1 Calibrated Discord Input Sensitivity & Auto VAD (ZERO silent-screen leaks to remote listeners!)
+        let vadLevelDb: Float = max(-100.0, rmsDb - 8.0)
         let isActiveSpeech: Bool
         let hangFrames: Int
         if vad.mp3Playing {
             let openDb: Float = -64.0
             let closeDb: Float = -66.0
             hangFrames = 30
-            isActiveSpeech = lastSpeakingState ? (peakDb > closeDb) : (peakDb > openDb)
+            isActiveSpeech = lastSpeakingState ? (rmsDb > closeDb) : (rmsDb > openDb)
         } else if !vad.vadAuto {
-            let openDb = max(-72.0, min(-8.0, vad.vadThresholdDb))
-            let closeDb = openDb - 6.5
-            hangFrames = 20
-            isActiveSpeech = lastSpeakingState ? (vadLevelDb > closeDb) : (vadLevelDb > openDb)
+            let openDb = max(-100.0, min(0.0, vad.vadThresholdDb)) + echoThresholdBoostDb
+            let closeDb = openDb - 5.0
+            hangFrames = 14
+            if vad.vadThresholdDb >= -0.5 {
+                isActiveSpeech = false
+            } else {
+                isActiveSpeech = lastSpeakingState ? (vadLevelDb > closeDb) : (vadLevelDb > openDb)
+            }
         } else {
             let clampedSampleDb = max(-76.0 as Float, vadLevelDb)
             if clampedSampleDb < autoVadMinA { autoVadMinA = clampedSampleDb }
             if clampedSampleDb < autoVadMinB { autoVadMinB = clampedSampleDb }
-            if autoVadWarmupFrames < 12 {
+            if autoVadWarmupFrames < 10 {
                 autoVadWarmupFrames += 1
                 if clampedSampleDb < -18.0 {
                     let clampedSeed = max(-76.0 as Float, min(-24.0 as Float, clampedSampleDb))
@@ -1119,7 +1216,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 autoVadFloorDb = autoVadFloorDb * 0.80 + clampedSampleDb * 0.20
             }
             autoVadMinFrames += 1
-            if autoVadMinFrames >= 35 {
+            if autoVadMinFrames >= 30 {
                 autoVadMinFrames = 0
                 let minRef = min(autoVadMinA, autoVadMinB)
                 if minRef < -10.0 {
@@ -1129,16 +1226,18 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 autoVadMinA = autoVadMinB
                 autoVadMinB = 0.0
             }
-            let openDb = max(-58.0 as Float, min(-16.0 as Float, autoVadFloorDb + 10.0))
-            let closeDb = openDb - 6.5
-            hangFrames = 20
+            let marginDb: Float = vad.noiseSuppression ? 14.5 : 10.0
+            let minFloorDb: Float = vad.noiseSuppression ? -48.0 : -54.0
+            let openDb = max(minFloorDb, min(-12.0 as Float, autoVadFloorDb + marginDb)) + echoThresholdBoostDb
+            let closeDb = openDb - 5.0
+            hangFrames = vad.noiseSuppression ? 14 : 20
             if lastSpeakingState {
-                isActiveSpeech = (vadLevelDb > closeDb)
+                isActiveSpeech = (vadLevelDb > closeDb) && (dspGain >= 0.02)
                 if !isActiveSpeech { autoVadSpeechStreak = 0 }
-            } else if vadLevelDb > (openDb + 4.0) {
+            } else if vadLevelDb > (openDb + 3.5) && dspGain >= 0.05 {
                 autoVadSpeechStreak = 2
                 isActiveSpeech = true
-            } else if vadLevelDb > openDb {
+            } else if vadLevelDb > openDb && dspGain >= 0.05 {
                 autoVadSpeechStreak = min(10, autoVadSpeechStreak + 1)
                 isActiveSpeech = (autoVadSpeechStreak >= 2)
             } else {
@@ -1146,6 +1245,44 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 isActiveSpeech = false
             }
         }
+
+        // Fast-path silence: NEVER encode or send RTP packets when truly silent/gated (saves CPU + 100% silent on multi!)
+        if !isActiveSpeech && !lastSpeakingState {
+            setLatestTxPeakDb(-80.0)
+            refreshTelemetryIfNeeded(force: false)
+            return
+        }
+
+        if txDspScratch.count < floatCount {
+            txDspScratch = [Float](repeating: 0.0, count: floatCount)
+        }
+        let sampleDspGain: Float = vad.mp3Playing ? 1.0 : dspGain
+        let effGain = baseG * sampleDspGain
+        item.pcm.withUnsafeBytes { rawBuf in
+            guard let fPtr = rawBuf.bindMemory(to: Float.self).baseAddress else { return }
+            for i in 0..<floatCount {
+                txDspScratch[i] = fPtr[i] * sampleDspGain
+            }
+        }
+
+        let pktLen: Int = txDspScratch.withUnsafeBufferPointer { srcBuf in
+            guard let fPtr = srcBuf.baseAddress else { return 0 }
+            return outPkt.withUnsafeMutableBytes { outBuf in
+                guard let oPtr = outBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return discord_rs_voice_encode_tx_packet(
+                    fPtr,
+                    floatCount,
+                    baseG,
+                    item.bitrateBps,
+                    oPtr,
+                    outBuf.count,
+                    &peakDb
+                )
+            }
+        }
+        setLatestTxPeakDb(effGain < 0.005 ? -80.0 : peakDb)
+        guard pktLen > 0 else { return }
+
         if isActiveSpeech {
             quietFrameStreak = 0
             if !lastSpeakingState {
@@ -1167,7 +1304,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             lastTxSentAt = CFAbsoluteTimeGetCurrent()
         } else if lastSpeakingState {
             quietFrameStreak += 1
-            if quietFrameStreak <= hangFrames {
+            if quietFrameStreak <= hangFrames && dspGain >= 0.01 {
                 conn.send(content: Data(outPkt[0..<pktLen]), completion: .contentProcessed { _ in })
                 lastTxSentAt = CFAbsoluteTimeGetCurrent()
             } else {
@@ -1270,6 +1407,22 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             }
             let st = self.readAudioState()
             _ = discord_rs_voice_mix_rx_output(outL, outR, frames, st.remoteGain, st.selfDeaf)
+            if !st.selfDeaf && frames > 0 {
+                var sumSq: Float = 0.0
+                var i = 0
+                let stride = max(1, frames / 32)
+                var count = 0
+                while i < frames {
+                    let s = 0.5 * (outL[i] + outR[i])
+                    sumSq += s * s
+                    count += 1
+                    i += stride
+                }
+                let rxRms = count > 0 ? sqrtf(sumSq / Float(count)) : 0.0
+                self.updateFarEndRmsEnvelope(rxRms)
+            } else {
+                self.updateFarEndRmsEnvelope(0.0)
+            }
             return noErr
         }
         return (node, fmt)
