@@ -3650,11 +3650,9 @@ if(C._dspEngaged&&wantNativeBT===curIsNativeBT&&!(C._rawStream&&C._rawStream.__l
       try{C.processedStream.getAudioTracks().forEach(function(t){t.enabled=true;});}catch(_){}
     }
     if(_audioFlagsChanged&&C._rawStream&&!C._rawStream.__landerIsNativeMicStream){
-      nativeGUM(constraints).then(function(freshRaw){
-        if(freshRaw&&window.__landerHookBridge&&typeof window.__landerHookBridge.switchMicStream==='function'){
-          window.__landerHookBridge.switchMicStream(freshRaw);
-        }
-      }).catch(function(){});
+      if(typeof window.__landerHotSwapWebKitConstraints==='function'){
+        window.__landerHotSwapWebKitConstraints(_reqAudioObj);
+      }
     }
     if(C.engineCtx.state!=='running')C.engineCtx.resume().catch(function(){});
     try{C.update();}catch(_){}

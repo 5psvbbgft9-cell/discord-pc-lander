@@ -103,6 +103,7 @@ final class CleanMultiContainerView: UIView, UIScrollViewDelegate {
     private var lastLayoutSize: CGSize = .zero
     private var isBackgroundCollapsed: Bool = false
     private var keyboardScrollLockPending: Bool = false
+    private var scrollOffsetKVO: NSKeyValueObservation?
 
     init(webView: WKWebView) {
         self.webView = webView
@@ -121,14 +122,27 @@ final class CleanMultiContainerView: UIView, UIScrollViewDelegate {
         for name in [
             UIResponder.keyboardWillShowNotification,
             UIResponder.keyboardDidShowNotification,
-            UIResponder.keyboardWillHideNotification
+            UIResponder.keyboardWillChangeFrameNotification,
+            UIResponder.keyboardWillHideNotification,
+            UIResponder.keyboardDidHideNotification
         ] {
             nc.addObserver(self, selector: #selector(handleKeyboardNotification), name: name, object: nil)
+        }
+        scrollOffsetKVO = webView.scrollView.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isBackgroundCollapsed else { return }
+                let sv = self.webView.scrollView
+                if !sv.isScrollEnabled && (abs(sv.contentOffset.x) > 0.25 || abs(sv.contentOffset.y) > 0.25) {
+                    sv.contentOffset = .zero
+                }
+            }
         }
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        scrollOffsetKVO?.invalidate()
+        scrollOffsetKVO = nil
     }
 
     @available(*, unavailable)

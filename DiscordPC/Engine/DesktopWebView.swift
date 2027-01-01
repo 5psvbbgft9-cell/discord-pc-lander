@@ -685,6 +685,9 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     private var keyboardBurstWorkItems: [DispatchWorkItem] = []
     private var keyboardLockDisplayLink: CADisplayLink?
     private var keyboardLockUntil: CFTimeInterval = 0
+    private var scrollOffsetKVO: NSKeyValueObservation?
+    private var scrollInsetKVO: NSKeyValueObservation?
+    private var isClampingScrollKVO: Bool = false
     private let pillarboxBarA = UIView()
     private let pillarboxBarB = UIView()
     private let keyboardDismissButton = UIButton(type: .system)
@@ -732,10 +735,15 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         }
         configureNativeKeyboardDismissButton()
         installKeyboardAntiCropObservers()
+        installScrollOffsetLockKVO()
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        scrollOffsetKVO?.invalidate()
+        scrollOffsetKVO = nil
+        scrollInsetKVO?.invalidate()
+        scrollInsetKVO = nil
         keyboardLockDisplayLink?.invalidate()
         keyboardLockDisplayLink = nil
         for item in keyboardBurstWorkItems { item.cancel() }
@@ -923,13 +931,61 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
 
     @objc private func handleKeyboardLockDisplayTick() {
         applyZeroScrollInsetsAndOffsetNow()
-        if CACurrentMediaTime() >= keyboardLockUntil {
+        if !keyboardPinActive && CACurrentMediaTime() >= keyboardLockUntil {
             keyboardLockDisplayLink?.invalidate()
             keyboardLockDisplayLink = nil
         }
     }
 
+    private func installScrollOffsetLockKVO() {
+        let sv = webView.scrollView
+        scrollOffsetKVO = sv.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isClampingScrollKVO else { return }
+                let s = self.webView.scrollView
+                let shouldLock = !s.isScrollEnabled || self.keyboardPinActive || self.lastAppliedZoom <= 1.001
+                guard shouldLock else { return }
+                if abs(s.contentOffset.x) > 0.25 || abs(s.contentOffset.y) > 0.25 {
+                    self.isClampingScrollKVO = true
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    s.contentOffset = .zero
+                    if s.bounds.origin != .zero { s.bounds.origin = .zero }
+                    CATransaction.commit()
+                    self.isClampingScrollKVO = false
+                }
+            }
+        }
+        scrollInsetKVO = sv.observe(\.contentInset, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isClampingScrollKVO else { return }
+                let s = self.webView.scrollView
+                if s.contentInset != .zero {
+                    self.isClampingScrollKVO = true
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    s.contentInset = .zero
+                    s.scrollIndicatorInsets = .zero
+                    s.verticalScrollIndicatorInsets = .zero
+                    s.horizontalScrollIndicatorInsets = .zero
+                    if !s.isScrollEnabled || self.keyboardPinActive || self.lastAppliedZoom <= 1.001 {
+                        s.contentOffset = .zero
+                    }
+                    CATransaction.commit()
+                    self.isClampingScrollKVO = false
+                }
+            }
+        }
+    }
+
     private func applyZeroScrollInsetsAndOffsetNow() {
+        isClampingScrollKVO = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer {
+            CATransaction.commit()
+            isClampingScrollKVO = false
+        }
         let sv = webView.scrollView
         if sv.contentInset != .zero { sv.contentInset = .zero }
         if sv.scrollIndicatorInsets != .zero { sv.scrollIndicatorInsets = .zero }
@@ -941,15 +997,28 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
         if abs(sv.zoomScale - 1.0) > 0.001 {
             sv.setZoomScale(1.0, animated: false)
         }
-        if !sv.isScrollEnabled {
+        let shouldLockOffset = !sv.isScrollEnabled || keyboardPinActive || lastAppliedZoom <= 1.001
+        if shouldLockOffset {
             if sv.contentOffset != .zero {
                 sv.setContentOffset(.zero, animated: false)
+                sv.contentOffset = .zero
+            }
+            if sv.bounds.origin != .zero {
+                var b = sv.bounds
+                b.origin = .zero
+                sv.bounds = b
             }
             if let cv = sv.subviews.first(where: { NSStringFromClass(type(of: $0)).hasPrefix("WKContent") }),
-               (abs(cv.frame.origin.x) > 0.5 || abs(cv.frame.origin.y) > 0.5) {
+               (abs(cv.frame.origin.x) > 0.25 || abs(cv.frame.origin.y) > 0.25) {
                 var f = cv.frame
                 f.origin = .zero
                 cv.frame = f
+            }
+            if lastAppliedSize.width > 50 && lastAppliedSize.height > 50 {
+                let targetCenter = CGPoint(x: lastAppliedSize.width * 0.5, y: lastAppliedSize.height * 0.5)
+                if abs(webView.center.x - targetCenter.x) > 0.5 || abs(webView.center.y - targetCenter.y) > 0.5 {
+                    webView.center = targetCenter
+                }
             }
         }
     }
