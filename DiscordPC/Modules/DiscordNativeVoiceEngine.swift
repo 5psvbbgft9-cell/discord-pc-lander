@@ -24,6 +24,28 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     @Published private(set) var liveTxPackets: UInt64 = 0
     @Published private(set) var liveRxPackets: UInt64 = 0
     @Published private(set) var liveDaveReady: Bool = false
+    private let telemetryVisLock = NSLock()
+    private var telemetryUIObservers: Int = 0
+
+    func setTelemetryUIVisible(_ visible: Bool) {
+        telemetryVisLock.lock()
+        if visible {
+            telemetryUIObservers += 1
+        } else {
+            telemetryUIObservers = max(0, telemetryUIObservers - 1)
+        }
+        let nowVisible = telemetryUIObservers > 0
+        telemetryVisLock.unlock()
+        if nowVisible {
+            refreshTelemetryIfNeeded(force: true)
+        }
+    }
+
+    private func hasTelemetryUIObserver() -> Bool {
+        telemetryVisLock.lock()
+        defer { telemetryVisLock.unlock() }
+        return telemetryUIObservers > 0
+    }
 
     private let stateQueue = DispatchQueue(label: "com.lander.native.voice.state", qos: .userInteractive)
     private let txQueue = DispatchQueue(label: "com.lander.native.voice.tx", qos: .userInteractive)
@@ -356,8 +378,12 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
     }
 
     private func refreshTelemetryIfNeeded(force: Bool = false) {
+        // v12.38: Zero JSON parsing & zero SwiftUI @Published redraws when Control Center isn't open!
+        if !force && !hasTelemetryUIObserver() {
+            return
+        }
         let now = CFAbsoluteTimeGetCurrent()
-        if !force && (now - lastTelemetryPushAt) < 0.45 {
+        if !force && (now - lastTelemetryPushAt) < 0.55 {
             return
         }
         lastTelemetryPushAt = now

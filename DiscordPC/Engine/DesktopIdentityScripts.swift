@@ -96,7 +96,7 @@ enum DesktopIdentityScripts {
             }
             window.__landerIdentityBootstrapped = true;
 
-            // v12.27 Dual-DC 4Hz Background rAF Throttle (~93% less CPU/GPU when DC #1 is behind DC #2, ZERO tile eviction & ZERO voice cut!)
+            // v12.38 Dual-DC 1Hz Background rAF Throttle + Instant Foreground Flush (~98% less bg CPU/GPU, 0ms wake & ZERO voice cut!)
             try {
                 const origRAF = window.requestAnimationFrame;
                 const origCAF = window.cancelAnimationFrame;
@@ -106,20 +106,31 @@ enum DesktopIdentityScripts {
                     window.requestAnimationFrame = function (cb) {
                         if (window.__landerDualDCBg && typeof cb === "function") {
                             const id = 0x40000000 | (bgSeq++ & 0x0fffffff);
-                            const tid = setTimeout(() => {
+                            const entry = { cb, tid: 0 };
+                            entry.tid = setTimeout(() => {
                                 bgTimers.delete(id);
                                 try { cb(performance.now()); } catch (_) {}
-                            }, 250);
-                            bgTimers.set(id, tid);
+                            }, 1000);
+                            bgTimers.set(id, entry);
                             return id;
                         }
                         return origRAF.call(window, cb);
                     };
+                    window.__landerFlushDC1BgRAF = function () {
+                        if (!bgTimers.size) return;
+                        const pending = Array.from(bgTimers.values());
+                        bgTimers.clear();
+                        for (let i = 0; i < pending.length; i++) {
+                            clearTimeout(pending[i].tid);
+                            const fn = pending[i].cb;
+                            origRAF.call(window, (ts) => { try { fn(ts); } catch (_) {} });
+                        }
+                    };
                     if (typeof origCAF === "function") {
                         window.cancelAnimationFrame = function (id) {
-                            const tid = bgTimers.get(id);
-                            if (tid !== undefined) {
-                                clearTimeout(tid);
+                            const entry = bgTimers.get(id);
+                            if (entry !== undefined) {
+                                clearTimeout(entry.tid);
                                 bgTimers.delete(id);
                                 return;
                             }
@@ -2784,7 +2795,7 @@ enum DesktopIdentityScripts {
             try {
                 if (!window.__landerPeriodicTrimTimer) {
                     window.__landerPeriodicTrimTimer = setInterval(() => {
-                        if (!document.hidden && typeof window.__landerTrimWebMemory === "function") {
+                        if (!document.hidden && !window.__landerDualDCBg && typeof window.__landerTrimWebMemory === "function") {
                             window.__landerTrimWebMemory();
                         }
                     }, 45000);
@@ -5875,15 +5886,13 @@ enum DesktopIdentityScripts {
                             ? srcSampleRate
                             : (activeCtx.sampleRate || 48000);
 
-                        // v12.24 PRIMARY PATH: Zero-copy Float32 stream to click-free AudioWorklet ring buffer!
+                        // v12.38 PRIMARY PATH: Fast branchless Int16->Float32 decode to click-free AudioWorklet ring buffer!
                         if (nativeMicBusHolder.workletReady && nativeMicBusHolder.workletNode) {
                             const f32 = new Float32Array(count);
-                            for (let i = 0; i < count; i++) {
-                                const lo = bin.charCodeAt(i * 2);
-                                const hi = bin.charCodeAt(i * 2 + 1);
-                                let s = (hi << 8) | lo;
-                                if (s >= 32768) s -= 65536;
-                                f32[i] = s / 32768.0;
+                            const inv32768 = 1.0 / 32768.0;
+                            let j = 0;
+                            for (let i = 0; i < count; i++, j += 2) {
+                                f32[i] = (((bin.charCodeAt(j + 1) << 24) >> 16) | bin.charCodeAt(j)) * inv32768;
                             }
                             nativeMicBusHolder.workletNode.port.postMessage({ samples: f32, sr: inSr }, [f32.buffer]);
                             nativeMicScheduledCount++;
@@ -6661,8 +6670,9 @@ enum DesktopIdentityScripts {
                 }
 
                 let statsPollBusy = false;
+                let lastHealthyStatsPollAt = 0;
                 setInterval(() => {
-                    if (document.hidden || !window.__landerInVCFlag || statsPollBusy) {
+                    if (document.hidden || window.__landerDualDCBg || !window.__landerInVCFlag || statsPollBusy) {
                         if (!window.__landerInVCFlag) {
                             deadMicBannerStartAt = 0;
                             deadMicHealStage = 0;
@@ -6684,6 +6694,12 @@ enum DesktopIdentityScripts {
                         if (Array.isArray(window.__yex_pcs)) window.__yex_pcs.forEach(addIfConnected);
                     } catch (_) {}
                     if (pcs.length === 0) return;
+                    // v12.38: Once mic energy is verified & healthy, back off from 500ms -> 3000ms (6x fewer getStats IPC calls!)
+                    const pollNow = Date.now();
+                    if (everHadAudioEnergy && deadMicBannerStartAt === 0 && (pollNow - lastHealthyStatsPollAt) < 3000) {
+                        return;
+                    }
+                    lastHealthyStatsPollAt = pollNow;
 
                     statsPollBusy = true;
                     Promise.all(pcs.map((pc) => (pc && typeof pc.getStats === "function") ? pc.getStats().catch(() => null) : Promise.resolve(null))).then((reports) => {
@@ -6731,7 +6747,8 @@ enum DesktopIdentityScripts {
                             return;
                         }
                         let has3002Banner = false;
-                        try {
+                        // v12.38: Skip full-DOM notice/banner scan when live mic audio is actively flowing!
+                        if (bestLvl <= 0.0005) try {
                             const notices = document.querySelectorAll("[class*='notice_'], [class*='banner_']");
                             for (let i = 0; i < notices.length; i++) {
                                 const txt = notices[i] && notices[i].textContent;
@@ -7805,12 +7822,12 @@ enum DesktopIdentityScripts {
                     "[class*='scroller_'] { -webkit-overflow-scrolling: touch !important; overscroll-behavior: contain !important; scroll-behavior: auto !important; contain: layout style !important; }",
                     "/* v12.13: NO content-visibility on chat messages (it caused cascading ResizeObserver relayouts on every channel switch) */",
                     "[class*='membersWrap_'], [class*='tile_'], [class*='participant_'], [class*='member_'], [class*='voiceUser_'] { contain: layout style !important; }",
-                    "[class*='messageListItem_'], [class*='channel_'], [class*='listItem_'], [class*='member_'], [class*='voiceUser_'], [class*='interactive_'], [class*='containerDefault_'] { transition: none !important; box-shadow: none !important; }",
+                    "[class*='messageListItem_'], [class*='channel_'], [class*='listItem_'], [class*='member_'], [class*='voiceUser_'], [class*='interactive_'], [class*='containerDefault_'] { transition: none !important; box-shadow: none !important; will-change: auto !important; }",
                     "[class*='layer_'], [class*='standardSidebarView_'], [class*='modal_'], [class*='modalRoot_'], [class*='popout_'], [class*='menu_'], [class*='backdrop_'] { transition: none !important; animation: none !important; }",
                     "[class*='avatarDecoration_'], [class*='profileEffects_'], [class*='profileEffect_'], [class*='nameplate_'], [class*='effect_'] { display: none !important; animation: none !important; }",
                     "[class*='shimmer_'], [class*='skeleton_'], [class*='typingDots_'], [class*='sparkles_'], [class*='confetti_'], [class*='lottie_'] { animation: none !important; }",
-                    "/* v12.27: NEVER set visibility:hidden on #app-mount (it evicted GPU tiles & caused 1.5s freezes/white flashes on DC1<->DC2 switch!) */",
-                    "html.lander-dc1-bg * { animation-play-state: paused !important; transition: none !important; }",
+                    "/* v12.38: Targeted bg pause (ZERO universal '*' recalc storm & ZERO GPU tile eviction on DC1<->DC2 switch!) */",
+                    "html.lander-dc1-bg [class*='avatar_'], html.lander-dc1-bg [class*='lottie_'], html.lander-dc1-bg [class*='emoji'], html.lander-dc1-bg [class*='spinner_'], html.lander-dc1-bg [class*='speaking_'], html.lander-dc1-bg svg, html.lander-dc1-bg img { animation-play-state: paused !important; transition: none !important; }",
                     "html.lander-dc1-bg video, html.lander-dc1-bg canvas { visibility: hidden !important; }",
                     "img { decoding: async; }",
                     "html, body, #app-mount {",
@@ -8549,6 +8566,7 @@ enum DesktopIdentityScripts {
 
                 const bindLayerObservers = () => {
                     try {
+                        if (document.hidden || window.__landerDualDCBg || Number(window.__landerCssScale || 1.0) >= 0.99) return;
                         const containers = document.querySelectorAll("#app-mount [class*='layerContainer_']");
                         containers.forEach((c) => {
                             if (c.__landerHybridObs) return;
@@ -9457,10 +9475,10 @@ enum DesktopIdentityScripts {
                     }, 15000);
                 }
                 setInterval(() => {
-                    if (!document.hidden && !document.getElementById("lander-win-controls")) {
+                    if (!document.hidden && !window.__landerDualDCBg && !document.getElementById("lander-win-controls")) {
                         mountWinControlsIfNeeded();
                     }
-                }, 4000);
+                }, 10000);
 
                 // Safety disconnect for appReadyObserver in case page stays minimal
                 setTimeout(() => {
@@ -9917,13 +9935,21 @@ enum DesktopIdentityScripts {
                     return box;
                 }
 
-                function patchDesktopSettingsUI() {
+                let lastSettingsPatchSig = "";
+                function patchDesktopSettingsUI(forceRun) {
                     try {
                         const settingsRoot = document.querySelector("[class*='standardSidebarView_'], [class*='contentRegion_']");
-                        if (!settingsRoot) return;
+                        if (!settingsRoot) {
+                            lastSettingsPatchSig = "";
+                            return;
+                        }
+                        const contentPane = settingsRoot.querySelector("[class*='contentColumn_'], [class*='contentRegionScroller_']") || settingsRoot;
+                        const sig = (contentPane.childElementCount || 0) + ":" + ((contentPane.firstElementChild && contentPane.firstElementChild.textContent) || "").slice(0, 32);
+                        if (!forceRun && sig === lastSettingsPatchSig) return;
+                        lastSettingsPatchSig = sig;
 
-                        // 1) Strip "(limitado)" / "(limited)" web suffix on Push to Talk label
-                        const labels = settingsRoot.querySelectorAll("label, [class*='title_'], [class*='label_'], span, div");
+                        // 1) Strip "(limitado)" / "(limited)" web suffix on Push to Talk label (targeted — ZERO 'span, div' full scan!)
+                        const labels = contentPane.querySelectorAll("label, [class*='title_'], [class*='label_'], [class*='radioItem_']");
                         for (let i = 0; i < labels.length; i++) {
                             const el = labels[i];
                             if (!el || el.children.length > 0) continue;
@@ -9934,7 +9960,7 @@ enum DesktopIdentityScripts {
                         }
 
                         // 2) Replace "browser not supported / download desktop app" callouts with REAL working PC UI!
-                        const candidates = settingsRoot.querySelectorAll("[class*='card_'], [class*='notice_'], [class*='warning_'], [class*='info_'], [class*='emptyState_'], [role='note'], [role='status']");
+                        const candidates = contentPane.querySelectorAll("[class*='card_'], [class*='notice_'], [class*='warning_'], [class*='info_'], [class*='emptyState_'], [role='note'], [role='status']");
                         for (let i = 0; i < candidates.length; i++) {
                             const el = candidates[i];
                             if (!el || el.dataset.landerPcPatched === "1") continue;
@@ -9973,13 +9999,25 @@ enum DesktopIdentityScripts {
                     } catch (_) {}
                 }
 
-                // Run ONLY at 900ms intervals when Settings view is actually open (0% overhead in chat/VC!)
-                setInterval(() => {
-                    if (document.hidden) return;
-                    if (document.querySelector("[class*='standardSidebarView_']")) {
-                        patchDesktopSettingsUI();
+                // v12.38: Event-driven on tap inside Settings + low-frequency 2500ms guard (skips completely in Dual-DC bg!)
+                let settingsTapTimer = 0;
+                const scheduleSettingsPatch = () => {
+                    if (settingsTapTimer || document.hidden || window.__landerDualDCBg) return;
+                    settingsTapTimer = setTimeout(() => {
+                        settingsTapTimer = 0;
+                        patchDesktopSettingsUI(false);
+                    }, 180);
+                };
+                document.addEventListener("click", (e) => {
+                    const t = e && e.target;
+                    if (t && t.closest && t.closest("[class*='standardSidebarView_'], [class*='panels_'], [aria-label*='Ajustes'], [aria-label*='Settings']")) {
+                        scheduleSettingsPatch();
                     }
-                }, 900);
+                }, { capture: true, passive: true });
+                setInterval(() => {
+                    if (document.hidden || window.__landerDualDCBg) return;
+                    patchDesktopSettingsUI(false);
+                }, 2500);
             })();
 
             attachAppReadyDetector();

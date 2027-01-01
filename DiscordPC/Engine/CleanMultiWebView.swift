@@ -62,6 +62,9 @@ final class CleanMultiWebController: ObservableObject {
             if (document.documentElement) {
                 document.documentElement.classList.toggle('lander-dc2-bg', \(flag));
             }
+            if (!\(flag) && typeof window.__landerFlushDC2BgRAF === 'function') {
+                window.__landerFlushDC2BgRAF();
+            }
             if (typeof window.__landerCleanMultiKeepAlive === 'function') {
                 window.__landerCleanMultiKeepAlive();
             }
@@ -153,7 +156,10 @@ final class CleanMultiContainerView: UIView, UIScrollViewDelegate {
     func setBackgroundGPUCollapsed(_ collapsed: Bool) {
         guard isBackgroundCollapsed != collapsed else { return }
         isBackgroundCollapsed = collapsed
-        applyCleanDesktopFit(force: true)
+        // v12.38: Do NOT force transform/bounds churn on DC switch (bounds haven't changed -> 0ms switch!).
+        if !collapsed && lastLayoutSize == .zero {
+            applyCleanDesktopFit(force: true)
+        }
     }
 
     override func layoutSubviews() {
@@ -274,7 +280,8 @@ struct CleanMultiWebView: UIViewRepresentable {
         let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
         let webView = LockedViewportWKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = CleanMultiWebController.cleanSafariDesktopUA
-        webView.isOpaque = false
+        // v12.38: DC #2 has no custom transparent background -> opaque Metal backing skips full-screen alpha blending!
+        webView.isOpaque = true
         webView.backgroundColor = discordDark
         webView.scrollView.backgroundColor = discordDark
         webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -369,7 +376,7 @@ struct CleanMultiWebView: UIViewRepresentable {
                 return origWinAdd.call(this, type, listener, options);
             };
 
-            // 2b. v12.27 Dual-DC 4Hz Background rAF Throttle (~93% less CPU/GPU while viewing DC #1, ZERO WebRTC cut!)
+            // 2b. v12.38 Dual-DC 1Hz Background rAF Throttle + Instant Foreground Flush (~98% less bg CPU/GPU, 0ms wake!)
             try {
                 const origRAF = window.requestAnimationFrame;
                 const origCAF = window.cancelAnimationFrame;
@@ -379,20 +386,31 @@ struct CleanMultiWebView: UIViewRepresentable {
                     window.requestAnimationFrame = function(cb) {
                         if (window.__landerCleanMultiBg && typeof cb === "function") {
                             const id = 0x40000000 | (bgSeq++ & 0x0fffffff);
-                            const tid = setTimeout(() => {
+                            const entry = { cb, tid: 0 };
+                            entry.tid = setTimeout(() => {
                                 bgTimers.delete(id);
                                 try { cb(performance.now()); } catch (_) {}
-                            }, 250);
-                            bgTimers.set(id, tid);
+                            }, 1000);
+                            bgTimers.set(id, entry);
                             return id;
                         }
                         return origRAF.call(window, cb);
                     };
+                    window.__landerFlushDC2BgRAF = function() {
+                        if (!bgTimers.size) return;
+                        const pending = Array.from(bgTimers.values());
+                        bgTimers.clear();
+                        for (let i = 0; i < pending.length; i++) {
+                            clearTimeout(pending[i].tid);
+                            const fn = pending[i].cb;
+                            origRAF.call(window, (ts) => { try { fn(ts); } catch (_) {} });
+                        }
+                    };
                     if (typeof origCAF === "function") {
                         window.cancelAnimationFrame = function(id) {
-                            const tid = bgTimers.get(id);
-                            if (tid !== undefined) {
-                                clearTimeout(tid);
+                            const entry = bgTimers.get(id);
+                            if (entry !== undefined) {
+                                clearTimeout(entry.tid);
                                 bgTimers.delete(id);
                                 return;
                             }
@@ -741,7 +759,15 @@ struct CleanMultiWebView: UIViewRepresentable {
             }
             window.__landerCleanMultiKeepAlive = keepCleanAudioAlive;
             setInterval(keepCleanAudioAlive, 6000);
+            let lastUnlockTouchAt = 0;
             const unlockStereo = () => {
+                const now = Date.now();
+                let anyPaused = false;
+                if (liveAudios.size > 0) {
+                    liveAudios.forEach((el) => { if (el && el.paused) anyPaused = true; });
+                }
+                if (!anyPaused && (now - lastUnlockTouchAt) < 3500) return;
+                lastUnlockTouchAt = now;
                 ensureAmbientMixSession();
                 keepCleanAudioAlive();
             };
@@ -761,11 +787,12 @@ struct CleanMultiWebView: UIViewRepresentable {
                         "[class*='backdrop_'],[class*='blur_'],[class*='glass_'],[class*='popout_'],[class*='menu_']{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;-webkit-filter:none!important;filter:none!important;}",
                         "[class*='scroller_']{-webkit-overflow-scrolling:touch!important;overscroll-behavior:contain!important;scroll-behavior:auto!important;contain:layout style!important;}",
                         "[class*='membersWrap_'],[class*='tile_'],[class*='participant_'],[class*='member_'],[class*='voiceUser_']{contain:layout style!important;}",
-                        "[class*='messageListItem_'],[class*='channel_'],[class*='listItem_'],[class*='member_'],[class*='voiceUser_'],[class*='interactive_'],[class*='containerDefault_']{transition:none!important;box-shadow:none!important;}",
+                        "[class*='messageListItem_'],[class*='channel_'],[class*='listItem_'],[class*='member_'],[class*='voiceUser_'],[class*='interactive_'],[class*='containerDefault_']{transition:none!important;box-shadow:none!important;will-change:auto!important;}",
                         "[class*='avatarDecoration_'],[class*='profileEffects_'],[class*='profileEffect_'],[class*='nameplate_'],[class*='effect_']{display:none!important;animation:none!important;}",
                         "[class*='shimmer_'],[class*='skeleton_'],[class*='typingDots_'],[class*='sparkles_'],[class*='confetti_'],[class*='lottie_']{animation:none!important;}",
                         "img{decoding:async;}",
-                        "html.lander-dc2-bg *{animation-play-state:paused!important;transition:none!important;}",
+                        "/* v12.38: Targeted bg pause (ZERO universal '*' selector recalc storm on DC switch!) */",
+                        "html.lander-dc2-bg [class*='avatar_'],html.lander-dc2-bg [class*='lottie_'],html.lander-dc2-bg [class*='emoji'],html.lander-dc2-bg [class*='spinner_'],html.lander-dc2-bg [class*='speaking_'],html.lander-dc2-bg svg,html.lander-dc2-bg img{animation-play-state:paused!important;transition:none!important;}",
                         "html.lander-dc2-bg video,html.lander-dc2-bg canvas{visibility:hidden!important;}"
                     ].join("");
                 } catch (_) {}

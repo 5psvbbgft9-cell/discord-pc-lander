@@ -478,14 +478,28 @@ struct DiscordAnimatedGifView: UIViewRepresentable {
 
 struct DiscordBackgroundLayer: View {
     @ObservedObject var preferences: DiscordPreferences
+    var manager: DiscordBackgroundManager
+
+    var body: some View {
+        // v12.38: When custom background is OFF (default), render a single zero-overhead Color with
+        // ZERO GeometryReader and ZERO voiceModule/manager SwiftUI observations!
+        if preferences.bgDisplayMode == .off {
+            (preferences.pcAspectFit16x9 ? Color.black : Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255))
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        } else {
+            DiscordActiveBackgroundMediaLayer(preferences: preferences, manager: manager)
+        }
+    }
+}
+
+private struct DiscordActiveBackgroundMediaLayer: View {
+    @ObservedObject var preferences: DiscordPreferences
     @ObservedObject var manager: DiscordBackgroundManager
     @ObservedObject private var voiceModule = DiscordVoiceModule.shared
 
     var body: some View {
-        // v12.13: with no custom background, use the exact Discord/pillarbox color so no #101116 strip can ever show.
-        let baseColor: Color = preferences.bgDisplayMode == .off
-            ? (preferences.pcAspectFit16x9 ? Color.black : Color(red: 30 / 255, green: 31 / 255, blue: 34 / 255))
-            : Color(hexString: preferences.bgBaseHex)
+        let baseColor = Color(hexString: preferences.bgBaseHex)
         let tintColor = Color(hexString: preferences.bgTintHex)
         let accentColor = Color(hexString: preferences.bgAccentHex)
         let pauseMediaForVC = preferences.bgVideoPaused || voiceModule.isCallActive

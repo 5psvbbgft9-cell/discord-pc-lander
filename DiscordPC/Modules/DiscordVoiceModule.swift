@@ -81,6 +81,33 @@ final class DiscordVoiceModule: ObservableObject {
     @Published private(set) var nativeMicActive: Bool = false
     @Published private(set) var nativeMicPacketsSent: Int = 0
     @Published private(set) var nativeMicInputLevelDB: Float = -80.0
+    private var telemetryUIObservers: Int = 0
+    private var latestNativeMicPackets: Int = 0
+    private var latestNativeMicPeakDB: Float = -80.0
+
+    func setTelemetryUIVisible(_ visible: Bool) {
+        if visible {
+            telemetryUIObservers += 1
+            if nativeMicPacketsSent != latestNativeMicPackets {
+                nativeMicPacketsSent = latestNativeMicPackets
+            }
+            if abs(nativeMicInputLevelDB - latestNativeMicPeakDB) > 0.25 {
+                nativeMicInputLevelDB = latestNativeMicPeakDB
+            }
+        } else {
+            telemetryUIObservers = max(0, telemetryUIObservers - 1)
+        }
+    }
+
+    private func recordNativeMicTelemetry(pktCount: Int, peakDB: Float) {
+        latestNativeMicPackets = pktCount
+        latestNativeMicPeakDB = peakDB
+        // v12.38: Only trigger SwiftUI @Published redraws when Control Center is open (or on initial 0->1 packet transition).
+        if telemetryUIObservers > 0 || (nativeMicPacketsSent == 0 && pktCount > 0) {
+            nativeMicPacketsSent = pktCount
+            nativeMicInputLevelDB = peakDB
+        }
+    }
     @Published private(set) var nativeMicIsolationLabel: String = "Calibrado"
 
     private var activeMode: CallAudioMode = .rawMeasurement
@@ -1556,8 +1583,7 @@ final class DiscordVoiceModule: ObservableObject {
         ) { [weak self] pktCount, peakDB in
             Task { @MainActor [weak self] in
                 guard let self, self.nativeMicActive, self.nativeMicStartGeneration == generation else { return }
-                self.nativeMicPacketsSent = pktCount
-                self.nativeMicInputLevelDB = peakDB
+                self.recordNativeMicTelemetry(pktCount: pktCount, peakDB: peakDB)
             }
         }
         audioOutput.setSampleBufferDelegate(delegate, queue: nativeMicCaptureQueue)
@@ -1568,6 +1594,8 @@ final class DiscordVoiceModule: ObservableObject {
         nativeMicVoiceProcessingActive = false
         isHostingUnifiedRXEngine = false
         nativeMicActive = true
+        latestNativeMicPackets = 0
+        latestNativeMicPeakDB = -80.0
         nativeMicPacketsSent = 0
         nativeMicInputLevelDB = -80.0
         refreshActiveRouteName()
@@ -1896,8 +1924,7 @@ final class DiscordVoiceModule: ObservableObject {
         ) { [weak self] pktCount, peakDB in
             Task { @MainActor [weak self] in
                 guard let self, self.nativeMicActive, self.nativeMicStartGeneration == generation else { return }
-                self.nativeMicPacketsSent = pktCount
-                self.nativeMicInputLevelDB = peakDB
+                self.recordNativeMicTelemetry(pktCount: pktCount, peakDB: peakDB)
             }
         }
 
@@ -2061,13 +2088,14 @@ final class DiscordVoiceModule: ObservableObject {
         onTelemetry: @escaping @Sendable (Int, Float) -> Void
     ) {
         node.installTap(onBus: 0, bufferSize: bufferFrames, format: format) { buffer, _ in
-            let chunks = processor.processAndAccumulate(buffer: buffer)
+            let directReady = (directTxCallback != nil && DiscordNativeVoiceEngine.shared.isTransportReady)
+            let chunks = processor.processAndAccumulate(buffer: buffer, directEngineReady: directReady)
             for item in chunks {
                 let count = counter.incrementAndGet()
-                let handledDirectly = (!item.hookBusy && DiscordNativeVoiceEngine.shared.isTransportReady && directTxCallback != nil)
+                let handledDirectly = (!item.hookBusy && directReady && !item.floatSamples.isEmpty)
                 if handledDirectly, let dcb = directTxCallback {
                     dcb(item.floatSamples, item.sampleRate, item.dspApplied)
-                } else if let cb = chunkCallback {
+                } else if let cb = chunkCallback, !item.base64.isEmpty {
                     cb(item.base64, item.sampleRate)
                 }
                 if telemetryThrottle.shouldEmit() {
@@ -2135,6 +2163,8 @@ final class DiscordVoiceModule: ObservableObject {
         nativeMicVoiceProcessingActive = false
         isHostingUnifiedRXEngine = false
         nativeMicActive = false
+        latestNativeMicPackets = 0
+        latestNativeMicPeakDB = -80.0
         nativeMicPacketsSent = 0
         nativeMicInputLevelDB = -80.0
         DiscordNativeVoiceEngine.shared.setUnifiedAudioHostActive(false, resumeStandaloneIfActive: resumeStandaloneRX)
@@ -2429,6 +2459,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
 
     private let spectralDenoiser = NativeMicSpectralDenoiser()
     private var lastSpectralActive: Bool = false
+    private var lastWantDirect: Bool = false
 
     // Broadcast Speech-Gated AGC + True Physical Manual Sensitivity Gate (10 ms blocks)
     private var blockSamples: Int = 480 // 10 ms @ 48 kHz
@@ -2506,7 +2537,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         signalLock.unlock()
     }
 
-    func processAndAccumulate(buffer: AVAudioPCMBuffer) -> [EncodedChunk] {
+    func processAndAccumulate(buffer: AVAudioPCMBuffer, directEngineReady: Bool = false) -> [EncodedChunk] {
         let frameCount = Int(buffer.frameLength)
         guard frameCount > 0 else { return [] }
         let hwSr = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : 48_000.0
@@ -2515,7 +2546,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             let ch0 = floatChannels[0]
             let ch1 = buffer.format.channelCount > 1 ? floatChannels[1] : ch0
             let useTwo = buffer.format.channelCount > 1
-            return processMonoFrames(frameCount: frameCount, hwSr: hwSr) { i in
+            return processMonoFrames(frameCount: frameCount, hwSr: hwSr, directEngineReady: directEngineReady) { i in
                 useTwo ? (ch0[i] + ch1[i]) * 0.5 : ch0[i]
             }
         } else if let int16Channels = buffer.int16ChannelData {
@@ -2523,7 +2554,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
             let ch1 = buffer.format.channelCount > 1 ? int16Channels[1] : ch0
             let useTwo = buffer.format.channelCount > 1
             let inv32768: Float = 1.0 / 32768.0
-            return processMonoFrames(frameCount: frameCount, hwSr: hwSr) { i in
+            return processMonoFrames(frameCount: frameCount, hwSr: hwSr, directEngineReady: directEngineReady) { i in
                 let s0 = Float(ch0[i]) * inv32768
                 if !useTwo { return s0 }
                 return (s0 + Float(ch1[i]) * inv32768) * 0.5
@@ -2660,6 +2691,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     private func processMonoFrames(
         frameCount: Int,
         hwSr: Double,
+        directEngineReady: Bool = false,
         sampleAt: (Int) -> Float
     ) -> [EncodedChunk] {
         let outSr = hwSr
@@ -2701,6 +2733,12 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         }
 
         let dspApplied = !gateCfg.hookBusy && (appleIsolationActive || runSpectralFallback || gateCfg.agcOn || gateCfg.manualActive)
+        let wantDirect = (!gateCfg.hookBusy && directEngineReady)
+        if wantDirect != lastWantDirect {
+            lastWantDirect = wantDirect
+            accumulatedSamples = 0
+            accumulatedPeak = 0.0
+        }
         let hardZeroMute = gateCfg.manualActive && !gateCfg.hookBusy && gateCfg.thresholdDb >= -0.5
 
         var dcX = dcPrevX
@@ -2781,27 +2819,36 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
                 accumulatedPeak = mag
             }
 
-            floatAcc[accumulatedSamples] = clamped
-            let intSample = Int16(clamped * 32767.0)
-            let u16 = UInt16(bitPattern: intSample)
-            let offset = accumulatedSamples &<< 1
-            pcmBytes[offset] = UInt8(truncatingIfNeeded: u16 & 0x00FF)
-            pcmBytes[offset &+ 1] = UInt8(truncatingIfNeeded: u16 &>> 8)
+            // v12.38: Only pack Int16+Base64 when WebKit XPC needs it, and only copy floatAcc when Direct Swift->libopus needs it!
+            if wantDirect {
+                floatAcc[accumulatedSamples] = clamped
+            } else {
+                let intSample = Int16(clamped * 32767.0)
+                let u16 = UInt16(bitPattern: intSample)
+                let offset = accumulatedSamples &<< 1
+                pcmBytes[offset] = UInt8(truncatingIfNeeded: u16 & 0x00FF)
+                pcmBytes[offset &+ 1] = UInt8(truncatingIfNeeded: u16 &>> 8)
+            }
             accumulatedSamples += 1
 
             if accumulatedSamples >= target {
-                let byteCount = target * 2
-                let b64 = pcmBytes.withUnsafeMutableBytes { rawBuf -> String in
-                    guard let base = rawBuf.baseAddress else { return "" }
-                    let view = Data(bytesNoCopy: base, count: byteCount, deallocator: .none)
-                    return view.base64EncodedString()
+                let b64: String
+                if wantDirect {
+                    b64 = ""
+                } else {
+                    let byteCount = target * 2
+                    b64 = pcmBytes.withUnsafeMutableBytes { rawBuf -> String in
+                        guard let base = rawBuf.baseAddress else { return "" }
+                        let view = Data(bytesNoCopy: base, count: byteCount, deallocator: .none)
+                        return view.base64EncodedString()
+                    }
                 }
                 let db: Float = accumulatedPeak > 0.0001
                     ? max(-80.0, 20.0 * log10f(accumulatedPeak))
                     : -80.0
                 emitted.append(EncodedChunk(
                     base64: b64,
-                    floatSamples: floatAcc,
+                    floatSamples: wantDirect ? floatAcc : [],
                     sampleRate: outSr,
                     peakDB: db,
                     hookBusy: gateCfg.hookBusy,

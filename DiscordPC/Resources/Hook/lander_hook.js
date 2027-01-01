@@ -2636,10 +2636,11 @@ micLfoX=ctx.createOscillator();micLfoX.type='sine';micLfoX.start();micGainX=ctx.
 micLfoY=ctx.createOscillator();micLfoY.type='sine';micLfoY.start();micGainY=ctx.createGain();micGainY.gain.value=0;
 try{micPanner.setPosition(0,0,0);}catch(e){}
 if(self._iosPannerInterval)clearInterval(self._iosPannerInterval);
-var _lastPx=null,_lastPy=null,_lastPz=null;
+var _lastPx=null,_lastPy=null,_lastPz=null,_iosPanSkip=0;
 self._iosPannerInterval=setInterval(function(){
 try{
 if(document.hidden||(!P.micAutoPan&&!P.micXMod&&!P.micYMod&&!P.micAutoDodge&&!P.micPanToOpponent&&!P.micPosX&&!P.micPosY&&!P.micPosZ))return;
+if(!P.micAutoPan&&!P.micAutoDodge&&!P.micPanToOpponent){_iosPanSkip=(_iosPanSkip+1)%10;if(_iosPanSkip!==0)return;}
 var gain=1+(P.micCombinePos?0.3:0);
 var x=(P.micPosX||0)*gain;var y=(P.micPosY||0)*gain;var z=(P.micPosZ||0)*gain;
 if(P.micAutoPan){var t=performance.now()/1000;x+=Math.sin(t*2*Math.PI*(P.micXModSpeed||0.5))*(P.micXMod||0);y+=Math.sin(t*2*Math.PI*(P.micYModSpeed||0.5))*(P.micYMod||0);}
@@ -5433,7 +5434,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       setTimeout(function(){bindRootScaleObserver();applyHookScaleAll();},50);
       setTimeout(reportStealthRects,90);
       setTimeout(function(){bindRootScaleObserver();applyHookScaleAll();bindStealthCloseControls();reportStealthRects();},350);
-      setInterval(reportStealthRects,4000);
+      setInterval(function(){if(!document.hidden&&window.__landerStealthVisible!==false)reportStealthRects();},4000);
       window.addEventListener("pointerup",function(){setTimeout(reportStealthRects,25);},{capture:true,passive:true});
       window.addEventListener("touchend",function(){setTimeout(reportStealthRects,25);},{capture:true,passive:true});
       window.addEventListener("click",function(){setTimeout(reportStealthRects,35);},{capture:true,passive:true});
@@ -7431,10 +7432,10 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
         setTimeout(mountOver0Bar, 140);
         setTimeout(mountOver0Bar, 500);
       }
-      // In non-stealth mode, also self-poll from bridge every 140ms
-      if(window.__landerHookUIMode !== "stealth-ui"){
+      // v12.38: NEVER run 140ms getMeter()+JSON.parse+DOM loop in DC #1 engineOnly mode (Stealth UI polls on demand!)
+      if(window.__landerHookUIMode !== "stealth-ui" && !window.__landerHookEngineOnly){
         setInterval(function(){
-          if(document.hidden || window.__yex_killed) return;
+          if(document.hidden || window.__yex_killed || window.__landerDualDCBg) return;
           if(window.__landerHookBridge && typeof window.__landerHookBridge.getMeter === "function"){
             try{
               var s = JSON.parse(window.__landerHookBridge.getMeter());

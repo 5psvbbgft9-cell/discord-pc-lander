@@ -360,11 +360,13 @@ struct ContentView: View {
                 hookIdleUnmountTask?.cancel()
                 hookIdleUnmountTask = nil
                 hasMountedHook = true
-            } else if isLowRamDevice && hasMountedHook {
-                // v12.28 4GB RAM Turbo: reclaim ~110 MB WebContent RAM 8s after hiding Hook UI (Hook audio DSP remains 100% live in DC #1!)
+            } else if hasMountedHook {
+                // v12.38: Reclaim hidden StealthHookWebView process (~90-110 MB RAM) after idle on ALL devices
+                // (8s on <=4.5 GB, 25s on >4.5 GB). Hook audio DSP & all settings stay 100% live inside DC #1!
+                let idleDelayNs: UInt64 = isLowRamDevice ? 8_000_000_000 : 25_000_000_000
                 hookIdleUnmountTask?.cancel()
                 hookIdleUnmountTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 8_000_000_000)
+                    try? await Task.sleep(nanoseconds: idleDelayNs)
                     guard !Task.isCancelled, !isHookOverlayVisible else { return }
                     hasMountedHook = false
                     stealthHookRectBox.globalRects = []
@@ -983,13 +985,11 @@ struct ContentView: View {
             showQuickZoomBar = false
             controller.setDualDCBackgroundMode(true)
             multiController.setBackgroundMode(false)
-            multiController.ensureAudioAlive()
         } else {
             activeDC = 1
             controller.setDualDCBackgroundMode(false)
             if isMultiMounted {
                 multiController.setBackgroundMode(true)
-                multiController.ensureAudioAlive()
             }
         }
     }
@@ -1121,7 +1121,7 @@ private struct DesktopLaunchSplash: View {
                         .tracking(1.6)
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255))
 
-                    Text("Discord PC · v12.36 Pro")
+                    Text("Discord PC · v12.38.0 Pro")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(red: 148 / 255, green: 155 / 255, blue: 164 / 255).opacity(0.65))
                 }

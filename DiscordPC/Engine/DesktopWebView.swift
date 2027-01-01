@@ -27,7 +27,7 @@ final class DesktopWebController: ObservableObject {
     @Published var currentZoomHeight: Double = 0.65
     @Published var effectiveDesktopWidth: Int = 1320
     @Published var effectiveDesktopHeight: Int = 610
-    @Published var activeURLString: String = DiscordPreferences.shared.releaseChannel.appURL.absoluteString
+    var activeURLString: String = DiscordPreferences.shared.releaseChannel.appURL.absoluteString
     @Published var popupWebView: WKWebView? = nil
     @Published var isScreenSharing: Bool = false
     @Published var isScreenCaptured: Bool = UIScreen.main.isCaptured
@@ -259,7 +259,8 @@ final class DesktopWebController: ObservableObject {
         let enabled = prefs.bgDisplayMode != .off
         if let webView = containerView?.webView {
             let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
-            webView.isOpaque = false
+            // v12.38: Opaque Metal backing when custom bg is OFF -> skips full-screen alpha blend of occluded layers!
+            webView.isOpaque = !enabled
             webView.backgroundColor = enabled ? .clear : discordDark
             webView.scrollView.backgroundColor = enabled ? .clear : discordDark
             containerView?.refreshPillarboxAppearance()
@@ -379,6 +380,9 @@ final class DesktopWebController: ObservableObject {
             window.__landerDualDCBg = \(flag);
             if (document.documentElement) {
                 document.documentElement.classList.toggle('lander-dc1-bg', \(flag));
+            }
+            if (!\(flag) && typeof window.__landerFlushDC1BgRAF === 'function') {
+                window.__landerFlushDC1BgRAF();
             }
             if (window.__landerDualDC && typeof window.__landerDualDC.setBackgroundMode === 'function') {
                 window.__landerDualDC.setBackgroundMode(\(flag));
@@ -688,6 +692,7 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
     private var scrollOffsetKVO: NSKeyValueObservation?
     private var scrollInsetKVO: NSKeyValueObservation?
     private var isClampingScrollKVO: Bool = false
+    private weak var cachedWKContentView: UIView?
     private let pillarboxBarA = UIView()
     private let pillarboxBarB = UIView()
     private let keyboardDismissButton = UIButton(type: .system)
@@ -1008,8 +1013,15 @@ final class DesktopContainerView: UIView, UIScrollViewDelegate {
                 b.origin = .zero
                 sv.bounds = b
             }
-            if let cv = sv.subviews.first(where: { NSStringFromClass(type(of: $0)).hasPrefix("WKContent") }),
-               (abs(cv.frame.origin.x) > 0.25 || abs(cv.frame.origin.y) > 0.25) {
+            let cv: UIView?
+            if let existing = cachedWKContentView, existing.superview === sv {
+                cv = existing
+            } else {
+                let found = sv.subviews.first(where: { NSStringFromClass(type(of: $0)).hasPrefix("WKContent") })
+                cachedWKContentView = found
+                cv = found
+            }
+            if let cv, (abs(cv.frame.origin.x) > 0.25 || abs(cv.frame.origin.y) > 0.25) {
                 var f = cv.frame
                 f.origin = .zero
                 cv.frame = f
@@ -1892,7 +1904,7 @@ struct DesktopWebView: UIViewRepresentable {
             ? DesktopIdentityScripts.desktopUserAgent
             : DesktopIdentityScripts.oauthUserAgent
         let bgEnabled = DiscordPreferences.shared.bgDisplayMode != .off
-        webView.isOpaque = false
+        webView.isOpaque = !bgEnabled
         webView.backgroundColor = bgEnabled ? .clear : discordDark
         webView.scrollView.backgroundColor = bgEnabled ? .clear : discordDark
         webView.scrollView.decelerationRate = .normal
@@ -2127,12 +2139,15 @@ struct DesktopWebView: UIViewRepresentable {
         private var nativeMicIPCStartedAt: CFAbsoluteTime = 0
         private var nativeMicIPCSeq: UInt64 = 0
         private var pendingNativeMicQueue: [(b64: String, sr: Double)] = []
+        private var nativeMicCoalesceWork: DispatchWorkItem? = nil
         private var crashRecoveryTask: Task<Void, Never>? = nil
 
         func resetNativeMicIPC() {
             nativeMicIPCSeq &+= 1
             nativeMicIPCInFlight = false
             nativeMicIPCStartedAt = 0
+            nativeMicCoalesceWork?.cancel()
+            nativeMicCoalesceWork = nil
             pendingNativeMicQueue.removeAll(keepingCapacity: true)
             crashRecoveryTask?.cancel()
             crashRecoveryTask = nil
@@ -2146,16 +2161,33 @@ struct DesktopWebView: UIViewRepresentable {
                 nativeMicIPCInFlight = false
                 nativeMicIPCStartedAt = 0
             }
+            // Keep a continuous FIFO queue (up to 16 chunks = 320 ms @ 20 ms/chunk)
+            if pendingNativeMicQueue.count >= 16 {
+                pendingNativeMicQueue.removeFirst(pendingNativeMicQueue.count - 15)
+            }
+            pendingNativeMicQueue.append((base64, sampleRate))
             if nativeMicIPCInFlight {
-                // Keep a continuous FIFO queue (up to 16 chunks = 320 ms @ 20 ms/chunk) so WebContent GC /
-                // Safari background bursts NEVER drop real speech chunks!
-                if pendingNativeMicQueue.count >= 16 {
-                    pendingNativeMicQueue.removeFirst(pendingNativeMicQueue.count - 15)
-                }
-                pendingNativeMicQueue.append((base64, sampleRate))
                 return
             }
-            dispatchNativeMicBatch([(base64, sampleRate)])
+            // v12.38: Coalesce 2x 20 ms chunks into 1x 40 ms XPC call (cuts WebKit main-thread XPC wakes in HALF: 50/s -> 25/s!)
+            if pendingNativeMicQueue.count >= 2 {
+                nativeMicCoalesceWork?.cancel()
+                nativeMicCoalesceWork = nil
+                let batch = pendingNativeMicQueue
+                pendingNativeMicQueue.removeAll(keepingCapacity: true)
+                dispatchNativeMicBatch(batch)
+            } else if nativeMicCoalesceWork == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.nativeMicCoalesceWork = nil
+                    guard !self.nativeMicIPCInFlight, !self.pendingNativeMicQueue.isEmpty else { return }
+                    let batch = self.pendingNativeMicQueue
+                    self.pendingNativeMicQueue.removeAll(keepingCapacity: true)
+                    self.dispatchNativeMicBatch(batch)
+                }
+                nativeMicCoalesceWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.026, execute: work)
+            }
         }
 
         private func dispatchNativeMicBatch(_ batch: [(b64: String, sr: Double)]) {

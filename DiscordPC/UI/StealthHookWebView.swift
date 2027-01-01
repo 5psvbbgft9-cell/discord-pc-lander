@@ -1313,7 +1313,7 @@ struct StealthHookWebView: UIViewRepresentable {
 
         func startMeterSync() {
             stopMeterSync()
-            guard isVisibleState else { return }
+            guard isVisibleState, !isHookMinimized else { return }
             meterTask = Task { @MainActor [weak self] in
                 var lastPayload = ""
                 var lastRealKey = ""
@@ -1434,7 +1434,15 @@ struct StealthHookWebView: UIViewRepresentable {
                     return
                 }
                 if action == "minimizedState" {
-                    isHookMinimized = (payload["minimized"] as? Bool) ?? false
+                    let nextMin = (payload["minimized"] as? Bool) ?? false
+                    if isHookMinimized != nextMin {
+                        isHookMinimized = nextMin
+                        if nextMin {
+                            stopMeterSync()
+                        } else if isVisibleState {
+                            startMeterSync()
+                        }
+                    }
                     return
                 }
                 if action == "toggleShakazUdp" {

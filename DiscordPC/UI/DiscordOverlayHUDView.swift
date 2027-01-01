@@ -102,14 +102,20 @@ private final class OverlayHUDMetrics: ObservableObject {
         let elapsed = link.timestamp - windowStartTimestamp
         if elapsed >= 0.5 {
             let measured = Int(round(Double(frameCount) / elapsed))
-            currentFPS = min(max(measured, 1), max(maxRefreshRate, 120))
+            let nextFPS = min(max(measured, 1), max(maxRefreshRate, 120))
+            if currentFPS != nextFPS {
+                currentFPS = nextFPS
+            }
             windowStartTimestamp = link.timestamp
             frameCount = 0
         }
     }
 
     private func refreshMemory() {
-        memoryUsageMB = DiscordUtilsModule.shared.currentMemoryUsageMB()
+        let nextMB = DiscordUtilsModule.shared.currentMemoryUsageMB()
+        if abs(memoryUsageMB - nextMB) >= 1.0 {
+            memoryUsageMB = nextMB
+        }
     }
 }
 

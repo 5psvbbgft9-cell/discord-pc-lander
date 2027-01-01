@@ -255,10 +255,12 @@ final class StealthHostingController<Content: View>: UIViewController {
         isProtected: Bool,
         clipAllHitsToRects: Bool
     ) {
-        self.isProtected = isProtected
+        if self.isProtected != isProtected {
+            self.isProtected = isProtected
+            secureField.isSecureTextEntry = isProtected
+        }
         containerView.passThroughTransparent = passThroughTransparent
         containerView.clipAllHitsToRects = clipAllHitsToRects
-        secureField.isSecureTextEntry = isProtected
         hostingController.rootView = StealthRootWrapper(
             content: rootView,
             rectBox: rectBox,

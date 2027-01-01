@@ -203,7 +203,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v12.37.1 Pro")
+                                Text("v12.38.0 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -1674,7 +1674,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v12.37.1 Pro")
+                    Text("Discord PC by lander v12.38.0 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
@@ -1721,6 +1721,8 @@ struct ControlCenterSheet: View {
             }
         }
         .onDisappear {
+            DiscordVoiceModule.shared.setTelemetryUIVisible(false)
+            DiscordNativeVoiceEngine.shared.setTelemetryUIVisible(false)
             if draggingZoomW != nil || draggingZoomH != nil {
                 let finalW = draggingZoomW ?? (preferences.scaleMode == .custom ? preferences.customZoom : controller.currentZoom)
                 let finalH = draggingZoomH ?? (preferences.scaleMode == .custom ? preferences.customZoomHeight : controller.currentZoomHeight)
@@ -1730,6 +1732,8 @@ struct ControlCenterSheet: View {
             }
         }
         .onAppear {
+            DiscordVoiceModule.shared.setTelemetryUIVisible(true)
+            DiscordNativeVoiceEngine.shared.setTelemetryUIVisible(true)
             diskCacheSummaryText = equicordManager.diskCacheSummary()
             rustStats = DiscordRustBridge.shared.engineStats()
             controller.evaluateHookJS("typeof window.__landerDiscordInputVol === 'number' ? Math.round(window.__landerDiscordInputVol * 100) : 100") { raw in
