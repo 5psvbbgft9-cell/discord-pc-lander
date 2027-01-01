@@ -48,7 +48,7 @@ enum DesktopIdentityScripts {
         let safeVoiceX10 = sanitizedJSONLiteral(
             voiceX10ConfigJSON,
             requireObject: true,
-            fallback: "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":true,\"overdrive\":false,\"bitrateKbps\":510}"
+            fallback: "{\"enabled\":true,\"gain\":1,\"stereo\":true,\"bypassProcessing\":false,\"overdrive\":false,\"bitrateKbps\":510}"
         )
         let safeRuntimeConfig = sanitizedJSONLiteral(
             LanderOTAUpdater.currentRuntimeConfigJSON(),
@@ -715,7 +715,7 @@ enum DesktopIdentityScripts {
                         get: () => YETI_X_LABEL
                     });
                 } catch (_) {}
-                if (protectConstraints && !track.__landerSafeConstraints) {
+                if (!track.__landerSafeConstraints) {
                     track.__landerSafeConstraints = true;
                     const origApply = typeof track.applyConstraints === "function"
                         ? track.applyConstraints.bind(track)
@@ -745,8 +745,13 @@ enum DesktopIdentityScripts {
                                     prefs.autoGainControl = nextC.autoGainControl;
                                     prefChanged = true;
                                 }
-                                if (prefChanged && typeof window.__landerSyncNativeAudioState === "function") {
-                                    try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                                if (prefChanged) {
+                                    if (typeof window.__landerSyncNativeMicDsp === "function") {
+                                        try { window.__landerSyncNativeMicDsp(); } catch (_) {}
+                                    }
+                                    if (typeof window.__landerSyncNativeAudioState === "function") {
+                                        try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                                    }
                                 }
                                 const x10Gain = Number((VOICE_X10_CONFIG && VOICE_X10_CONFIG.gain) || 1.0);
                                 const x10Overdrive = Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.overdrive);
@@ -767,9 +772,11 @@ enum DesktopIdentityScripts {
                                             window.__landerLastWebKitAudioConstraints || {},
                                             track.__landerAudioConstraints || {}
                                         );
+                                        const rawNs = typeof nextC.noiseSuppression === "boolean" ? nextC.noiseSuppression : prev.noiseSuppression;
+                                        const effNs = (rawNs === false && prefs.noiseCancellation === true && !window.__landerDiscordKrispLoaded) ? true : rawNs;
                                         const fullC = {
                                             echoCancellation: typeof nextC.echoCancellation === "boolean" ? nextC.echoCancellation : prev.echoCancellation,
-                                            noiseSuppression: typeof nextC.noiseSuppression === "boolean" ? nextC.noiseSuppression : prev.noiseSuppression,
+                                            noiseSuppression: effNs,
                                             autoGainControl: typeof nextC.autoGainControl === "boolean" ? nextC.autoGainControl : prev.autoGainControl
                                         };
                                         track.__landerAudioConstraints = Object.assign({}, fullC);
@@ -1135,7 +1142,7 @@ enum DesktopIdentityScripts {
                         if (gainVal === 0.0) {
                             tr.__landerVolMuted = true;
                             tr.enabled = false;
-                        } else if (tr.__landerVolMuted || (!tr.enabled && !window.__yexSelfMuted)) {
+                        } else if (tr.__landerVolMuted) {
                             tr.__landerVolMuted = false;
                             tr.enabled = true;
                         }
@@ -1239,8 +1246,13 @@ enum DesktopIdentityScripts {
                     prefs.inputProfile = patch.inputProfile;
                     changed = true;
                 }
-                if (changed && typeof window.__landerSyncNativeAudioState === "function") {
-                    try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                if (changed) {
+                    if (typeof window.__landerSyncNativeMicDsp === "function") {
+                        try { window.__landerSyncNativeMicDsp(); } catch (_) {}
+                    }
+                    if (typeof window.__landerSyncNativeAudioState === "function") {
+                        try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                    }
                 }
             };
 
@@ -3402,26 +3414,26 @@ enum DesktopIdentityScripts {
                 // and causes voice cutouts!). Preserve Discord's native Safari Opus negotiation + FEC!
                 const wantHighBitrateShakaz = Boolean(
                     window.__landerNativeVoiceEnabled === true ||
+                    window.__landerHookDspEngaged === true ||
                     (VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && (VOICE_X10_CONFIG.overdrive || Number(VOICE_X10_CONFIG.gain || 1.0) > 1.05))
                 );
+                // v12.36.2 TRUE 1:1 SAFARI SDP: In clean mode (no Shakaz / no Hook FX / no x10 overdrive),
+                // NEVER munge SDP or force usedtx=0! Return Discord's native Safari Opus negotiation untouched!
+                if (!wantHighBitrateShakaz) {
+                    return sdp;
+                }
                 const bitrateKbps = Math.max(64, Math.min(510, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510))));
                 const bitrateBps = bitrateKbps * 1000;
                 const wantStereo = VOICE_X10_CONFIG.stereo !== false;
-                const desiredParams = wantHighBitrateShakaz
-                    ? {
-                        "useinbandfec": "1",
-                        "usedtx": "0",
-                        "cbr": "1",
-                        "stereo": wantStereo ? "1" : "0",
-                        "sprop-stereo": wantStereo ? "1" : "0",
-                        "maxaveragebitrate": String(bitrateBps),
-                        "maxplaybackrate": "48000"
-                    }
-                    : {
-                        "useinbandfec": "1",
-                        "usedtx": "0",
-                        "maxplaybackrate": "48000"
-                    };
+                const desiredParams = {
+                    "useinbandfec": "1",
+                    "usedtx": "0",
+                    "cbr": "1",
+                    "stereo": wantStereo ? "1" : "0",
+                    "sprop-stereo": wantStereo ? "1" : "0",
+                    "maxaveragebitrate": String(bitrateBps),
+                    "maxplaybackrate": "48000"
+                };
 
                 for (const opusPayload of opusPayloads) {
                     let foundFmtp = false;
@@ -5040,7 +5052,12 @@ enum DesktopIdentityScripts {
                         const senders = typeof pc.getSenders === "function" ? pc.getSenders() : [];
                         for (const s of senders) {
                             if (!s || !s.track || typeof s.getParameters !== "function" || typeof s.setParameters !== "function") continue;
-                            if (s.track.kind === "audio" && VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled) {
+                            const wantAudio510k = Boolean(
+                                window.__landerNativeVoiceEnabled === true ||
+                                window.__landerHookDspEngaged === true ||
+                                (VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && (VOICE_X10_CONFIG.overdrive || Number(VOICE_X10_CONFIG.gain || 1.0) > 1.05))
+                            );
+                            if (s.track.kind === "audio" && wantAudio510k) {
                                 try {
                                     const bps = Math.max(64000, Math.min(510000, Math.round(Number(VOICE_X10_CONFIG.bitrateKbps || 510)) * 1000));
                                     const params = s.getParameters();
@@ -5113,6 +5130,12 @@ enum DesktopIdentityScripts {
                 // crowded-VC Jetsam crashes AND CoreAudio playout deadlocks / total silence!).
                 function mungeDownlinkStereoOnlySDP(sdp) {
                     if (typeof sdp !== "string" || !sdp) return sdp;
+                    const wantHighDownlink = Boolean(
+                        window.__landerNativeVoiceEnabled === true ||
+                        window.__landerHookDspEngaged === true ||
+                        (VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && (VOICE_X10_CONFIG.overdrive || Number(VOICE_X10_CONFIG.gain || 1.0) > 1.05))
+                    );
+                    if (!wantHighDownlink) return sdp;
                     const sep = sdp.indexOf("\r\n") !== -1 ? "\r\n" : "\n";
                     const lines = sdp.split(sep);
                     const opusPayloads = [];
@@ -5256,6 +5279,31 @@ enum DesktopIdentityScripts {
                 } catch (_) {}
             };
 
+            // v12.36.2: Detect whether Discord's Krisp WASM AudioWorklet actually loaded in WKWebView.
+            // If user has Krisp selected in Discord UI but WKWebView couldn't boot Krisp WASM,
+            // keep hardware noiseSuppression=true so Apple VoiceProcessingIO still kills fan/room noise!
+            window.__landerDiscordKrispLoaded = Boolean(window.__landerDiscordKrispLoaded);
+            try {
+                if (typeof AudioWorklet !== "undefined" && AudioWorklet.prototype && typeof AudioWorklet.prototype.addModule === "function" && !AudioWorklet.prototype.__landerKrispSniff) {
+                    AudioWorklet.prototype.__landerKrispSniff = true;
+                    const origAddMod = AudioWorklet.prototype.addModule;
+                    AudioWorklet.prototype.addModule = function (moduleURL) {
+                        const urlStr = String(moduleURL || "").toLowerCase();
+                        const isKrispMod = urlStr.indexOf("krisp") !== -1;
+                        const p = origAddMod.apply(this, arguments);
+                        if (isKrispMod && p && typeof p.then === "function") {
+                            p.then(() => {
+                                window.__landerDiscordKrispLoaded = true;
+                                if (typeof window.__landerSyncNativeMicDsp === "function") {
+                                    try { window.__landerSyncNativeMicDsp(); } catch (_) {}
+                                }
+                            }).catch(() => {});
+                        }
+                        return p;
+                    };
+                }
+            } catch (_) {}
+
             function buildUncappedAudioConstraints(constraints) {
                 if (!constraints || !constraints.audio) {
                     return constraints;
@@ -5293,6 +5341,10 @@ enum DesktopIdentityScripts {
                     delete cleanAudio.latency;
                     delete cleanAudio.googHighpassFilter;
                     delete cleanAudio.googTypingNoiseDetection;
+                    const vpNow = window.__landerDiscordVoicePrefs || {};
+                    if (vpNow.noiseCancellation === true && !window.__landerDiscordKrispLoaded && cleanAudio.noiseSuppression === false) {
+                        cleanAudio.noiseSuppression = true;
+                    }
                     return Object.assign({}, constraints, { audio: cleanAudio });
                 }
                 return Object.assign({}, constraints, { audio: true });
@@ -5337,13 +5389,28 @@ enum DesktopIdentityScripts {
                     "    this.primed = false;",
                     "    this.lastOut = 0.0;",
                     "    this.muted = false;",
-                    "    this.targetPre = Math.max(1024, Math.round((sampleRate || 48000) * 0.056));",
-                    "    this.maxLag = Math.max(6144, Math.round((sampleRate || 48000) * 0.180));",
+                    "    this.nsOn = true;",
+                    "    this.agcOn = true;",
+                    "    const sr = sampleRate || 48000;",
+                    "    this.targetPre = Math.max(1024, Math.round(sr * 0.056));",
+                    "    this.maxLag = Math.max(6144, Math.round(sr * 0.180));",
+                    "    // v12.36.2 Bluetooth A2DP Split Studio Fan-Noise Suppressor + Speech-Gated AGC",
+                    "    const rc = 1.0 / (2.0 * Math.PI * 95.0);",
+                    "    const dt = 1.0 / sr;",
+                    "    this.hpAlpha = rc / (rc + dt);",
+                    "    this.hpPrevX = 0.0;",
+                    "    this.hpPrevY = 0.0;",
+                    "    this.envRms = 0.008;",
+                    "    this.noiseFloor = 0.008;",
+                    "    this.nsGain = 1.0;",
+                    "    this.agcGain = 1.0;",
+                    "    this.holdBlocks = 0;",
                     "    this.port.onmessage = (e) => {",
                     "      const d = e.data;",
                     "      if (!d) return;",
                     "      if (d.cmd === 'reset') {",
                     "        this.rPos = 0; this.wPos = 0; this.avail = 0; this.primed = false; this.lastOut = 0.0;",
+                    "        this.hpPrevX = 0.0; this.hpPrevY = 0.0; this.envRms = 0.008; this.nsGain = 1.0; this.agcGain = 1.0; this.holdBlocks = 0;",
                     "        return;",
                     "      }",
                     "      if (d.cmd === 'mute') {",
@@ -5351,11 +5418,17 @@ enum DesktopIdentityScripts {
                     "        if (this.muted) { this.rPos = 0; this.wPos = 0; this.avail = 0; this.primed = false; this.lastOut = 0.0; }",
                     "        return;",
                     "      }",
+                    "      if (d.cmd === 'dsp') {",
+                    "        this.nsOn = Boolean(d.ns);",
+                    "        this.agcOn = Boolean(d.agc);",
+                    "        if (!this.agcOn) this.agcGain = 1.0;",
+                    "        if (!this.nsOn) this.nsGain = 1.0;",
+                    "        return;",
+                    "      }",
                     "      const src = d.samples;",
                     "      if (!src || !src.length || this.muted) return;",
-                    "      const inSr = (d.sr >= 8000 && d.sr <= 96000) ? d.sr : (sampleRate || 48000);",
-                    "      const outSr = sampleRate || 48000;",
-                    "      const ratio = inSr / outSr;",
+                    "      const inSr = (d.sr >= 8000 && d.sr <= 96000) ? d.sr : sr;",
+                    "      const ratio = inSr / sr;",
                     "      if (Math.abs(ratio - 1.0) < 0.002) {",
                     "        for (let i = 0; i < src.length; i++) {",
                     "          this.ring[this.wPos] = src[i];",
@@ -5401,7 +5474,7 @@ enum DesktopIdentityScripts {
                     "      for (let i = 0; i < n; i++) {",
                     "        const v = this.ring[this.rPos];",
                     "        this.rPos = (this.rPos + 1) & this.mask;",
-                    "        ch0[i] = v; if (ch1) ch1[i] = v;",
+                    "        ch0[i] = v;",
                     "      }",
                     "      this.avail -= n;",
                     "      this.lastOut = ch0[n - 1];",
@@ -5411,18 +5484,82 @@ enum DesktopIdentityScripts {
                     "        const v = this.ring[this.rPos];",
                     "        this.rPos = (this.rPos + 1) & this.mask;",
                     "        this.avail--;",
-                    "        ch0[i] = v; if (ch1) ch1[i] = v;",
+                    "        ch0[i] = v;",
                     "        this.lastOut = v;",
                     "        i++;",
                     "      }",
-                    "      // Smooth decay to 0 on brief underrun -> ZERO hard click/pop!",
                     "      while (i < n) {",
                     "        this.lastOut *= 0.92;",
                     "        if (Math.abs(this.lastOut) < 1e-5) this.lastOut = 0.0;",
-                    "        ch0[i] = this.lastOut; if (ch1) ch1[i] = this.lastOut;",
+                    "        ch0[i] = this.lastOut;",
                     "        i++;",
                     "      }",
                     "      this.primed = false;",
+                    "    }",
+                    "    if (this.nsOn || this.agcOn) {",
+                    "      let sumSq = 0.0;",
+                    "      const a = this.hpAlpha;",
+                    "      let px = this.hpPrevX, py = this.hpPrevY;",
+                    "      if (this.nsOn) {",
+                    "        for (let i = 0; i < n; i++) {",
+                    "          const x = ch0[i];",
+                    "          const y = a * (py + x - px);",
+                    "          px = x; py = y;",
+                    "          ch0[i] = y;",
+                    "          sumSq += y * y;",
+                    "        }",
+                    "        this.hpPrevX = px; this.hpPrevY = py;",
+                    "      } else {",
+                    "        for (let i = 0; i < n; i++) { const y = ch0[i]; sumSq += y * y; }",
+                    "      }",
+                    "      const rms = Math.sqrt(sumSq / n);",
+                    "      this.envRms = this.envRms * 0.72 + rms * 0.28;",
+                    "      if (this.envRms < this.noiseFloor) {",
+                    "        this.noiseFloor = this.noiseFloor * 0.96 + this.envRms * 0.04;",
+                    "      } else if (this.envRms < this.noiseFloor * 1.85) {",
+                    "        this.noiseFloor = this.noiseFloor * 0.990 + this.envRms * 0.010;",
+                    "      }",
+                    "      if (this.noiseFloor < 0.0004) this.noiseFloor = 0.0004;",
+                    "      if (this.noiseFloor > 0.08) this.noiseFloor = 0.08;",
+                    "      let targetNs = 1.0;",
+                    "      if (this.nsOn) {",
+                    "        const snr = this.envRms / (this.noiseFloor + 1e-6);",
+                    "        if (snr >= 2.6) {",
+                    "          this.holdBlocks = 18;",
+                    "          targetNs = 1.0;",
+                    "        } else if (this.holdBlocks > 0) {",
+                    "          this.holdBlocks--;",
+                    "          targetNs = 1.0;",
+                    "        } else if (snr < 1.75) {",
+                    "          targetNs = 0.03;",
+                    "        } else {",
+                    "          const t = (snr - 1.75) / 0.85;",
+                    "          targetNs = 0.03 + 0.97 * (t * t);",
+                    "        }",
+                    "        const coef = targetNs > this.nsGain ? 0.38 : 0.035;",
+                    "        this.nsGain += (targetNs - this.nsGain) * coef;",
+                    "      } else {",
+                    "        this.nsGain = 1.0;",
+                    "      }",
+                    "      if (this.agcOn) {",
+                    "        const speechRms = rms * this.nsGain;",
+                    "        if (speechRms > Math.max(0.012, this.noiseFloor * 2.3)) {",
+                    "          const wantG = Math.max(0.55, Math.min(2.4, 0.16 / (speechRms + 1e-5)));",
+                    "          const agcCoef = wantG < this.agcGain ? 0.08 : 0.015;",
+                    "          this.agcGain += (wantG - this.agcGain) * agcCoef;",
+                    "        }",
+                    "      } else {",
+                    "        this.agcGain = 1.0;",
+                    "      }",
+                    "      const totalG = this.nsGain * this.agcGain;",
+                    "      for (let i = 0; i < n; i++) {",
+                    "        let s = ch0[i] * totalG;",
+                    "        if (s > 0.92 || s < -0.92) s = Math.tanh(s);",
+                    "        ch0[i] = s;",
+                    "        if (ch1) ch1[i] = s;",
+                    "      }",
+                    "    } else if (ch1) {",
+                    "      for (let i = 0; i < n; i++) ch1[i] = ch0[i];",
                     "    }",
                     "    return true;",
                     "  }",
@@ -5452,6 +5589,9 @@ enum DesktopIdentityScripts {
                                 if (window.__landerHookMicHardMuted) {
                                     try { wNode.port.postMessage({ cmd: "mute", v: true }); } catch (_) {}
                                 }
+                                if (typeof window.__landerSyncNativeMicDsp === "function") {
+                                    try { window.__landerSyncNativeMicDsp(); } catch (_) {}
+                                }
                             } catch (_) {
                                 holder.workletReady = false;
                             }
@@ -5461,6 +5601,23 @@ enum DesktopIdentityScripts {
                         });
                     } catch (_) {}
                 }
+
+                window.__landerSyncNativeMicDsp = function () {
+                    try {
+                        if (!nativeMicBusHolder || !nativeMicBusHolder.workletReady || !nativeMicBusHolder.workletNode) return;
+                        const vp = window.__landerDiscordVoicePrefs || {};
+                        const x10Bypass = Boolean(
+                            window.__landerHookDspEngaged === true ||
+                            (VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && (VOICE_X10_CONFIG.bypassProcessing || VOICE_X10_CONFIG.overdrive || Number(VOICE_X10_CONFIG.gain || 1.0) > 1.05))
+                        );
+                        const wantNs = !x10Bypass && Boolean(
+                            vp.noiseSuppression === true ||
+                            (vp.noiseCancellation === true && !window.__landerDiscordKrispLoaded)
+                        );
+                        const wantAgc = !x10Bypass && Boolean(vp.autoGainControl !== false);
+                        nativeMicBusHolder.workletNode.port.postMessage({ cmd: "dsp", ns: wantNs, agc: wantAgc });
+                    } catch (_) {}
+                };
 
                 function resetNativeMicRingState() {
                     nativeMicNextPlayTime = 0.0;
@@ -5802,11 +5959,13 @@ enum DesktopIdentityScripts {
 
                 let pendingAudioGUMPromise = null;
                 let liveWebKitRawMicStream = null;
+                let liveWebKitMicAcquiredAt = 0;
                 let lastWebKitMicStopAt = 0;
 
                 function registerLiveWebKitRawMic(stream) {
                     if (!stream || stream.__landerIsNativeMicStream) return stream;
                     liveWebKitRawMicStream = stream;
+                    liveWebKitMicAcquiredAt = Date.now();
                     try {
                         const tracks = typeof stream.getAudioTracks === "function" ? stream.getAudioTracks() : [];
                         for (const tr of tracks) {
@@ -5949,11 +6108,32 @@ enum DesktopIdentityScripts {
                                     liveTrack.__landerAudioConstraints = Object.assign({}, nextC);
                                     window.__landerLastWebKitAudioConstraints = Object.assign({}, nextC);
                                     if (typeof liveTrack.applyConstraints === "function") {
-                                        Promise.resolve(liveTrack.applyConstraints(nextC)).catch(() => {});
+                                        try { await liveTrack.applyConstraints(nextC); } catch (_) {}
                                     }
-                                    return wrapLiveHardwareMicStream(liveWebKitRawMicStream, nextC);
+                                    let appliedOK = true;
+                                    try {
+                                        const stNow = typeof liveTrack.getSettings === "function" ? liveTrack.getSettings() : null;
+                                        if (stNow) {
+                                            if (typeof stNow.echoCancellation === "boolean" && stNow.echoCancellation !== nextC.echoCancellation) appliedOK = false;
+                                            if (typeof stNow.noiseSuppression === "boolean" && stNow.noiseSuppression !== nextC.noiseSuppression) appliedOK = false;
+                                            if (typeof stNow.autoGainControl === "boolean" && stNow.autoGainControl !== nextC.autoGainControl) appliedOK = false;
+                                        }
+                                    } catch (_) {}
+                                    const ageMs = Date.now() - (liveWebKitMicAcquiredAt || 0);
+                                    if (appliedOK || ageMs < 2500) {
+                                        return wrapLiveHardwareMicStream(liveWebKitRawMicStream, nextC);
+                                    }
+                                    // Real manual user toggle (>2.5s after VC join) where WebKit ignored applyConstraints():
+                                    // cleanly release CoreAudio, wait 420ms cooldown, and re-acquire with exact 3 flags!
+                                    try {
+                                        if (typeof liveTrack.__landerForceStop === "function") liveTrack.__landerForceStop();
+                                        else liveTrack.stop();
+                                    } catch (_) {}
+                                    liveWebKitRawMicStream = null;
+                                    await new Promise((r) => setTimeout(r, 420));
+                                } else {
+                                    return markLocalMicStream(liveWebKitRawMicStream);
                                 }
-                                return markLocalMicStream(liveWebKitRawMicStream);
                             }
                             liveWebKitRawMicStream = null;
                         } catch (_) {
