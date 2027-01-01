@@ -1100,6 +1100,9 @@ _installEngineVcTxTracker:function(){
                 var spk=Boolean((Number(p5.d.speaking)||0)&7);
                 if(firstOp5||window.__yexDiscordSpeaking!==spk){
                   window.__yexDiscordSpeaking=spk;
+                  window.__landerDiscordWebSpeaking=spk;
+                  window.__landerDiscordWebSpeakingKnown=true;
+                  if(typeof window.__landerSyncWebKitVadGate==='function'){try{window.__landerSyncWebKitVadGate();}catch(_){}}
                   self._syncSelfMonitor();
                 }
               }
@@ -2284,6 +2287,7 @@ _scheduleDisengageToCleanRaw:function(){
       self._isFastBus=false;
       window.__landerHookDspEngaged=false;
       if(typeof window.__landerSyncNativeMicDsp==='function'){try{window.__landerSyncNativeMicDsp();}catch(_){}}
+      if(typeof window.__landerSyncWebKitVadGate==='function'){try{window.__landerSyncWebKitVadGate();}catch(_){}}
       self.processedStream=raw;
       self._outTrack=rt;
       if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(raw,!raw.__landerIsNativeMicStream);}catch(_){}}
@@ -2378,6 +2382,7 @@ build:function(stream,forceFull){
   this._dspEngaged=true;
   window.__landerHookDspEngaged=true;
   if(typeof window.__landerSyncNativeMicDsp==='function'){try{window.__landerSyncNativeMicDsp();}catch(_){}}
+  if(typeof window.__landerSyncWebKitVadGate==='function'){try{window.__landerSyncWebKitVadGate();}catch(_){}}
   try{
     if(stream&&typeof stream.getAudioTracks==='function'){
       stream.getAudioTracks().forEach(function(t){if(t&&t.__landerVolMuted){t.__landerVolMuted=false;t.enabled=true;}});
@@ -3711,10 +3716,30 @@ var rCfg=window.__landerAudioRouteConfig||{};var wantNativeBT=Boolean(rCfg.bluet
 // Discord re-mounts Krisp + Sensibilidad cleanly with ZERO background noise flood and ZERO Error 3002!
 var _reqAudioObj=(constraints&&constraints.audio&&typeof constraints.audio==='object')?constraints.audio:null;
 var _curAudioFlags=(C._rawStream&&C._rawStream.__landerAudioConstraints)||window.__landerLastWebKitAudioConstraints||null;
+var _extractGUMFlag=function(obj,keys){
+  if(!obj||typeof obj!=='object')return null;
+  for(var i=0;i<keys.length;i++){
+    var v=obj[keys[i]];
+    if(typeof v==='boolean')return v;
+    if(v&&typeof v==='object'&&typeof v.exact==='boolean')return v.exact;
+    if(v&&typeof v==='object'&&typeof v.ideal==='boolean')return v.ideal;
+  }
+  if(Array.isArray(obj.optional)){
+    for(var j=0;j<obj.optional.length;j++){
+      var it=obj.optional[j];
+      if(!it||typeof it!=='object')continue;
+      for(var k=0;k<keys.length;k++){if(typeof it[keys[k]]==='boolean')return it[keys[k]];}
+    }
+  }
+  return null;
+};
+var _reqEc=_extractGUMFlag(_reqAudioObj,['echoCancellation','googEchoCancellation','googEchoCancellation2']);
+var _reqNs=_extractGUMFlag(_reqAudioObj,['noiseSuppression','googNoiseSuppression','googNoiseSuppression2']);
+var _reqAgc=_extractGUMFlag(_reqAudioObj,['autoGainControl','googAutoGainControl','googAutoGainControl2']);
 var _audioFlagsChanged=Boolean(_reqAudioObj&&_curAudioFlags&&(
-  (typeof _reqAudioObj.echoCancellation==='boolean'&&_reqAudioObj.echoCancellation!==_curAudioFlags.echoCancellation)||
-  (typeof _reqAudioObj.noiseSuppression==='boolean'&&_reqAudioObj.noiseSuppression!==_curAudioFlags.noiseSuppression)||
-  (typeof _reqAudioObj.autoGainControl==='boolean'&&_reqAudioObj.autoGainControl!==_curAudioFlags.autoGainControl)
+  (_reqEc!==null&&_reqEc!==_curAudioFlags.echoCancellation)||
+  (_reqNs!==null&&_reqNs!==_curAudioFlags.noiseSuppression)||
+  (_reqAgc!==null&&_reqAgc!==_curAudioFlags.autoGainControl)
 ));
 if(!C._dspEngaged&&!needProc&&wantNativeBT===curIsNativeBT&&!_audioFlagsChanged&&C._rawStream&&!C._rawStream.__landerDeadSilence){
   var directLive=Boolean(C._rawStream.active&&C._rawStream.getAudioTracks&&C._rawStream.getAudioTracks().some(function(t){return t&&t.readyState==='live'&&!t.muted;}));
@@ -3757,6 +3782,7 @@ return nativeGUM(constraints).catch(function(){return nativeGUM({audio:true});})
     C._isFastBus=false;
     window.__landerHookDspEngaged=false;
     if(typeof window.__landerSyncNativeMicDsp==='function'){try{window.__landerSyncNativeMicDsp();}catch(_){}}
+    if(typeof window.__landerSyncWebKitVadGate==='function'){try{window.__landerSyncWebKitVadGate();}catch(_){}}
     C.processedStream=raw;
     C._outTrack=(raw.getAudioTracks&&raw.getAudioTracks()[0])||null;
     P.micMuted=false;C._lastMuteState=false;
@@ -4473,7 +4499,7 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
           }else if(act==="applyIOSFix"){
             window.__landerHookBridge.forceStereo();
           }else{
-            if(typeof C==="object"&&C&&!C._dspEngaged&&C._rawStream&&(P.micMutedManual||P.muteMicOnMp3)&&typeof C._engageFastBusFromRaw==="function"){
+            if(typeof C==="object"&&C&&!C._dspEngaged&&C._rawStream&&(P.micMutedManual||(P.muteMicOnMp3&&(C.isMp3Playing||C.isMp3Playing2)))&&typeof C._engageFastBusFromRaw==="function"){
               C._engageFastBusFromRaw();
             }
             if(typeof C==="object"&&C&&typeof C.update==="function")C.update();
@@ -4503,11 +4529,15 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
         try{
           if(typeof P!=="object"||!P)return false;
           if(name==="clean"){
-            P.loudMax=false;P.useOverMode=false;
+            P.loudMax=false;P.useOverMode=false;P.micMutedManual=false;P.selfMonitor=false;
             P.useBlazin=false;P.useSweetChain=false;P.antiOvertalk=false;P.krystalEnabled=false;
-            P.micReverb=false;P.gain=0;P.micPitch=0;P.autotune=0;P.outputRouting="Stereo";
+            P.micYetiClassic=false;P.preset1Active=false;P.preset2Active=false;P.useMichSet=false;P.studioFxOn=false;
+            P.micReverb=false;P.gain=0;P.micPitch=0;P.autotune=0;P.rrnoise=0;P.outputRouting="Stereo";
             P.micHaas=0;P.micQuickHaas=0;P.micWider=0;P.micAutoPan=false;P.micAutoInHead=false;
             P.micPosX=0;P.micPosY=0;P.micPosZ=0;P.micInHeadPan=0;
+            P.bassGain=0;P.trebleGain=0;P.eqBody=0;P.eqMud=0;P.eqPresence=0;P.eqBite=0;
+            P.eqProHP=75;P.eqProSub=0;P.eqProBody=0;P.eqProMud=0;P.eqProMid=0;P.eqProPres=0;P.eqProDeEss=0;P.eqProAir=0;
+            P._panPresetId="off";P._panRackJson="";P._polMode="off";P._pnpJson="";P._widerMono=false;
           }else if(name==="broadcast"){
             P.loudMax=false;P.useOverMode=false;P.useSweetChain=false;
             P.eqProOn=true;P.eqProHP=80;P.eqProBody=2.5;P.eqProMud=-2.5;P.eqProPres=3.0;P.eqProAir=2.0;

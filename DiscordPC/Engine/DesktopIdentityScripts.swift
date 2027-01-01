@@ -1211,8 +1211,16 @@ enum DesktopIdentityScripts {
                         changed = true;
                     }
                 }
-                if (changed && typeof window.__landerSyncNativeAudioState === "function") {
-                    try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                if (changed) {
+                    if (typeof window.__landerSyncNativeMicDsp === "function") {
+                        try { window.__landerSyncNativeMicDsp(); } catch (_) {}
+                    }
+                    if (typeof window.__landerSyncWebKitVadGate === "function") {
+                        try { window.__landerSyncWebKitVadGate(); } catch (_) {}
+                    }
+                    if (typeof window.__landerSyncNativeAudioState === "function") {
+                        try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                    }
                 }
             };
             window.__landerDiscordVoicePrefs = window.__landerDiscordVoicePrefs || {
@@ -2098,8 +2106,13 @@ enum DesktopIdentityScripts {
                             const changed = (window.__landerDiscordWebSpeaking !== spkBool) || !window.__landerDiscordWebSpeakingKnown;
                             window.__landerDiscordWebSpeaking = spkBool;
                             window.__landerDiscordWebSpeakingKnown = true;
-                            if (changed && typeof window.__landerSyncNativeAudioState === "function") {
-                                try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                            if (changed) {
+                                if (typeof window.__landerSyncWebKitVadGate === "function") {
+                                    try { window.__landerSyncWebKitVadGate(); } catch (_) {}
+                                }
+                                if (typeof window.__landerSyncNativeAudioState === "function") {
+                                    try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                                }
                             }
                         }
                     } else if (t === "AUDIO_SET_MODE") {
@@ -2414,8 +2427,7 @@ enum DesktopIdentityScripts {
                                 "INPUT_VOLUME", "OUTPUT_VOLUME",
                                 "AUDIO_INPUT_DEVICE", "AUDIO_OUTPUT_DEVICE",
                                 "AUTOMATIC_GAIN_CONTROL", "ECHO_CANCELLATION",
-                                "NOISE_SUPPRESSION", "NOISE_CANCELLATION",
-                                "AUTOMATIC_VAD", "DESKTOP_CAPTURE",
+                                "NOISE_SUPPRESSION", "DESKTOP_CAPTURE",
                                 "DESKTOP_CAPTURE_FORMAT", "SCREEN_SOUNDSHARE",
                                 "VIDEO", "GO_LIVE_HARDWARE", "MEDIAPIPE"
                             ]);
@@ -5087,6 +5099,9 @@ enum DesktopIdentityScripts {
                             syncAudioSessionState();
                         } else if (pc.connectionState === "connected") {
                             applyBitrateCapUnlock();
+                            if (typeof window.__landerSyncWebKitVadGate === "function") {
+                                try { window.__landerSyncWebKitVadGate(); } catch (_) {}
+                            }
                         }
                     });
                     pc.addEventListener("iceconnectionstatechange", () => {
@@ -5334,11 +5349,41 @@ enum DesktopIdentityScripts {
                 // CoreAudio resampling/muffling in iOS WKWebView, and pass Discord's exact EC/NS/AGC
                 // booleans cleanly WITHOUT double-suppressing on top of Krisp WASM!
                 if (typeof constraints.audio === "object") {
-                    const cleanAudio = Object.assign({}, constraints.audio);
+                    const srcA = constraints.audio;
+                    const cleanAudio = Object.assign({}, srcA);
+                    const optList = Array.isArray(srcA.optional) ? srcA.optional : [];
+                    const extractOptBool = (keys) => {
+                        for (const k of keys) {
+                            if (typeof srcA[k] === "boolean") return srcA[k];
+                            if (srcA[k] && typeof srcA[k] === "object" && typeof srcA[k].exact === "boolean") return srcA[k].exact;
+                            if (srcA[k] && typeof srcA[k] === "object" && typeof srcA[k].ideal === "boolean") return srcA[k].ideal;
+                        }
+                        for (const item of optList) {
+                            if (!item || typeof item !== "object") continue;
+                            for (const k of keys) {
+                                if (typeof item[k] === "boolean") return item[k];
+                            }
+                        }
+                        return null;
+                    };
+                    const ecVal = extractOptBool(["echoCancellation", "googEchoCancellation", "googEchoCancellation2"]);
+                    const nsVal = extractOptBool(["noiseSuppression", "googNoiseSuppression", "googNoiseSuppression2"]);
+                    const agcVal = extractOptBool(["autoGainControl", "googAutoGainControl", "googAutoGainControl2"]);
+                    if (ecVal !== null) cleanAudio.echoCancellation = ecVal;
+                    if (nsVal !== null) cleanAudio.noiseSuppression = nsVal;
+                    if (agcVal !== null) cleanAudio.autoGainControl = agcVal;
+                    delete cleanAudio.optional;
+                    delete cleanAudio.mandatory;
                     delete cleanAudio.sampleRate;
                     delete cleanAudio.sampleSize;
                     delete cleanAudio.channelCount;
                     delete cleanAudio.latency;
+                    delete cleanAudio.googEchoCancellation;
+                    delete cleanAudio.googEchoCancellation2;
+                    delete cleanAudio.googNoiseSuppression;
+                    delete cleanAudio.googNoiseSuppression2;
+                    delete cleanAudio.googAutoGainControl;
+                    delete cleanAudio.googAutoGainControl2;
                     delete cleanAudio.googHighpassFilter;
                     delete cleanAudio.googTypingNoiseDetection;
                     const vpNow = window.__landerDiscordVoicePrefs || {};
@@ -5391,6 +5436,10 @@ enum DesktopIdentityScripts {
                     "    this.muted = false;",
                     "    this.nsOn = true;",
                     "    this.agcOn = true;",
+                    "    this.vadAuto = true;",
+                    "    this.vadThreshDb = -60.0;",
+                    "    this.vadGain = 1.0;",
+                    "    this.vadHold = 0;",
                     "    const sr = sampleRate || 48000;",
                     "    this.targetPre = Math.max(1024, Math.round(sr * 0.056));",
                     "    this.maxLag = Math.max(6144, Math.round(sr * 0.180));",
@@ -5410,7 +5459,7 @@ enum DesktopIdentityScripts {
                     "      if (!d) return;",
                     "      if (d.cmd === 'reset') {",
                     "        this.rPos = 0; this.wPos = 0; this.avail = 0; this.primed = false; this.lastOut = 0.0;",
-                    "        this.hpPrevX = 0.0; this.hpPrevY = 0.0; this.envRms = 0.008; this.nsGain = 1.0; this.agcGain = 1.0; this.holdBlocks = 0;",
+                    "        this.hpPrevX = 0.0; this.hpPrevY = 0.0; this.envRms = 0.008; this.nsGain = 1.0; this.agcGain = 1.0; this.holdBlocks = 0; this.vadGain = 1.0; this.vadHold = 0;",
                     "        return;",
                     "      }",
                     "      if (d.cmd === 'mute') {",
@@ -5421,8 +5470,11 @@ enum DesktopIdentityScripts {
                     "      if (d.cmd === 'dsp') {",
                     "        this.nsOn = Boolean(d.ns);",
                     "        this.agcOn = Boolean(d.agc);",
+                    "        if (typeof d.vadAuto === 'boolean') this.vadAuto = d.vadAuto;",
+                    "        if (typeof d.vadThreshDb === 'number' && isFinite(d.vadThreshDb)) this.vadThreshDb = Math.max(-100.0, Math.min(0.0, d.vadThreshDb));",
                     "        if (!this.agcOn) this.agcGain = 1.0;",
                     "        if (!this.nsOn) this.nsGain = 1.0;",
+                    "        if (this.vadAuto) { this.vadGain = 1.0; this.vadHold = 0; }",
                     "        return;",
                     "      }",
                     "      const src = d.samples;",
@@ -5496,7 +5548,7 @@ enum DesktopIdentityScripts {
                     "      }",
                     "      this.primed = false;",
                     "    }",
-                    "    if (this.nsOn || this.agcOn) {",
+                    "    if (this.nsOn || this.agcOn || !this.vadAuto) {",
                     "      let sumSq = 0.0;",
                     "      const a = this.hpAlpha;",
                     "      let px = this.hpPrevX, py = this.hpPrevY;",
@@ -5551,7 +5603,28 @@ enum DesktopIdentityScripts {
                     "      } else {",
                     "        this.agcGain = 1.0;",
                     "      }",
-                    "      const totalG = this.nsGain * this.agcGain;",
+                    "      if (!this.vadAuto) {",
+                    "        if (this.vadThreshDb >= -0.5) {",
+                    "          this.vadHold = 0;",
+                    "          this.vadGain = 0.0;",
+                    "        } else {",
+                    "          const levelDb = 20.0 * Math.log10(this.envRms + 1e-7);",
+                    "          let targetVad = 0.0;",
+                    "          if (levelDb >= this.vadThreshDb) {",
+                    "            this.vadHold = 95;",
+                    "            targetVad = 1.0;",
+                    "          } else if (this.vadHold > 0) {",
+                    "            this.vadHold--;",
+                    "            targetVad = 1.0;",
+                    "          }",
+                    "          const vCoef = targetVad > this.vadGain ? 0.55 : 0.075;",
+                    "          this.vadGain += (targetVad - this.vadGain) * vCoef;",
+                    "          if (this.vadGain < 0.001 && targetVad === 0.0) this.vadGain = 0.0;",
+                    "        }",
+                    "      } else {",
+                    "        this.vadGain = 1.0;",
+                    "      }",
+                    "      const totalG = this.nsGain * this.agcGain * this.vadGain;",
                     "      for (let i = 0; i < n; i++) {",
                     "        let s = ch0[i] * totalG;",
                     "        if (s > 0.92 || s < -0.92) s = Math.tanh(s);",
@@ -5615,7 +5688,54 @@ enum DesktopIdentityScripts {
                             (vp.noiseCancellation === true && !window.__landerDiscordKrispLoaded)
                         );
                         const wantAgc = !x10Bypass && Boolean(vp.autoGainControl !== false);
-                        nativeMicBusHolder.workletNode.port.postMessage({ cmd: "dsp", ns: wantNs, agc: wantAgc });
+                        const vadAuto = x10Bypass ? true : (window.__landerDiscordVadAuto !== false);
+                        const vadThreshDb = (typeof window.__landerDiscordVadThresholdDb === "number" && Number.isFinite(window.__landerDiscordVadThresholdDb))
+                            ? window.__landerDiscordVadThresholdDb
+                            : -60.0;
+                        nativeMicBusHolder.workletNode.port.postMessage({ cmd: "dsp", ns: wantNs, agc: wantAgc, vadAuto: vadAuto, vadThreshDb: vadThreshDb });
+                    } catch (_) {}
+                };
+
+                // v12.36.3 NON-BT WEBKIT MANUAL SENSITIVITY GATE (Zero AudioContext detour, zero hark deadlock!):
+                window.__landerSyncWebKitVadGate = function () {
+                    try {
+                        const hookBusy = Boolean(
+                            window.__landerHookDspEngaged === true ||
+                            window.__landerHookMp3Playing === true ||
+                            window.__landerNativeVoiceEnabled === true ||
+                            nativeMicRunning
+                        );
+                        const manualVad = !hookBusy && window.__landerDiscordVadAuto === false;
+                        const threshMax = manualVad && typeof window.__landerDiscordVadThresholdDb === "number" && window.__landerDiscordVadThresholdDb >= -0.5;
+                        const shouldBlock = Boolean(
+                            manualVad && (
+                                threshMax ||
+                                (window.__landerDiscordWebSpeakingKnown === true && window.__landerDiscordWebSpeaking === false)
+                            )
+                        );
+                        const wantActive = !shouldBlock;
+                        const pcs = new Set();
+                        if (window.__landerAllPCs) window.__landerAllPCs.forEach((p) => pcs.add(p));
+                        if (Array.isArray(window.__yex_pcs)) window.__yex_pcs.forEach((p) => pcs.add(p));
+                        for (const pc of pcs) {
+                            if (!pc || pc.__landerSelfLoopback || pc.connectionState === "closed" || pc.signalingState === "closed") continue;
+                            const senders = typeof pc.getSenders === "function" ? pc.getSenders() : [];
+                            for (const snd of senders) {
+                                if (!snd || !snd.track || snd.track.kind !== "audio" || typeof snd.getParameters !== "function" || typeof snd.setParameters !== "function") continue;
+                                if (snd.__landerVadActive === wantActive) continue;
+                                const params = snd.getParameters();
+                                if (!params || !Array.isArray(params.encodings) || params.encodings.length === 0) continue;
+                                if (params.encodings[0].active === wantActive) {
+                                    snd.__landerVadActive = wantActive;
+                                    continue;
+                                }
+                                params.encodings[0].active = wantActive;
+                                snd.__landerVadActive = wantActive;
+                                snd.setParameters(params).catch(() => {
+                                    snd.__landerVadActive = undefined;
+                                });
+                            }
+                        }
                     } catch (_) {}
                 };
 
@@ -6086,7 +6206,10 @@ enum DesktopIdentityScripts {
                                 : [];
                             const liveTrack = existingTracks.find((t) => t && t.readyState === "live" && !t.muted);
                             if (liveTrack) {
-                                const reqA = (constraints && typeof constraints.audio === "object") ? constraints.audio : null;
+                                const normReq = buildUncappedAudioConstraints(
+                                    (constraints && typeof constraints === "object") ? Object.assign({}, constraints) : { audio: true }
+                                );
+                                const reqA = (normReq && typeof normReq.audio === "object") ? normReq.audio : null;
                                 const prevC = Object.assign(
                                     { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
                                     window.__landerLastWebKitAudioConstraints || {},
@@ -6104,27 +6227,16 @@ enum DesktopIdentityScripts {
                                     nextC.autoGainControl !== prevC.autoGainControl
                                 );
                                 if (changed) {
-                                    liveWebKitRawMicStream.__landerAudioConstraints = Object.assign({}, nextC);
-                                    liveTrack.__landerAudioConstraints = Object.assign({}, nextC);
-                                    window.__landerLastWebKitAudioConstraints = Object.assign({}, nextC);
-                                    if (typeof liveTrack.applyConstraints === "function") {
-                                        try { await liveTrack.applyConstraints(nextC); } catch (_) {}
-                                    }
-                                    let appliedOK = true;
-                                    try {
-                                        const stNow = typeof liveTrack.getSettings === "function" ? liveTrack.getSettings() : null;
-                                        if (stNow) {
-                                            if (typeof stNow.echoCancellation === "boolean" && stNow.echoCancellation !== nextC.echoCancellation) appliedOK = false;
-                                            if (typeof stNow.noiseSuppression === "boolean" && stNow.noiseSuppression !== nextC.noiseSuppression) appliedOK = false;
-                                            if (typeof stNow.autoGainControl === "boolean" && stNow.autoGainControl !== nextC.autoGainControl) appliedOK = false;
-                                        }
-                                    } catch (_) {}
                                     const ageMs = Date.now() - (liveWebKitMicAcquiredAt || 0);
-                                    if (appliedOK || ageMs < 2500) {
+                                    if (ageMs < 1600) {
+                                        liveWebKitRawMicStream.__landerAudioConstraints = Object.assign({}, nextC);
+                                        liveTrack.__landerAudioConstraints = Object.assign({}, nextC);
+                                        window.__landerLastWebKitAudioConstraints = Object.assign({}, nextC);
+                                        if (typeof liveTrack.applyConstraints === "function") {
+                                            try { await liveTrack.applyConstraints(nextC); } catch (_) {}
+                                        }
                                         return wrapLiveHardwareMicStream(liveWebKitRawMicStream, nextC);
                                     }
-                                    // Real manual user toggle (>2.5s after VC join) where WebKit ignored applyConstraints():
-                                    // cleanly release CoreAudio, wait 420ms cooldown, and re-acquire with exact 3 flags!
                                     try {
                                         if (typeof liveTrack.__landerForceStop === "function") liveTrack.__landerForceStop();
                                         else liveTrack.stop();
@@ -6521,8 +6633,11 @@ enum DesktopIdentityScripts {
                             await new Promise((r) => setTimeout(r, 420));
                             let fresh = null;
                             try {
-                                fresh = registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia({ audio: true })));
-                            } catch (_) {}
+                                const curFlags = window.__landerLastWebKitAudioConstraints || { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+                                fresh = registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia({ audio: Object.assign({}, curFlags) })));
+                            } catch (_) {
+                                try { fresh = registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia({ audio: true }))); } catch (_) {}
+                            }
                             if (fresh) {
                                 const newTrack = fresh.getAudioTracks && fresh.getAudioTracks()[0];
                                 if (window.__landerHookBridge && typeof window.__landerHookBridge.switchMicStream === "function") {
@@ -6653,13 +6768,36 @@ enum DesktopIdentityScripts {
                         // Only a stalled WKWebView CoreAudioCaptureSource outputs bit-exact 0.00000000 totalAudioEnergy
                         // across >= 2.5s of captured samples on a fresh call! Once any non-zero sample is seen,
                         // everHadAudioEnergy=true permanently suppresses false triggers during silent listening pauses.
+                        let senderAudioEnabled = false;
+                        try {
+                            for (let pi = 0; pi < pcs.length; pi++) {
+                                const snds = pcs[pi] && typeof pcs[pi].getSenders === "function" ? pcs[pi].getSenders() : [];
+                                for (let si = 0; si < snds.length; si++) {
+                                    const st = snds[si] && snds[si].track;
+                                    if (st && st.kind === "audio" && st.readyState === "live" && st.enabled !== false && snds[si].__landerVadActive !== false) {
+                                        senderAudioEnabled = true;
+                                        break;
+                                    }
+                                }
+                                if (senderAudioEnabled) break;
+                            }
+                        } catch (_) {}
+                        const gatedByDiscordVad = Boolean(
+                            window.__landerDiscordVadAuto === false &&
+                            (
+                                (typeof window.__landerDiscordVadThresholdDb === "number" && window.__landerDiscordVadThresholdDb >= -0.5) ||
+                                (window.__landerDiscordWebSpeakingKnown === true && window.__landerDiscordWebSpeaking === false)
+                            )
+                        );
                         const zeroEnergyDead = Boolean(
                             !window.__landerHookDspEngaged &&
                             !everHadAudioEnergy &&
+                            senderAudioEnabled &&
+                            !gatedByDiscordVad &&
                             sawMediaSource &&
                             bestLvl === 0 &&
                             maxEnergy === 0 &&
-                            maxSamplesDur >= 2.5
+                            maxSamplesDur >= 4.0
                         );
 
                         if (bestLvl > 0.0005 || (!has3002Banner && !rawTrackHardwareDead && !zeroEnergyDead)) {
