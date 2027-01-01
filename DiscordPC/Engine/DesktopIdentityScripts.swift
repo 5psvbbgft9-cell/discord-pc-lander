@@ -1261,6 +1261,23 @@ enum DesktopIdentityScripts {
                     if (typeof window.__landerSyncNativeAudioState === "function") {
                         try { window.__landerSyncNativeAudioState(); } catch (_) {}
                     }
+                    const hookBusyNow = Boolean(
+                        window.__landerHookDspEngaged === true ||
+                        window.__landerHookMp3Playing === true
+                    );
+                    if (!hookBusyNow && typeof window.__landerHotSwapWebKitConstraints === "function") {
+                        const effWebKitNs = Boolean(
+                            prefs.noiseSuppression === true ||
+                            (prefs.noiseCancellation === true && !window.__landerDiscordKrispLoaded)
+                        );
+                        try {
+                            window.__landerHotSwapWebKitConstraints({
+                                echoCancellation: prefs.echoCancellation !== false,
+                                noiseSuppression: effWebKitNs,
+                                autoGainControl: prefs.autoGainControl !== false
+                            });
+                        } catch (_) {}
+                    }
                 }
             };
 
@@ -5631,9 +5648,10 @@ enum DesktopIdentityScripts {
                             window.__landerHookMp3Playing === true ||
                             (VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && (VOICE_X10_CONFIG.bypassProcessing || VOICE_X10_CONFIG.overdrive || Number(VOICE_X10_CONFIG.gain || 1.0) > 1.05))
                         );
+                        const directSwiftTx = Boolean(window.__landerNativeVoiceEnabled === true && !hookBusy);
                         const wantNs = Boolean(
                             vp.noiseSuppression === true ||
-                            (vp.noiseCancellation === true && !window.__landerDiscordKrispLoaded)
+                            (vp.noiseCancellation === true && (directSwiftTx || !window.__landerDiscordKrispLoaded))
                         );
                         const wantEc = Boolean(vp.echoCancellation !== false);
                         const wantAgc = Boolean(vp.autoGainControl !== false);
@@ -6525,6 +6543,12 @@ enum DesktopIdentityScripts {
                                 noiseSuppression: typeof partial.noiseSuppression === "boolean" ? partial.noiseSuppression : prev.noiseSuppression,
                                 autoGainControl: typeof partial.autoGainControl === "boolean" ? partial.autoGainControl : prev.autoGainControl
                             };
+                            if (fullC.echoCancellation === prev.echoCancellation &&
+                                fullC.noiseSuppression === prev.noiseSuppression &&
+                                fullC.autoGainControl === prev.autoGainControl &&
+                                tr.__landerAudioConstraints) {
+                                return;
+                            }
                             liveWebKitRawMicStream.__landerAudioConstraints = Object.assign({}, fullC);
                             tr.__landerAudioConstraints = Object.assign({}, fullC);
                             window.__landerLastWebKitAudioConstraints = Object.assign({}, fullC);

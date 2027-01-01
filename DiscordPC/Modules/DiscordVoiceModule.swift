@@ -6,6 +6,21 @@ import CoreMedia
 import Foundation
 import UIKit
 
+/// Real-time-safe CoreAudio PostRender callback that physically zeroes every output sample of
+/// `nativeMicSilentGateUnit` so local microphone audio can NEVER leak to headphones/speakers
+/// through `engine.mainMixerNode`, even if iOS resets mixer volumes during route transitions.
+private let zeroMicSinkPostRenderCallback: AURenderCallback = { _, ioActionFlags, _, _, _, ioData in
+    if ioActionFlags.pointee.contains(.unitRenderAction_PostRender), let abl = ioData {
+        let buffers = UnsafeMutableAudioBufferListPointer(abl)
+        for i in 0..<buffers.count {
+            if let ptr = buffers[i].mData, buffers[i].mDataByteSize > 0 {
+                memset(ptr, 0, Int(buffers[i].mDataByteSize))
+            }
+        }
+    }
+    return noErr
+}
+
 enum DiscordSoundEffect: String {
     case mute
     case unmute
@@ -83,6 +98,8 @@ final class DiscordVoiceModule: ObservableObject {
     private var nativeMicEngine: AVAudioEngine?
     private var nativeMicRXNode: AVAudioSourceNode?
     private var nativeMicSoundIsolationUnit: AVAudioUnit?
+    private var nativeMicSilentGateUnit: AVAudioUnitEQ?
+    private var nativeMicSilentGateRefCon: UnsafeMutableRawPointer?
     private var nativeMicTapMixer: AVAudioMixerNode?
     private var nativeMicCaptureSession: AVCaptureSession?
     private var nativeMicCaptureOutput: AVCaptureAudioDataOutput?
@@ -810,7 +827,7 @@ final class DiscordVoiceModule: ObservableObject {
             hookBusy: syncedHookBusy
         )
         if let isoUnit = nativeMicSoundIsolationUnit {
-            isoUnit.auAudioUnit.shouldBypassEffect = (!syncedNoiseSuppression || syncedHookBusy)
+            Self.setAppleSoundIsolationBypass(isoUnit, bypassed: !syncedNoiseSuppression || syncedHookBusy)
         }
         if nativeMicVoiceProcessingActive, let engine = nativeMicEngine {
             let wantVP = (syncedNoiseSuppression || syncedEchoCancellation) && !syncedHookBusy
@@ -1658,6 +1675,51 @@ final class DiscordVoiceModule: ObservableObject {
         }
     }
 
+    private static func setAppleSoundIsolationBypass(_ unit: AVAudioUnit, bypassed: Bool) {
+        unit.auAudioUnit.shouldBypassEffect = bypassed
+        var updatedWetDry = false
+        if let tree = unit.auAudioUnit.parameterTree, !tree.allParameters.isEmpty {
+            for param in tree.allParameters {
+                let idLower = param.identifier.lowercased()
+                let nameLower = param.displayName.lowercased()
+                if param.valueStrings == nil && (idLower.contains("wet") || idLower.contains("mix") || nameLower.contains("wet") || nameLower.contains("mix") || param.maxValue >= 99.0) {
+                    let activeTarget: AUValue = param.maxValue <= 1.5 ? 0.90 : 90.0
+                    let target: AUValue = bypassed ? 0.0 : activeTarget
+                    param.value = min(max(target, param.minValue), param.maxValue)
+                    updatedWetDry = true
+                }
+            }
+        }
+        if !updatedWetDry {
+            AudioUnitSetParameter(unit.audioUnit, 0, kAudioUnitScope_Global, 0, bypassed ? 0.0 : 90.0, 0)
+        }
+    }
+
+    private static func silenceMuteSinkMixer(
+        _ mixer: AVAudioMixerNode,
+        silentGate: AVAudioUnitEQ?,
+        in engine: AVAudioEngine,
+        muteMainMixerOutput: Bool
+    ) {
+        if let gate = silentGate {
+            gate.globalGain = -96.0
+        }
+        mixer.outputVolume = 0.0
+        mixer.volume = 0.0
+        if let tree = mixer.auAudioUnit.parameterTree {
+            for param in tree.allParameters {
+                let idL = param.identifier.lowercased()
+                let nameL = param.displayName.lowercased()
+                if idL.contains("volume") || idL.contains("gain") || nameL.contains("volume") || nameL.contains("gain") {
+                    param.value = 0.0
+                }
+            }
+        }
+        if muteMainMixerOutput {
+            engine.mainMixerNode.outputVolume = 0.0
+        }
+    }
+
     private func beginDirectUnifiedAudioEngine(
         btPresentNow: Bool,
         generation: UInt64,
@@ -1740,6 +1802,8 @@ final class DiscordVoiceModule: ObservableObject {
         let tapTargetNode: AVAudioNode
         let tapFormat: AVAudioFormat?
         var attachedIsolationUnit: AVAudioUnit? = nil
+        var attachedSilentGate: AVAudioUnitEQ? = nil
+        var attachedSilentGateRefCon: UnsafeMutableRawPointer? = nil
         var attachedTapMixer: AVAudioMixerNode? = nil
 
         var isoFormatOK = false
@@ -1757,14 +1821,30 @@ final class DiscordVoiceModule: ObservableObject {
         }
 
         if let isoUnit = appleIsolationUnit, isoFormatOK {
+            // v12.37.1 ZERO-SELF-MONITOR 5-LAYER HARDWARE SILENCER:
+            // inputNode -> isoUnit (TAP HERE — pre-silence!) -> silentGateUnit (-96 dB + PostRender memset 0)
+            //           -> muteSinkMixer (outputVolume=0 + volume=0 AFTER attach/connect/prepare/start) -> mainMixerNode.
+            // Remote RX voices on attachedRXNode connect on a separate mainMixerNode bus and stay 100% untouched.
+            let silentGate = AVAudioUnitEQ(numberOfBands: 0)
             let muteSinkMixer = AVAudioMixerNode()
-            muteSinkMixer.outputVolume = 0.0
             engine.attach(isoUnit)
+            engine.attach(silentGate)
             engine.attach(muteSinkMixer)
             engine.connect(inputNode, to: isoUnit, format: hwFormat)
-            engine.connect(isoUnit, to: muteSinkMixer, format: hwFormat)
+            engine.connect(isoUnit, to: silentGate, format: hwFormat)
+            engine.connect(silentGate, to: muteSinkMixer, format: hwFormat)
             engine.connect(muteSinkMixer, to: engine.mainMixerNode, format: hwFormat)
+            let refCon = Unmanaged.passUnretained(silentGate).toOpaque()
+            AudioUnitAddRenderNotify(silentGate.audioUnit, zeroMicSinkPostRenderCallback, refCon)
+            Self.silenceMuteSinkMixer(
+                muteSinkMixer,
+                silentGate: silentGate,
+                in: engine,
+                muteMainMixerOutput: (attachedRXNode == nil)
+            )
             attachedIsolationUnit = isoUnit
+            attachedSilentGate = silentGate
+            attachedSilentGateRefCon = refCon
             attachedTapMixer = muteSinkMixer
             tapTargetNode = isoUnit
             tapFormat = hwFormat
@@ -1774,7 +1854,7 @@ final class DiscordVoiceModule: ObservableObject {
         }
 
         if let isoUnit = attachedIsolationUnit {
-            isoUnit.auAudioUnit.shouldBypassEffect = (!syncedNoiseSuppression || syncedHookBusy)
+            Self.setAppleSoundIsolationBypass(isoUnit, bypassed: !syncedNoiseSuppression || syncedHookBusy)
         }
 
         // v12.37 TIKTOK-GRADE 20.0 ms (960-sample @ 48 kHz) REAL-TIME COREAUDIO CADENCE:
@@ -1837,11 +1917,29 @@ final class DiscordVoiceModule: ObservableObject {
         }
 
         engine.prepare()
+        if let muteSinkMixer = attachedTapMixer {
+            Self.silenceMuteSinkMixer(
+                muteSinkMixer,
+                silentGate: attachedSilentGate,
+                in: engine,
+                muteMainMixerOutput: (attachedRXNode == nil)
+            )
+        }
         do {
             try engine.start()
+            if let muteSinkMixer = attachedTapMixer {
+                Self.silenceMuteSinkMixer(
+                    muteSinkMixer,
+                    silentGate: attachedSilentGate,
+                    in: engine,
+                    muteMainMixerOutput: (attachedRXNode == nil)
+                )
+            }
             nativeMicEngine = engine
             nativeMicRXNode = attachedRXNode
             nativeMicSoundIsolationUnit = attachedIsolationUnit
+            nativeMicSilentGateUnit = attachedSilentGate
+            nativeMicSilentGateRefCon = attachedSilentGateRefCon
             nativeMicTapMixer = attachedTapMixer
             nativeMicVoiceProcessingActive = vpioEnabled
             isHostingUnifiedRXEngine = (attachedRXNode != nil)
@@ -1900,6 +1998,9 @@ final class DiscordVoiceModule: ObservableObject {
             }
         } catch {
             tapTargetNode.removeTap(onBus: 0)
+            if let gate = attachedSilentGate, let refCon = attachedSilentGateRefCon {
+                AudioUnitRemoveRenderNotify(gate.audioUnit, zeroMicSinkPostRenderCallback, refCon)
+            }
             if let obs = nativeMicConfigObserver {
                 NotificationCenter.default.removeObserver(obs)
                 nativeMicConfigObserver = nil
@@ -1907,6 +2008,8 @@ final class DiscordVoiceModule: ObservableObject {
             nativeMicEngine = nil
             nativeMicRXNode = nil
             nativeMicSoundIsolationUnit = nil
+            nativeMicSilentGateUnit = nil
+            nativeMicSilentGateRefCon = nil
             nativeMicTapMixer = nil
             nativeMicVoiceProcessingActive = false
             isHostingUnifiedRXEngine = false
@@ -2008,6 +2111,9 @@ final class DiscordVoiceModule: ObservableObject {
             NotificationCenter.default.removeObserver(obs)
             nativeMicConfigObserver = nil
         }
+        if let gate = nativeMicSilentGateUnit, let refCon = nativeMicSilentGateRefCon {
+            AudioUnitRemoveRenderNotify(gate.audioUnit, zeroMicSinkPostRenderCallback, refCon)
+        }
         if let engine = nativeMicEngine {
             if let isoUnit = nativeMicSoundIsolationUnit {
                 isoUnit.removeTap(onBus: 0)
@@ -2023,6 +2129,8 @@ final class DiscordVoiceModule: ObservableObject {
         activeMicProcessor = nil
         nativeMicRXNode = nil
         nativeMicSoundIsolationUnit = nil
+        nativeMicSilentGateUnit = nil
+        nativeMicSilentGateRefCon = nil
         nativeMicTapMixer = nil
         nativeMicVoiceProcessingActive = false
         isHostingUnifiedRXEngine = false

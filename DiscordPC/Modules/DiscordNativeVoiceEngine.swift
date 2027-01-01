@@ -1220,7 +1220,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
                 hangFrames = 9
                 isActiveSpeech = lastSpeakingState ? (vadLevelDb > closeDb) : (vadLevelDb > openDb)
             }
-        } else if vad.discordWebSpeakingKnown {
+        } else if !item.alreadyProcessedBySwiftMic && vad.discordWebSpeakingKnown {
             hangFrames = 2
             isActiveSpeech = vad.discordWebSpeaking
         } else {
