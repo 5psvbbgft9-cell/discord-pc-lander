@@ -756,15 +756,26 @@ enum DesktopIdentityScripts {
                                     (VOICE_X10_CONFIG.bypassProcessing || x10Overdrive || x10Gain > 1.05)
                                 );
                                 if (!shakazBypass) {
-                                    const safeC = {};
-                                    if (typeof nextC.echoCancellation === "boolean") safeC.echoCancellation = nextC.echoCancellation;
-                                    if (typeof nextC.noiseSuppression === "boolean") {
-                                        safeC.noiseSuppression = nextC.noiseSuppression;
-                                    }
-                                    if (typeof nextC.autoGainControl === "boolean") safeC.autoGainControl = nextC.autoGainControl;
-                                    if (Object.keys(safeC).length > 0) {
+                                    const hasAny = (
+                                        typeof nextC.echoCancellation === "boolean" ||
+                                        typeof nextC.noiseSuppression === "boolean" ||
+                                        typeof nextC.autoGainControl === "boolean"
+                                    );
+                                    if (hasAny) {
+                                        const prev = Object.assign(
+                                            { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+                                            window.__landerLastWebKitAudioConstraints || {},
+                                            track.__landerAudioConstraints || {}
+                                        );
+                                        const fullC = {
+                                            echoCancellation: typeof nextC.echoCancellation === "boolean" ? nextC.echoCancellation : prev.echoCancellation,
+                                            noiseSuppression: typeof nextC.noiseSuppression === "boolean" ? nextC.noiseSuppression : prev.noiseSuppression,
+                                            autoGainControl: typeof nextC.autoGainControl === "boolean" ? nextC.autoGainControl : prev.autoGainControl
+                                        };
+                                        track.__landerAudioConstraints = Object.assign({}, fullC);
+                                        window.__landerLastWebKitAudioConstraints = Object.assign({}, fullC);
                                         if (origApply && !track.__landerIsVirtualOutTrack) {
-                                            return Promise.resolve(origApply(safeC)).catch(() => {});
+                                            return Promise.resolve(origApply(fullC)).catch(() => {});
                                         }
                                     }
                                 }
@@ -5863,10 +5874,11 @@ enum DesktopIdentityScripts {
                         }
                     }
 
-                    // v12.33 ANTI-ERROR-3002 WKWEBVIEW SECOND-gUM GUARD:
-                    // On iOS WKWebView, calling origGetUserMedia() a second time while a hardware mic track is
-                    // already live (e.g. during Shakaz UDP reconnect or Discord settings change) causes WebKit
-                    // GPUProcess to deliver all-zero silence (-inf dB -> Error 3002). Reuse the live hardware track!
+                    // v12.35.2 CLEAN CONSTRAINT CHANGE + ANTI-ERROR-3002 GUARD:
+                    // If Discord changed EC / NS / AGC (e.g. toggling Auto Gain Control, Echo Cancellation, or Krisp/Standard/None),
+                    // NEVER recycle the old stream or send a partial applyConstraints (which resets iOS VoiceProcessingIO to raw mic
+                    // and breaks Discord Krisp/Sensitivity!). Instead cleanly stop the old track, wait the CoreAudio cooldown, and
+                    // return a brand-new hardware stream with ALL 3 exact booleans (zero Error 3002, zero background noise flood!).
                     if (wantsAudio && !wantsVideo && !isSwitchingMicRoute && !nativeMicRunning && liveWebKitRawMicStream && !liveWebKitRawMicStream.__landerDeadSilence) {
                         try {
                             const existingTracks = typeof liveWebKitRawMicStream.getAudioTracks === "function"
@@ -5874,10 +5886,26 @@ enum DesktopIdentityScripts {
                                 : [];
                             const liveTrack = existingTracks.find((t) => t && t.readyState === "live" && !t.muted);
                             if (liveTrack) {
-                                return markLocalMicStream(liveWebKitRawMicStream);
+                                const reqA = (constraints && typeof constraints.audio === "object") ? constraints.audio : null;
+                                const curC = liveWebKitRawMicStream.__landerAudioConstraints || window.__landerLastWebKitAudioConstraints || null;
+                                const constraintChanged = Boolean(reqA && curC && (
+                                    (typeof reqA.echoCancellation === "boolean" && reqA.echoCancellation !== curC.echoCancellation) ||
+                                    (typeof reqA.noiseSuppression === "boolean" && reqA.noiseSuppression !== curC.noiseSuppression) ||
+                                    (typeof reqA.autoGainControl === "boolean" && reqA.autoGainControl !== curC.autoGainControl)
+                                ));
+                                if (!constraintChanged) {
+                                    return markLocalMicStream(liveWebKitRawMicStream);
+                                }
+                                // Clean release before fresh CoreAudio acquire so iOS NEVER delivers 0.0000 silence
+                                existingTracks.forEach((t) => { try { t.stop(); } catch (_) {} });
+                                liveWebKitRawMicStream = null;
+                                lastWebKitMicStopAt = Date.now();
+                            } else {
+                                liveWebKitRawMicStream = null;
                             }
-                        } catch (_) {}
-                        liveWebKitRawMicStream = null;
+                        } catch (_) {
+                            liveWebKitRawMicStream = null;
+                        }
                     }
 
                     if (wantsAudio) {
@@ -5923,12 +5951,17 @@ enum DesktopIdentityScripts {
                         const gotStream = registerLiveWebKitRawMic(markLocalMicStream(await origGetUserMedia(baseConstraints)));
                         try {
                             const reqA = (baseConstraints && typeof baseConstraints.audio === "object") ? baseConstraints.audio : {};
-                            gotStream.__landerAudioConstraints = {
+                            const fullFlags = {
                                 echoCancellation: typeof reqA.echoCancellation === "boolean" ? reqA.echoCancellation : true,
                                 noiseSuppression: typeof reqA.noiseSuppression === "boolean" ? reqA.noiseSuppression : true,
                                 autoGainControl: typeof reqA.autoGainControl === "boolean" ? reqA.autoGainControl : true
                             };
-                            window.__landerLastWebKitAudioConstraints = Object.assign({}, gotStream.__landerAudioConstraints);
+                            gotStream.__landerAudioConstraints = Object.assign({}, fullFlags);
+                            const gTracks = typeof gotStream.getAudioTracks === "function" ? gotStream.getAudioTracks() : [];
+                            for (const gt of gTracks) {
+                                if (gt) gt.__landerAudioConstraints = Object.assign({}, fullFlags);
+                            }
+                            window.__landerLastWebKitAudioConstraints = Object.assign({}, fullFlags);
                         } catch (_) {}
                         return gotStream;
                     } catch (err1) {
@@ -6139,17 +6172,27 @@ enum DesktopIdentityScripts {
                         if (!partial || typeof partial !== "object" || nativeMicRunning || !liveWebKitRawMicStream) return;
                         const tr = liveWebKitRawMicStream.getAudioTracks && liveWebKitRawMicStream.getAudioTracks()[0];
                         if (!tr || tr.readyState !== "live" || typeof tr.applyConstraints !== "function") return;
-                        const safeC = {};
-                        if (typeof partial.echoCancellation === "boolean") safeC.echoCancellation = partial.echoCancellation;
-                        if (typeof partial.noiseSuppression === "boolean") safeC.noiseSuppression = partial.noiseSuppression;
-                        if (typeof partial.autoGainControl === "boolean") safeC.autoGainControl = partial.autoGainControl;
-                        if (Object.keys(safeC).length > 0) {
-                            window.__landerLastWebKitAudioConstraints = Object.assign(
-                                {},
+                        const hasAny = (
+                            typeof partial.echoCancellation === "boolean" ||
+                            typeof partial.noiseSuppression === "boolean" ||
+                            typeof partial.autoGainControl === "boolean"
+                        );
+                        if (hasAny) {
+                            const prev = Object.assign(
+                                { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
                                 window.__landerLastWebKitAudioConstraints || {},
-                                safeC
+                                liveWebKitRawMicStream.__landerAudioConstraints || {},
+                                tr.__landerAudioConstraints || {}
                             );
-                            Promise.resolve(tr.applyConstraints(safeC)).catch(() => {});
+                            const fullC = {
+                                echoCancellation: typeof partial.echoCancellation === "boolean" ? partial.echoCancellation : prev.echoCancellation,
+                                noiseSuppression: typeof partial.noiseSuppression === "boolean" ? partial.noiseSuppression : prev.noiseSuppression,
+                                autoGainControl: typeof partial.autoGainControl === "boolean" ? partial.autoGainControl : prev.autoGainControl
+                            };
+                            liveWebKitRawMicStream.__landerAudioConstraints = Object.assign({}, fullC);
+                            tr.__landerAudioConstraints = Object.assign({}, fullC);
+                            window.__landerLastWebKitAudioConstraints = Object.assign({}, fullC);
+                            Promise.resolve(tr.applyConstraints(fullC)).catch(() => {});
                         }
                     } catch (_) {}
                 };

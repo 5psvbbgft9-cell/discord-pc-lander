@@ -2182,8 +2182,42 @@ _applyX10ToFastBus:function(){
     this._syncSelfMonitor();
   }catch(_){}
 },
+_cancelDisengage:function(){
+  if(this._disengageTimer){clearTimeout(this._disengageTimer);this._disengageTimer=null;}
+},
+_scheduleDisengageToCleanRaw:function(){
+  var self=this;
+  if(!this._dspEngaged||this._upgradingDSP)return;
+  if(!this._rawStream||this._rawStream.__landerIsNativeMicStream)return;
+  var rCfg=window.__landerAudioRouteConfig||{};
+  var wantNativeBT=Boolean(rCfg.bluetoothConnected===true&&rCfg.inputRoute!=='bluetoothHFP'&&rCfg.outputRoute!=='speaker'&&rCfg.outputRoute!=='receiver');
+  if(wantNativeBT)return;
+  this._cancelDisengage();
+  this._disengageTimer=setTimeout(function(){
+    self._disengageTimer=null;
+    try{
+      if(!self._dspEngaged||self._upgradingDSP||self._needsAnyProcessing())return;
+      var raw=self._rawStream;
+      if(!raw||raw.__landerIsNativeMicStream)return;
+      var rt=raw.getAudioTracks&&raw.getAudioTracks().find(function(t){return t&&t.readyState==='live';});
+      if(!rt)return;
+      var keepMuted=Boolean(window.__yexSelfMuted||window.__landerDiscordSelfMuted||window.__landerHookAllMuted||(P&&P.micMutedManual));
+      try{rt.enabled=!keepMuted;}catch(_){}
+      self._dspEngaged=false;
+      self._isFastBus=false;
+      window.__landerHookDspEngaged=false;
+      self.processedStream=raw;
+      self._outTrack=rt;
+      if(typeof window.__landerFinalizeAudioStream==='function'){try{window.__landerFinalizeAudioStream(raw,true);}catch(_){}}
+      self._swapActiveSendersTrack(rt);
+      try{if(self._persistentMicSrc)self._persistentMicSrc.disconnect();}catch(_){}
+      try{if(self.engineCtx&&self.engineCtx.state==='running')self.engineCtx.suspend().catch(function(){});}catch(_){}
+    }catch(_){}
+  },420);
+},
 _engageFastBusFromRaw:function(){
   var self=this;
+  this._cancelDisengage();
   if(this._upgradingDSP&&this._upgradePromise)return this._upgradePromise;
   if(!this._rawStream)return Promise.resolve(null);
   var raw=this._rawStream;
@@ -2205,6 +2239,7 @@ _engageFastBusFromRaw:function(){
 },
 _engageDSPFromRaw:function(){
   var self=this;
+  this._cancelDisengage();
   if(this._upgradingDSP&&this._upgradePromise)return this._upgradePromise;
   if(!this._rawStream)return Promise.resolve(null);
   var raw=this._rawStream;
@@ -2688,29 +2723,15 @@ window.__landerOnDiscordSelfMute=function(m){try{window.__landerDiscordSelfMuted
 update:function(){
 try{
 if(!this._dspEngaged){
-  var _widerOn=Boolean(P&&!P._widerBypass&&((Number(P.micWider)||0)>0||P._widerMono));
-  var _panActive=Boolean(_widerOn||(P&&((P._panPresetId&&P._panPresetId!=='off')||(P._panRackJson&&P._panRackJson.indexOf('"on":true')>=0))));
-  var _xCfg0=window.__landerVoiceX10Config||{};
-  var _fastBoost=Boolean(
-    _panActive ||
-    (_xCfg0.enabled && ((Number(_xCfg0.gain)||1)>1.01 || _xCfg0.overdrive)) ||
-    (P && (
-      P.micReverb ||
-      Math.abs(Number(P.gain)||0)>0.25 ||
-      P.loudMax || P.useOverMode || P.useSweetChain || P.useBlazin ||
-      P.micYetiClassic || P.preset1Active ||
-      Math.abs(Number(P.bassGain)||0)>0.2 || Math.abs(Number(P.trebleGain)||0)>0.2 ||
-      Math.abs(Number(P.eqBody)||0)>0.2 || Math.abs(Number(P.eqMud)||0)>0.2 ||
-      Math.abs(Number(P.eqPresence)||0)>0.2 || Math.abs(Number(P.eqBite)||0)>0.2 ||
-      Math.abs(Number(P.eqProSub)||0)>0.2 || Math.abs(Number(P.eqProBody)||0)>0.2 ||
-      Math.abs(Number(P.eqProMid)||0)>0.2 || Math.abs(Number(P.eqProPres)||0)>0.2 ||
-      Math.abs(Number(P.eqProAir)||0)>0.2
-    ))
-  );
   if(this._needsFullDSP()&&this._rawStream){this._engageDSPFromRaw();}
-  else if(_fastBoost&&this._rawStream){this._engageFastBusFromRaw();}
+  else if(this._needsAnyProcessing()&&this._rawStream){this._engageFastBusFromRaw();}
   else if(P&&P.selfMonitor){this._syncSelfMonitor();}
   return;
+}
+if(!this._needsAnyProcessing()){
+  this._scheduleDisengageToCleanRaw();
+}else{
+  this._cancelDisengage();
 }
 var b=window.BienNodes;
 if(!b||!b.n_gain)return;
@@ -3051,6 +3072,7 @@ stopMp3:function(){
   this._stopNativeAudioNodes(null,true);
   if(this._mp3Audio){this._mp3Audio.pause();try{this._mp3Audio.currentTime=0;}catch(_){}}
   if(this._mp3Audio2){this._mp3Audio2.pause();try{this._mp3Audio2.currentTime=0;}catch(_){}}
+  if(this._dspEngaged&&!this._needsAnyProcessing()){this._scheduleDisengageToCleanRaw();}
   this.update();
 },
 loadMp32:function(file){
@@ -3599,23 +3621,21 @@ if(constraints&&constraints.audio){
 var wantDSP=C._needsFullDSP();
 var needProc=wantDSP||C._needsAnyProcessing();
 var rCfg=window.__landerAudioRouteConfig||{};var wantNativeBT=Boolean(rCfg.bluetoothConnected===true&&rCfg.inputRoute!=='bluetoothHFP'&&rCfg.outputRoute!=='speaker'&&rCfg.outputRoute!=='receiver');var curIsNativeBT=Boolean(C._rawStream&&C._rawStream.__landerIsNativeMicStream);
-// v12.35 SAFARI DIRECT PASSTHROUGH REUSE:
-// When no Hook DSP/Boost/MP3/Shakaz is active on non-BT speakerphone, reuse the live hardware track directly
-// (zero AudioContext, zero second-gUM CoreAudio silence, 100% identical to Mobile Safari!).
-if(!C._dspEngaged&&!needProc&&!wantNativeBT&&C._rawStream&&!C._rawStream.__landerIsNativeMicStream&&!C._rawStream.__landerDeadSilence){
+// v12.35.2 TRUE SAFARI DIRECT PASSTHROUGH + CLEAN CONSTRAINT RE-ACQUIRE:
+// If Discord changed EC / NS / AGC (e.g. toggling Auto Gain Control, Echo Cancellation, or Krisp/Standard/None),
+// NEVER return the recycled C._rawStream or call broken partial applyConstraints! Fall through to nativeGUM()
+// which cleanly stops the old track, waits CoreAudio cooldown, and returns a brand-new hardware stream so
+// Discord re-mounts Krisp + Sensibilidad cleanly with ZERO background noise flood and ZERO Error 3002!
+var _reqAudioObj=(constraints&&constraints.audio&&typeof constraints.audio==='object')?constraints.audio:null;
+var _curAudioFlags=(C._rawStream&&C._rawStream.__landerAudioConstraints)||window.__landerLastWebKitAudioConstraints||null;
+var _audioFlagsChanged=Boolean(_reqAudioObj&&_curAudioFlags&&(
+  (typeof _reqAudioObj.echoCancellation==='boolean'&&_reqAudioObj.echoCancellation!==_curAudioFlags.echoCancellation)||
+  (typeof _reqAudioObj.noiseSuppression==='boolean'&&_reqAudioObj.noiseSuppression!==_curAudioFlags.noiseSuppression)||
+  (typeof _reqAudioObj.autoGainControl==='boolean'&&_reqAudioObj.autoGainControl!==_curAudioFlags.autoGainControl)
+));
+if(!C._dspEngaged&&!needProc&&!wantNativeBT&&!_audioFlagsChanged&&C._rawStream&&!C._rawStream.__landerIsNativeMicStream&&!C._rawStream.__landerDeadSilence){
   var directLive=Boolean(C._rawStream.active&&C._rawStream.getAudioTracks&&C._rawStream.getAudioTracks().some(function(t){return t&&t.readyState==='live'&&!t.muted;}));
   if(directLive){
-    try{
-      if(constraints&&constraints.audio&&typeof constraints.audio==='object'){
-        var dfwd={};
-        if(typeof constraints.audio.echoCancellation==='boolean')dfwd.echoCancellation=constraints.audio.echoCancellation;
-        if(typeof constraints.audio.noiseSuppression==='boolean')dfwd.noiseSuppression=constraints.audio.noiseSuppression;
-        if(typeof constraints.audio.autoGainControl==='boolean')dfwd.autoGainControl=constraints.audio.autoGainControl;
-        if(Object.keys(dfwd).length>0&&typeof window.__landerHotSwapWebKitConstraints==='function'){
-          window.__landerHotSwapWebKitConstraints(dfwd);
-        }
-      }
-    }catch(_){}
     return Promise.resolve(C._rawStream);
   }
 }
@@ -3629,23 +3649,13 @@ if(C._dspEngaged&&wantNativeBT===curIsNativeBT&&!(C._rawStream&&C._rawStream.__l
       P.micMuted=false;C._lastMuteState=false;
       try{C.processedStream.getAudioTracks().forEach(function(t){t.enabled=true;});}catch(_){}
     }
-    try{
-      if(constraints&&constraints.audio&&typeof constraints.audio==='object'&&C._rawStream&&!C._rawStream.__landerIsNativeMicStream){
-        var fwdC={};
-        if(typeof constraints.audio.echoCancellation==='boolean')fwdC.echoCancellation=constraints.audio.echoCancellation;
-        if(typeof constraints.audio.noiseSuppression==='boolean')fwdC.noiseSuppression=constraints.audio.noiseSuppression;
-        if(typeof constraints.audio.autoGainControl==='boolean')fwdC.autoGainControl=constraints.audio.autoGainControl;
-        if(Object.keys(fwdC).length>0){
-          if(typeof window.__landerHotSwapWebKitConstraints==='function'){
-            window.__landerHotSwapWebKitConstraints(fwdC);
-          }
-          var rawTk=C._rawStream.getAudioTracks&&C._rawStream.getAudioTracks()[0];
-          if(rawTk&&typeof rawTk.applyConstraints==='function'){
-            rawTk.applyConstraints(fwdC).catch(function(){});
-          }
+    if(_audioFlagsChanged&&C._rawStream&&!C._rawStream.__landerIsNativeMicStream){
+      nativeGUM(constraints).then(function(freshRaw){
+        if(freshRaw&&window.__landerHookBridge&&typeof window.__landerHookBridge.switchMicStream==='function'){
+          window.__landerHookBridge.switchMicStream(freshRaw);
         }
-      }
-    }catch(_){}
+      }).catch(function(){});
+    }
     if(C.engineCtx.state!=='running')C.engineCtx.resume().catch(function(){});
     try{C.update();}catch(_){}
     if(wantDSP&&C._isFastBus&&typeof C._upgradeFromFastBus==='function'){
@@ -4138,6 +4148,8 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
             var xBoostOn=Boolean(cfg.nativeUdpEnabled===true||window.__landerNativeVoiceEnabled===true||(cfg.enabled&&(Number(cfg.gain||1.0)>1.02||cfg.overdrive)));
             if(xBoostOn&&!C._dspEngaged&&C._rawStream){
               C._engageFastBusFromRaw();
+            }else if(C._dspEngaged&&!C._needsAnyProcessing()){
+              C._scheduleDisengageToCleanRaw();
             }else if(C._isFastBus){
               C._applyX10ToFastBus();
             }else if(typeof C.update==="function"){
@@ -4446,6 +4458,10 @@ window.YEX_FORCE_STEREO=function(){C.applyIOSFix();return C.diagnostics();};
       playMp3:function(){
         try{
           if(typeof C==="object"&&C&&typeof C.playMp3==="function"){
+            if(!C._dspEngaged&&C._rawStream&&typeof C._engageFastBusFromRaw==="function"){
+              C._engageFastBusFromRaw().then(function(){try{C.playMp3();}catch(_){}});
+              return true;
+            }
             if(C.engineCtx&&C.engineCtx.state!=="running")C.engineCtx.resume().catch(function(){});
             C.playMp3();
             return true;
