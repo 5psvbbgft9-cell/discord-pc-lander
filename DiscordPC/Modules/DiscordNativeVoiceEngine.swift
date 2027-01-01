@@ -65,11 +65,13 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         let pcm: Data // exactly 1920 Float32s (7680 bytes = 20 ms stereo @ 48 kHz)
         let gain: Float
         let bitrateBps: Int32
+        let alreadyProcessedBySwiftMic: Bool
     }
     private var txFrameQueue: [TxQueuedFrame] = []
     private var txPrimed: Bool = false
     private var txEmptyStreak: Int = 0
     private var txAuthSourceActiveAt: CFAbsoluteTime = 0
+    private var txDirectSwiftActiveAt: CFAbsoluteTime = 0
     private var txPacerTimer: DispatchSourceTimer?
     private var lastSpeakingState: Bool = false
     private var lastSpeakingSentAt: CFAbsoluteTime = 0
@@ -1188,8 +1190,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             txDspScratch = [Float](repeating: 0.0, count: floatCount)
         }
 
-        // Fast-path HARD 0 dB manual sensitivity cutoff: ALWAYS 100% silent (0 packets, 0 hang) for Mic AND MP3!
-        if !vad.vadAuto && vad.vadThresholdDb >= -0.5 {
+        // Fast-path HARD 0 dB manual sensitivity cutoff: ALWAYS 100% silent (0 packets, 0 hang) for Mic (MP3 bypasses)!
+        if !vad.vadAuto && !vad.mp3Playing && vad.vadThresholdDb >= -0.5 {
             if lastSpeakingState {
                 emitSilenceTailAndStopSpeakingLocked(conn: conn)
             }
@@ -1271,8 +1273,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             return
         }
 
-        // Gentle optional AGC ONLY when autoGainControl is ON AND Shakaz boost is unity (<= 1.05x)
-        if vad.autoGainControl && baseG <= 1.05 && isActiveSpeech && postRmsLinear > 0.008 && postRmsLinear < 0.85 {
+        // Gentle optional AGC ONLY when autoGainControl is ON, Shakaz boost is unity, AND not already leveled by Swift CoreAudio!
+        if !item.alreadyProcessedBySwiftMic && vad.autoGainControl && baseG <= 1.05 && isActiveSpeech && postRmsLinear > 0.008 && postRmsLinear < 0.85 {
             let desired = max(0.80 as Float, min(1.50 as Float, 0.158 / max(0.015 as Float, postRmsLinear)))
             let agcCoeff: Float = desired < txAgcGain ? 0.16 : 0.04
             txAgcGain += agcCoeff * (desired - txAgcGain)
@@ -1356,13 +1358,21 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         for i in 0..<maxSlices {
             let start = i * frameBytes
             let end = start + frameBytes
-            slices.append(TxQueuedFrame(pcm: raw.subdata(in: start..<end), gain: txGain, bitrateBps: bitrateBps))
+            slices.append(TxQueuedFrame(
+                pcm: raw.subdata(in: start..<end),
+                gain: txGain,
+                bitrateBps: bitrateBps,
+                alreadyProcessedBySwiftMic: false
+            ))
         }
         let isAuthoritative = (source == "v129_tx")
 
         txQueue.async { [weak self] in
             guard let self, self.isTransportReady else { return }
             let now = CFAbsoluteTimeGetCurrent()
+            if !isAuthoritative && (now - self.txDirectSwiftActiveAt) < 0.6 {
+                return
+            }
             if isAuthoritative {
                 self.txAuthSourceActiveAt = now
             } else if (now - self.txAuthSourceActiveAt) < 2.5 {
@@ -1390,6 +1400,68 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
 
         // Reply immediately with latest Rust-measured peak so JS never stalls or drops frames on IPC!
         completion?(latestTxPeakDb)
+    }
+
+    /// v12.37 TIKTOK-GRADE DIRECT SWIFT COREAUDIO -> LIBOPUS FAST-PATH:
+    /// Feeds 20 ms 48 kHz Float32 mono mic frames directly from DiscordVoiceModule (AVAudioEngine + Apple AUSoundIsolation/vDSP)
+    /// into DiscordNativeVoiceEngine's UDP/DAVE E2EE pacer with ZERO WKWebView IPC, ZERO Base64, and ZERO background throttling!
+    func enqueueNativeDirectMicPCM(monoSamples: [Float], sampleRate: Double, dspApplied: Bool) {
+        guard isTransportReady, !monoSamples.isEmpty else { return }
+        let outFrames = 960 // exact 20.0 ms @ 48 kHz stereo = 1920 interleaved Float32
+        var stereo = [Float](repeating: 0.0, count: outFrames * 2)
+        let inCount = monoSamples.count
+        if inCount == outFrames && abs(sampleRate - 48_000.0) < 120.0 {
+            for i in 0..<outFrames {
+                let s = monoSamples[i]
+                stereo[i &<< 1] = s
+                stereo[(i &<< 1) &+ 1] = s
+            }
+        } else {
+            let ratio = Double(max(1, inCount - 1)) / Double(max(1, outFrames - 1))
+            for i in 0..<outFrames {
+                let pos = Double(i) * ratio
+                let idx = min(inCount - 1, max(0, Int(pos)))
+                let nextIdx = min(inCount - 1, idx + 1)
+                let frac = Float(pos - Double(idx))
+                let s = monoSamples[idx] + (monoSamples[nextIdx] - monoSamples[idx]) * frac
+                stereo[i &<< 1] = s
+                stereo[(i &<< 1) &+ 1] = s
+            }
+        }
+        let pcmData = stereo.withUnsafeBufferPointer { buf -> Data in
+            guard let base = buf.baseAddress else { return Data() }
+            return Data(bytes: base, count: buf.count * MemoryLayout<Float>.size)
+        }
+        let frame = TxQueuedFrame(
+            pcm: pcmData,
+            gain: 1.0,
+            bitrateBps: 128_000,
+            alreadyProcessedBySwiftMic: dspApplied
+        )
+        txQueue.async { [weak self] in
+            guard let self, self.isTransportReady else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            // If Hook/MP3 (v129_tx) is actively driving TX within last 250 ms, defer smoothly to Hook bus.
+            if (now - self.txAuthSourceActiveAt) < 0.25 {
+                return
+            }
+            self.txDirectSwiftActiveAt = now
+            let audioState = self.readAudioState()
+            if audioState.selfMute {
+                self.txFrameQueue.removeAll(keepingCapacity: true)
+                self.txPrimed = false
+                self.txEmptyStreak = 0
+                if let conn = self.currentUDPConn() {
+                    self.emitSilenceTailAndStopSpeakingLocked(conn: conn)
+                }
+                return
+            }
+            self.txFrameQueue.append(frame)
+            if self.txFrameQueue.count > 14 {
+                let dropN = self.txFrameQueue.count - 6
+                self.txFrameQueue.removeFirst(dropN)
+            }
+        }
     }
 
     // MARK: - CoreAudio RX Output (Unified Single-Engine Hosting + Standalone Auto-Rebuild)

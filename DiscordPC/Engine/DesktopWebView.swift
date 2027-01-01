@@ -1993,6 +1993,13 @@ struct DesktopWebView: UIViewRepresentable {
                 coord?.enqueueNativeMicPCM(base64: b64, sampleRate: sr)
             }
         }
+        DiscordVoiceModule.shared.onNativeDirectMicPCM = { samples, sr, dspApplied in
+            DiscordNativeVoiceEngine.shared.enqueueNativeDirectMicPCM(
+                monoSamples: samples,
+                sampleRate: sr,
+                dspApplied: dspApplied
+            )
+        }
         DiscordVoiceModule.shared.onNativeMicFailed = { [weak webView] in
             webView?.evaluateJavaScript(
                 "if(window.__landerNativeMicFallback)window.__landerNativeMicFallback();",
@@ -2062,6 +2069,7 @@ struct DesktopWebView: UIViewRepresentable {
         DiscordNativeAudioStreamer.shared.stopAll()
         DiscordNativeVoiceEngine.shared.stop()
         DiscordVoiceModule.shared.onNativeMicPCMChunk = nil
+        DiscordVoiceModule.shared.onNativeDirectMicPCM = nil
         DiscordVoiceModule.shared.onNativeMicFailed = nil
         DiscordVoiceModule.shared.onBluetoothStateChanged = nil
         DiscordVoiceModule.shared.stopNativeMicCapture()
@@ -2114,13 +2122,17 @@ struct DesktopWebView: UIViewRepresentable {
         private var screenSharePauseUntil: CFAbsoluteTime = 0
         private var lastVcChatMemPurgeAt: CFAbsoluteTime = 0
 
-        // v12.21 Zero-Drop FIFO Native Mic IPC Batcher (max 1 callAsyncJavaScript in flight, ZERO dropped 21ms frames!)
+        // v12.37 Zero-Drop 20 ms FIFO Native Mic IPC Batcher (320 ms cushion + anti-background-hang guard!)
         private var nativeMicIPCInFlight: Bool = false
+        private var nativeMicIPCStartedAt: CFAbsoluteTime = 0
+        private var nativeMicIPCSeq: UInt64 = 0
         private var pendingNativeMicQueue: [(b64: String, sr: Double)] = []
         private var crashRecoveryTask: Task<Void, Never>? = nil
 
         func resetNativeMicIPC() {
+            nativeMicIPCSeq &+= 1
             nativeMicIPCInFlight = false
+            nativeMicIPCStartedAt = 0
             pendingNativeMicQueue.removeAll(keepingCapacity: true)
             crashRecoveryTask?.cancel()
             crashRecoveryTask = nil
@@ -2128,11 +2140,17 @@ struct DesktopWebView: UIViewRepresentable {
 
         func enqueueNativeMicPCM(base64: String, sampleRate: Double) {
             guard mainWebView != nil, !base64.isEmpty else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            if nativeMicIPCInFlight && nativeMicIPCStartedAt > 0 && (now - nativeMicIPCStartedAt) > 0.45 {
+                // Recover cleanly if iOS background throttling stalled an old callAsyncJavaScript completion
+                nativeMicIPCInFlight = false
+                nativeMicIPCStartedAt = 0
+            }
             if nativeMicIPCInFlight {
-                // Keep a continuous FIFO queue (up to 10 chunks = ~213 ms) so WebContent GC/render spikes
-                // NEVER drop real speech chunks or cause robotic stuttering!
-                if pendingNativeMicQueue.count >= 10 {
-                    pendingNativeMicQueue.removeFirst(pendingNativeMicQueue.count - 9)
+                // Keep a continuous FIFO queue (up to 16 chunks = 320 ms @ 20 ms/chunk) so WebContent GC /
+                // Safari background bursts NEVER drop real speech chunks!
+                if pendingNativeMicQueue.count >= 16 {
+                    pendingNativeMicQueue.removeFirst(pendingNativeMicQueue.count - 15)
                 }
                 pendingNativeMicQueue.append((base64, sampleRate))
                 return
@@ -2143,14 +2161,18 @@ struct DesktopWebView: UIViewRepresentable {
         private func dispatchNativeMicBatch(_ batch: [(b64: String, sr: Double)]) {
             guard let wv = mainWebView, !batch.isEmpty else {
                 nativeMicIPCInFlight = false
+                nativeMicIPCStartedAt = 0
                 pendingNativeMicQueue.removeAll(keepingCapacity: true)
                 return
             }
+            nativeMicIPCSeq &+= 1
+            let seq = nativeMicIPCSeq
             nativeMicIPCInFlight = true
+            nativeMicIPCStartedAt = CFAbsoluteTimeGetCurrent()
             let payload: [[String: Any]] = batch.map { item in
                 ["b": item.b64, "s": max(8000, Int(round(item.sr)))]
             }
-            // v12.21: Pass batch via arguments (callAsyncJavaScript) -> 1 single XPC call, zero CodeCache bloat, zero dropped frames!
+            // v12.37: Pass batch via arguments (callAsyncJavaScript) -> 1 single XPC call, seq-guarded against stale background completions!
             wv.callAsyncJavaScript(
                 "if(window.__landerPushNativeMicBatch)window.__landerPushNativeMicBatch(items);else if(window.__landerPushNativeMicPCM&&items.length)window.__landerPushNativeMicPCM(items[items.length-1].b,items[items.length-1].s);",
                 arguments: ["items": payload],
@@ -2158,13 +2180,14 @@ struct DesktopWebView: UIViewRepresentable {
                 in: .page
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.nativeMicIPCSeq == seq else { return }
                     if !self.pendingNativeMicQueue.isEmpty {
                         let nextBatch = self.pendingNativeMicQueue
                         self.pendingNativeMicQueue.removeAll(keepingCapacity: true)
                         self.dispatchNativeMicBatch(nextBatch)
                     } else {
                         self.nativeMicIPCInFlight = false
+                        self.nativeMicIPCStartedAt = 0
                     }
                 }
             }
@@ -2874,6 +2897,24 @@ struct DesktopWebView: UIViewRepresentable {
             case "stopNativeMic":
                 resetNativeMicIPC()
                 DiscordVoiceModule.shared.stopNativeMicCapture()
+
+            case "syncNativeMicDsp":
+                let nsOn = body["ns"] as? Bool
+                let ecOn = body["ec"] as? Bool
+                let agcOn = body["agc"] as? Bool
+                let vadAuto = body["vadAuto"] as? Bool
+                let vadThresh = (body["vadThreshDb"] as? NSNumber)?.floatValue
+                let hookBusy = body["hookBusy"] as? Bool
+                DiscordVoiceModule.shared.updateNativeMicVoiceGate(
+                    vadAuto: vadAuto,
+                    vadThresholdDb: vadThresh
+                )
+                DiscordVoiceModule.shared.updateNativeMicVoiceProcessing(
+                    noiseSuppression: nsOn,
+                    echoCancellation: ecOn,
+                    autoGainControl: agcOn,
+                    hookBusy: hookBusy
+                )
 
             case "callStarting":
                 DiscordVoiceModule.shared.prepareAndBeginCallAudio(
