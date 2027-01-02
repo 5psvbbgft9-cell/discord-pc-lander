@@ -466,15 +466,15 @@ struct StealthHookWebView: UIViewRepresentable {
                     const st = document.createElement("style");
                     st.id = "lander-real-meter-css";
                     st.textContent = `
+                        /* v12.39 Native Hook Theme-Matched Unlimited Meter (inherits exact --ym-* theme vars from #yex-root!) */
                         #lander-real-meter {
-                            margin: 5px 8px 6px 8px;
-                            padding: 8px 10px 7px 10px;
-                            border-radius: 12px;
-                            background: linear-gradient(180deg, rgba(16, 20, 29, 0.96), rgba(9, 12, 18, 0.96));
-                            border: 1px solid rgba(255, 255, 255, 0.11);
-                            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
-                            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-                            color: #eef2ff;
+                            margin: 4px 8px 6px 8px;
+                            padding: 7px 10px 6px 10px;
+                            border-radius: 10px;
+                            background: rgba(var(--ym-card-rgb, 255, 255, 255), var(--ym-card-op, 0.06));
+                            border: 1px solid rgba(var(--ym-bdr-rgb, 255, 255, 255), 0.12);
+                            font-family: inherit;
+                            color: var(--ym-txt, #f1f5f9);
                             box-sizing: border-box;
                             flex-shrink: 0;
                             user-select: none;
@@ -494,33 +494,27 @@ struct StealthHookWebView: UIViewRepresentable {
                         #lander-real-meter .lrm-pill {
                             display: inline-flex;
                             align-items: center;
-                            gap: 6px;
-                            padding: 3px 8px;
+                            gap: 5px;
+                            padding: 2px 7px;
                             border-radius: 999px;
-                            font-size: 9.5px;
+                            font-size: 9px;
                             font-weight: 800;
-                            letter-spacing: 0.45px;
+                            letter-spacing: 0.35px;
                             text-transform: uppercase;
-                            background: rgba(56, 189, 248, 0.16);
-                            border: 1px solid rgba(56, 189, 248, 0.50);
-                            color: #7dd3fc;
+                            background: rgba(var(--ym-card-rgb, 255, 255, 255), 0.10);
+                            border: 1px solid rgba(var(--ym-bdr-rgb, 255, 255, 255), 0.16);
+                            color: var(--ym-txt, #f1f5f9);
                             white-space: nowrap;
-                            cursor: pointer;
-                            -webkit-tap-highlight-color: transparent;
-                        }
-                        #lander-real-meter .lrm-pill.safari {
-                            background: rgba(56, 189, 248, 0.16);
-                            border-color: rgba(56, 189, 248, 0.52);
-                            color: #7dd3fc;
+                            cursor: default;
                         }
                         #lander-real-meter .lrm-pill.live {
-                            background: rgba(34, 197, 94, 0.18);
-                            border-color: rgba(34, 197, 94, 0.58);
+                            background: rgba(34, 197, 94, 0.16);
+                            border-color: rgba(34, 197, 94, 0.45);
                             color: #86efac;
                         }
                         #lander-real-meter .lrm-pill.wait {
-                            background: rgba(245, 158, 11, 0.18);
-                            border-color: rgba(245, 158, 11, 0.55);
+                            background: rgba(245, 158, 11, 0.14);
+                            border-color: rgba(245, 158, 11, 0.40);
                             color: #fde68a;
                         }
                         #lander-real-meter .lrm-dot {
@@ -528,7 +522,7 @@ struct StealthHookWebView: UIViewRepresentable {
                             height: 6px;
                             border-radius: 50%;
                             background: currentColor;
-                            box-shadow: 0 0 8px currentColor;
+                            box-shadow: 0 0 6px currentColor;
                         }
                         #lander-real-meter .lrm-chips {
                             display: flex;
@@ -536,19 +530,20 @@ struct StealthHookWebView: UIViewRepresentable {
                             gap: 4px;
                         }
                         #lander-real-meter .lrm-chip {
-                            padding: 2px 6px;
+                            padding: 2px 5px;
                             border-radius: 6px;
                             font-size: 8.5px;
-                            font-weight: 800;
+                            font-weight: 700;
                             font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-                            background: rgba(255, 255, 255, 0.06);
-                            border: 1px solid rgba(255, 255, 255, 0.10);
-                            color: rgba(226, 232, 240, 0.72);
+                            background: rgba(0, 0, 0, 0.24);
+                            border: 1px solid rgba(var(--ym-bdr-rgb, 255, 255, 255), 0.10);
+                            color: var(--ym-txt, #e2e8f0);
+                            opacity: 0.78;
                         }
                         #lander-real-meter .lrm-chip.ok {
-                            background: rgba(56, 189, 248, 0.16);
-                            border-color: rgba(56, 189, 248, 0.45);
-                            color: #7dd3fc;
+                            opacity: 1;
+                            border-color: rgba(34, 197, 94, 0.42);
+                            color: #86efac;
                         }
                         #lander-real-meter .lrm-rst {
                             cursor: pointer;
@@ -557,9 +552,9 @@ struct StealthHookWebView: UIViewRepresentable {
                             font-size: 8.5px;
                             font-weight: 800;
                             font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-                            background: rgba(255, 255, 255, 0.08);
-                            border: 1px solid rgba(255, 255, 255, 0.14);
-                            color: #e2e8f0;
+                            background: rgba(var(--ym-card-rgb, 255, 255, 255), 0.10);
+                            border: 1px solid rgba(var(--ym-bdr-rgb, 255, 255, 255), 0.16);
+                            color: var(--ym-txt, #f1f5f9);
                         }
                         #lander-real-meter .lrm-nums {
                             display: flex;
@@ -570,20 +565,20 @@ struct StealthHookWebView: UIViewRepresentable {
                             font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
                         }
                         #lander-real-meter .lrm-tx {
-                            font-size: 16px;
-                            font-weight: 900;
-                            letter-spacing: -0.3px;
-                            color: #f8fafc;
+                            font-size: 14.5px;
+                            font-weight: 800;
+                            letter-spacing: -0.2px;
+                            color: var(--ym-txt, #f8fafc);
                             font-variant-numeric: tabular-nums;
                         }
                         #lander-real-meter .lrm-tx.over {
-                            color: #38bdf8;
-                            text-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
+                            color: var(--ym-acc, #38bdf8);
                         }
                         #lander-real-meter .lrm-sub {
                             font-size: 9px;
-                            font-weight: 700;
-                            color: rgba(148, 163, 184, 0.92);
+                            font-weight: 600;
+                            color: var(--ym-txt, #cbd5e1);
+                            opacity: 0.75;
                             font-variant-numeric: tabular-nums;
                             text-align: right;
                             overflow: hidden;
@@ -593,34 +588,33 @@ struct StealthHookWebView: UIViewRepresentable {
                         }
                         #lander-real-meter .lrm-track {
                             position: relative;
-                            height: 11px;
+                            height: 8px;
                             border-radius: 999px;
-                            background: rgba(255, 255, 255, 0.07);
-                            border: 1px solid rgba(255, 255, 255, 0.09);
+                            background: rgba(0, 0, 0, 0.28);
+                            border: 1px solid rgba(var(--ym-bdr-rgb, 255, 255, 255), 0.10);
                             overflow: hidden;
                         }
                         #lander-real-meter .lrm-fill-lo {
                             position: absolute;
                             top: 0; left: 0; bottom: 0;
                             width: 0%;
-                            background: linear-gradient(90deg, #16a34a 0%, #22c55e 72%, #eab308 100%);
+                            background: linear-gradient(90deg, #22c55e 0%, #eab308 100%);
                             transition: width 70ms linear;
                         }
                         #lander-real-meter .lrm-fill-hi {
                             position: absolute;
                             top: 0; left: 66.67%; bottom: 0;
                             width: 0%;
-                            background: linear-gradient(90deg, #f59e0b 0%, #38bdf8 55%, #c084fc 100%);
-                            box-shadow: 0 0 12px rgba(56, 189, 248, 0.55);
+                            background: linear-gradient(90deg, #f59e0b 0%, var(--ym-acc, #ff4f8b) 100%);
                             transition: width 70ms linear;
                         }
                         #lander-real-meter .lrm-zero {
                             position: absolute;
                             top: 0; bottom: 0;
                             left: 66.67%;
-                            width: 2px;
-                            background: #ffffff;
-                            box-shadow: 0 0 6px rgba(255, 255, 255, 0.9);
+                            width: 1.5px;
+                            background: var(--ym-txt, #ffffff);
+                            opacity: 0.85;
                             z-index: 3;
                         }
                         #lander-real-meter .lrm-pk {
@@ -628,7 +622,7 @@ struct StealthHookWebView: UIViewRepresentable {
                             top: 0; bottom: 0;
                             left: 0%;
                             width: 2px;
-                            background: #38bdf8;
+                            background: var(--ym-acc, #ffffff);
                             z-index: 4;
                             opacity: 0;
                             transition: left 80ms linear;
@@ -636,18 +630,20 @@ struct StealthHookWebView: UIViewRepresentable {
                         #lander-real-meter .lrm-scale {
                             display: flex;
                             justify-content: space-between;
-                            margin-top: 4px;
-                            font-size: 8.5px;
+                            margin-top: 3px;
+                            font-size: 8px;
                             font-weight: 700;
                             font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-                            color: rgba(148, 163, 184, 0.78);
+                            color: var(--ym-txt, #94a3b8);
+                            opacity: 0.65;
                         }
                         #lander-real-meter .lrm-scale .z {
-                            color: #ffffff;
+                            opacity: 1;
                             font-weight: 900;
                         }
                         #lander-real-meter .lrm-scale .ov {
-                            color: #38bdf8;
+                            color: var(--ym-acc, #ff6b9d);
+                            opacity: 0.95;
                         }
                         .lander-legacy-hidden {
                             display: none !important;
@@ -987,16 +983,16 @@ struct StealthHookWebView: UIViewRepresentable {
                     box.id = "lander-real-meter";
                     box.innerHTML = `
                         <div class="lrm-top">
-                            <button type="button" class="lrm-pill safari" id="lrm-pill"><span class="lrm-dot"></span><span id="lrm-status">SAFARI REAL · 0 dB ⇄</span></button>
+                            <span class="lrm-pill" id="lrm-pill"><span class="lrm-dot"></span><span id="lrm-status">SIN LÍMITE · LISTO</span></span>
                             <div class="lrm-chips">
-                                <span class="lrm-chip ok" id="lrm-rate">WEBRTC</span>
+                                <span class="lrm-chip ok" id="lrm-rate">510k</span>
                                 <span class="lrm-chip" id="lrm-dave">DAVE</span>
                                 <button type="button" class="lrm-rst" id="lrm-rst">RST</button>
                             </div>
                         </div>
                         <div class="lrm-nums">
                             <span class="lrm-tx" id="lrm-tx">-inf dB</span>
-                            <span class="lrm-sub" id="lrm-sub">Voz limpia · Toca para Shakaz >0 dB</span>
+                            <span class="lrm-sub" id="lrm-sub">Entra a un VC · >0 dB activo</span>
                         </div>
                         <div class="lrm-track">
                             <div class="lrm-fill-lo" id="lrm-lo"></div>
@@ -1021,16 +1017,7 @@ struct StealthHookWebView: UIViewRepresentable {
                         }, { passive: true });
                     }
 
-                    const modePill = document.getElementById("lrm-pill");
-                    if (modePill) {
-                        const stopProp = (e) => { e.stopPropagation(); };
-                        modePill.addEventListener("pointerdown", stopProp);
-                        modePill.addEventListener("touchstart", stopProp, { passive: true });
-                        modePill.addEventListener("click", (e) => {
-                            e.stopPropagation();
-                            postStealthBridge({ action: "toggleShakazUdp" });
-                        });
-                    }
+                    // v12.39: Single unified unlimited mode — no Safari/Shakaz mode switcher!
 
                     const rstBtn = document.getElementById("lrm-rst");
                     if (rstBtn) {
@@ -1167,26 +1154,22 @@ struct StealthHookWebView: UIViewRepresentable {
                         peakHoldAt = now;
                     }
 
-                    pill.className = "lrm-pill " + (isLiveUDP ? "live" : (wantShakaz ? "wait" : "safari"));
+                    pill.className = "lrm-pill " + (isLiveUDP ? "live" : (isConnecting ? "wait" : ""));
                     if (stEl) {
                         if (isLiveUDP) {
-                            stEl.textContent = "SHAKAZ UDP · SIN LÍMITE ⇄";
+                            stEl.textContent = "SIN LÍMITE · >0 dB";
                         } else if (isConnecting) {
-                            stEl.textContent = "CONECTANDO SHAKAZ...";
-                        } else if (wantShakaz) {
-                            stEl.textContent = "SHAKAZ UDP · LISTO ⇄";
-                        } else if (isSwitching) {
-                            stEl.textContent = "VOLVIENDO A SAFARI...";
+                            stEl.textContent = "CONECTANDO VC...";
                         } else {
-                            stEl.textContent = "SAFARI REAL · 0 dB ⇄";
+                            stEl.textContent = "SIN LÍMITE · LISTO";
                         }
                     }
                     if (rateEl) {
-                        rateEl.textContent = wantShakaz ? "510k" : "WEBRTC";
+                        rateEl.textContent = "510k";
                     }
                     if (daveEl) {
-                        daveEl.className = "lrm-chip" + ((isLiveUDP && daveReady) || !wantShakaz ? " ok" : "");
-                        daveEl.textContent = isLiveUDP ? (daveReady ? "DAVE OK" : "DAVE") : (wantShakaz ? "UDP" : "KRISP");
+                        daveEl.className = "lrm-chip" + (isLiveUDP && daveReady ? " ok" : "");
+                        daveEl.textContent = isLiveUDP ? (daveReady ? "DAVE OK" : "DAVE") : "PC";
                     }
 
                     const fmtDb = (v) => (v <= -59.5) ? "-inf dB" : ((v > 0.05 ? "+" : "") + v.toFixed(1) + " dB");
@@ -1198,19 +1181,15 @@ struct StealthHookWebView: UIViewRepresentable {
                     if (subEl) {
                         const diagStr = String(nativeDiag || h.nativeFallback || n.lastError || "").trim();
                         if (isLiveUDP) {
-                            subEl.textContent = "PEAK " + fmtPk(peakHoldDb) + " dB · TX " + txPkts + " / RX " + rxPkts;
+                            subEl.textContent = "PICO " + fmtPk(peakHoldDb) + " dB · TX " + txPkts + " / RX " + rxPkts;
                         } else if (isConnecting) {
-                            subEl.textContent = "Reconectando canal a Shakaz +30 dB...";
-                        } else if (!wantShakaz) {
-                            subEl.textContent = isSwitching
-                                ? "Reconectando canal a Safari WebRTC..."
-                                : ("PEAK " + fmtPk(peakHoldDb) + " dB · Voz Safari (Toca: Shakaz)");
+                            subEl.textContent = "Conectando canal de voz...";
                         } else if (diagStr) {
-                            subEl.textContent = "PK " + fmtPk(peakHoldDb) + " · " + diagStr.slice(0, 28);
+                            subEl.textContent = "PICO " + fmtPk(peakHoldDb) + " · " + diagStr.slice(0, 28);
                         } else if (isInVoice) {
-                            subEl.textContent = "Toca 2 veces o reconecta canal para +30 dB";
+                            subEl.textContent = "PICO " + fmtPk(peakHoldDb) + " dB · En llamada";
                         } else {
-                            subEl.textContent = "Entra a voz para activar +30 dB";
+                            subEl.textContent = "Entra a un VC · >0 dB listo";
                         }
                     }
 

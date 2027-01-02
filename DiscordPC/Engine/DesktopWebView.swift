@@ -3241,8 +3241,8 @@ struct DesktopWebView: UIViewRepresentable {
             }
             controller.loadError = nil
             controller.applyZoom()
-            controller.pushHookVisibilityUpdate()
-            controller.pushHookStreamModeUpdate()
+            let commitBatchJS = DesktopIdentityScripts.setHookUserVisibleJS(visible: false) + "\n" + DesktopIdentityScripts.setHookStreamHiddenJS(hidden: true)
+            webView.evaluateJavaScript(commitBatchJS, completionHandler: nil)
             if controller.isLoading {
                 scheduleRevealFallback()
             }
@@ -3257,21 +3257,52 @@ struct DesktopWebView: UIViewRepresentable {
             }
             controller.loadError = nil
             controller.isLoading = false
-            controller.applyZoom()
-            controller.pushAudioRouteUpdate(switchLiveMic: false)
-            let nativeInputsJSON = DiscordVoiceModule.shared.availableInputDevicesJSON()
-            webView.evaluateJavaScript("try{window.__landerNativeInputs=" + nativeInputsJSON + ";if(window.__landerRefreshNativeInputs)window.__landerRefreshNativeInputs();}catch(_){}", completionHandler: nil)
-            controller.pushVoiceX10Update()
-            controller.pushKrispUpdate()
-            controller.pushRemoteVoiceBoostUpdate()
-            controller.pushHookVisibilityUpdate()
-            controller.pushDesktopTitlebarUpdate()
-            controller.pushHookStreamModeUpdate()
-            controller.pushDiscordThemeUpdate()
+            // v12.39 FAST LAUNCH: Avoid duplicate force-zoom relayout AND batch all 10+ didFinish JS bridges into 1 single XPC call!
+            containerView?.applyLayoutAndZoom(force: false)
+            let prefs = DiscordPreferences.shared
+            DiscordNativeVoiceEngine.shared.setRemoteGainPercent(prefs.remoteVoiceBoostPercent)
+            let bgEnabled = prefs.bgDisplayMode != .off
+            let discordDark = UIColor(red: 30 / 255, green: 31 / 255, blue: 34 / 255, alpha: 1)
+            webView.isOpaque = !bgEnabled
+            webView.backgroundColor = bgEnabled ? .clear : discordDark
+            webView.scrollView.backgroundColor = bgEnabled ? .clear : discordDark
+            containerView?.refreshPillarboxAppearance()
+            containerView?.applyKeyboardStealthState()
 
-            if DiscordPreferences.shared.rpcEnabled {
-                controller.pushRPCUpdate()
+            let nativeInputsJSON = DiscordVoiceModule.shared.availableInputDevicesJSON()
+            let krispEn = prefs.krispEnabled ? "true" : "false"
+            let krispGate = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), prefs.krispNoiseGateDB)
+            let winCtrlVis = prefs.showDesktopTitlebar ? "true" : "false"
+            var batchParts: [String] = [
+                DesktopIdentityScripts.updateAudioRouteJS(
+                    inputRoute: prefs.audioInputRoute.rawValue,
+                    outputRoute: prefs.audioOutputRoute.rawValue,
+                    bluetoothConnected: DiscordVoiceModule.shared.isBluetoothConnected,
+                    switchLiveMic: false
+                ),
+                "try{window.__landerNativeInputs=" + nativeInputsJSON + ";if(window.__landerRefreshNativeInputs)window.__landerRefreshNativeInputs();}catch(_){}",
+                DesktopIdentityScripts.updateVoiceX10JS(configJSON: prefs.voiceX10ConfigJSON()),
+                "if(window.__landerUpdateKrisp){window.__landerUpdateKrisp({enabled:\(krispEn),noiseGateDB:\(krispGate)});}",
+                DesktopIdentityScripts.updateRemoteVoiceBoostJS(percent: prefs.remoteVoiceBoostPercent),
+                DesktopIdentityScripts.setHookUserVisibleJS(visible: false),
+                "if(window.__landerSetShowWinControls){window.__landerSetShowWinControls(\(winCtrlVis));}",
+                DesktopIdentityScripts.setHookStreamHiddenJS(hidden: true),
+                DesktopIdentityScripts.updateDiscordThemeJS(
+                    enabled: bgEnabled,
+                    isBannerMode: prefs.bgDisplayMode == .banner,
+                    bannerHeight: prefs.bgBannerHeight,
+                    panelOpacity: prefs.bgPanelOpacity,
+                    cardOpacity: prefs.bgCardOpacity,
+                    baseHex: prefs.bgBaseHex,
+                    accentHex: prefs.bgAccentHex,
+                    borderHex: prefs.bgBorderHex,
+                    glassBorderOpacity: prefs.bgBorderOpacity
+                )
+            ]
+            if prefs.rpcEnabled {
+                batchParts.append(DiscordRPCModule.shared.buildPresenceUpdateJS(preferences: prefs))
             }
+            webView.evaluateJavaScript(batchParts.joined(separator: "\n"), completionHandler: nil)
 
             if !didRequestNotifications {
                 didRequestNotifications = true

@@ -2287,6 +2287,7 @@ _scheduleDisengageToCleanRaw:function(){
       self._isFastBus=false;
       window.__landerHookDspEngaged=false;
       if(typeof window.__landerSyncNativeMicDsp==='function'){try{window.__landerSyncNativeMicDsp();}catch(_){}}
+      if(typeof window.__landerRefreshNativeTxTap==='function'){try{window.__landerRefreshNativeTxTap();}catch(_){}}
       if(typeof window.__landerSyncWebKitVadGate==='function'){try{window.__landerSyncWebKitVadGate();}catch(_){}}
       self.processedStream=raw;
       self._outTrack=rt;

@@ -203,7 +203,7 @@ struct ControlCenterSheet: View {
                                 Text("Discord PC by lander")
                                     .font(.system(size: 14, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("v12.38.0 Pro")
+                                Text("v12.39.0 Pro")
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 6)
@@ -1085,28 +1085,27 @@ struct ControlCenterSheet: View {
                     }
                     .padding(.vertical, 2)
 
-                    Toggle(isOn: $preferences.shakazNativeUDPEnabled) {
+                    HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text("Motor Shakaz UDP (>0 dB)")
+                                Text("Motor PC Unificado (>0 dB)")
                                     .fontWeight(.semibold)
-                                Text(preferences.shakazNativeUDPEnabled ? "UDP ACTIVO" : "SAFARI REAL")
+                                Text("SIN LÍMITE")
                                     .font(.system(size: 9, weight: .heavy, design: .monospaced))
                                     .foregroundColor(.white)
-                                    .padding(.horizontal, 5)
+                                    .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(
-                                        Capsule().fill(preferences.shakazNativeUDPEnabled ? discordGreen : discordBlurple)
-                                    )
+                                    .background(Capsule().fill(discordGreen))
                             }
-                            Text(preferences.shakazNativeUDPEnabled
-                                ? "Sin límite +30 dB · 510k Stereo (apágalo para hablar normal igual que Safari)"
-                                : "Apagado = WebRTC real igual que Safari (Krisp, Eco y Sensibilidad 100% reales)")
+                            Text("1 solo modo siempre sin límite (+30 dB · 510k · DAVE), conectado 100% a Krisp, Sensibilidad y Volumen de Discord.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
+                        Spacer()
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundColor(discordGreen)
                     }
-                    .tint(discordGreen)
+                    .padding(.vertical, 2)
 
                     Toggle(isOn: $preferences.voiceX10Enabled) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -1674,7 +1673,7 @@ struct ControlCenterSheet: View {
                 } header: {
                     Text("Equicord & Caché (discord_updater)")
                 } footer: {
-                    Text("Discord PC by lander v12.38.0 Pro")
+                    Text("Discord PC by lander v12.39.0 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

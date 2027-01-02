@@ -1690,16 +1690,16 @@ final class DiscordVoiceModule: ObservableObject {
                         param.value = AUValue(idx)
                     }
                 } else if idLower.contains("wet") || idLower.contains("mix") || nameLower.contains("wet") || nameLower.contains("mix") || param.maxValue >= 99.0 {
-                    // v12.37 Studio Vocal Blend (90% wet / 10% warm natural air): eliminates Apple ML
-                    // 100%-wet consonant smearing & musical noise while still removing >93% of fan noise.
-                    let targetWet: AUValue = param.maxValue <= 1.5 ? 0.90 : 90.0
+                    // v12.39 Natural Open Safari-Grade Blend (55% wet / 45% open natural voice):
+                    // Removes room/fan hiss cleanly WITHOUT muffling or burying consonants!
+                    let targetWet: AUValue = param.maxValue <= 1.5 ? 0.55 : 55.0
                     param.value = min(max(targetWet, param.minValue), param.maxValue)
                     setWetDry = true
                 }
             }
         }
         if !setWetDry {
-            AudioUnitSetParameter(unit.audioUnit, 0, kAudioUnitScope_Global, 0, 90.0, 0)
+            AudioUnitSetParameter(unit.audioUnit, 0, kAudioUnitScope_Global, 0, 55.0, 0)
         }
     }
 
@@ -1711,7 +1711,7 @@ final class DiscordVoiceModule: ObservableObject {
                 let idLower = param.identifier.lowercased()
                 let nameLower = param.displayName.lowercased()
                 if param.valueStrings == nil && (idLower.contains("wet") || idLower.contains("mix") || nameLower.contains("wet") || nameLower.contains("mix") || param.maxValue >= 99.0) {
-                    let activeTarget: AUValue = param.maxValue <= 1.5 ? 0.90 : 90.0
+                    let activeTarget: AUValue = param.maxValue <= 1.5 ? 0.55 : 55.0
                     let target: AUValue = bypassed ? 0.0 : activeTarget
                     param.value = min(max(target, param.minValue), param.maxValue)
                     updatedWetDry = true
@@ -1719,7 +1719,7 @@ final class DiscordVoiceModule: ObservableObject {
             }
         }
         if !updatedWetDry {
-            AudioUnitSetParameter(unit.audioUnit, 0, kAudioUnitScope_Global, 0, bypassed ? 0.0 : 90.0, 0)
+            AudioUnitSetParameter(unit.audioUnit, 0, kAudioUnitScope_Global, 0, bypassed ? 0.0 : 55.0, 0)
         }
     }
 
@@ -2088,14 +2088,13 @@ final class DiscordVoiceModule: ObservableObject {
         onTelemetry: @escaping @Sendable (Int, Float) -> Void
     ) {
         node.installTap(onBus: 0, bufferSize: bufferFrames, format: format) { buffer, _ in
-            let directReady = (directTxCallback != nil && DiscordNativeVoiceEngine.shared.isTransportReady)
-            let chunks = processor.processAndAccumulate(buffer: buffer, directEngineReady: directReady)
+            // v12.39 PC-TRUE UNIFIED CHAIN: NEVER bypass Discord Web! Always deliver clean 48 kHz mic PCM
+            // into Discord Web so Krisp / Noise Suppression / Sensitivity / Input Volume / Hook ALL work 100%,
+            // and then Discord's processed output feeds our unclipped Float32 510k + DAVE UDP sender!
+            let chunks = processor.processAndAccumulate(buffer: buffer, directEngineReady: false)
             for item in chunks {
                 let count = counter.incrementAndGet()
-                let handledDirectly = (!item.hookBusy && directReady && !item.floatSamples.isEmpty)
-                if handledDirectly, let dcb = directTxCallback {
-                    dcb(item.floatSamples, item.sampleRate, item.dspApplied)
-                } else if let cb = chunkCallback, !item.base64.isEmpty {
+                if let cb = chunkCallback, !item.base64.isEmpty {
                     cb(item.base64, item.sampleRate)
                 }
                 if telemetryThrottle.shouldEmit() {
@@ -2449,7 +2448,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
 
     // v12.37 TikTok Studio 48 kHz CoreAudio chain: DC-blocker + 2nd-order 70 Hz Butterworth HPF + vDSP STFT fallback
     private var cachedSampleRate: Double = 0.0
-    private var cachedHighPassHz: Float = 70.0
+    private var cachedHighPassHz: Float = 55.0
     private var dcPrevX: Float = 0.0
     private var dcPrevY: Float = 0.0
     private var hpB0: Float = 1.0, hpB1: Float = 0.0, hpB2: Float = 0.0
@@ -2644,22 +2643,9 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
     ) {
         let blockRmsDb: Float = blockRms > 1e-7 ? max(-100.0 as Float, 20.0 * log10f(blockRms)) : -100.0
 
-        // 1. Broadcast Speech-Gated AGC (only adjusts during clear speech; NEVER amplifies room/fan noise!)
-        if gateCfg.agcOn && !gateCfg.hookBusy {
-            if blockRms < agcNoiseFloor {
-                agcNoiseFloor = agcNoiseFloor * 0.92 + blockRms * 0.08
-            } else if blockRms < agcNoiseFloor * 1.9 {
-                agcNoiseFloor = agcNoiseFloor * 0.988 + blockRms * 0.012
-            }
-            agcNoiseFloor = max(0.0005, min(0.06, agcNoiseFloor))
-            if blockRms > max(0.010, agcNoiseFloor * 2.2) {
-                let desired = max(0.55 as Float, min(2.20 as Float, 0.158 / max(0.012 as Float, blockRms)))
-                let coef: Float = desired < agcTargetGain ? 0.12 : 0.022
-                agcTargetGain += coef * (desired - agcTargetGain)
-            }
-        } else {
-            agcTargetGain += 0.15 * (1.0 - agcTargetGain)
-        }
+        // v12.39: Keep Swift mic preamp strictly unity (1.0x) — ZERO artificial AGC pumping or sunken voice!
+        // Discord Web's real AGC + Input Volume slider control level cleanly just like Safari / PC.
+        agcTargetGain = 1.0
 
         // 2. True Physical Manual Sensitivity Gate (100% bypassed when Auto-VAD OR Hook/MP3 is engaged!)
         if !gateCfg.manualActive || gateCfg.hookBusy {
@@ -2745,7 +2731,7 @@ private final class NativeMicTapProcessor: @unchecked Sendable {
         var dcY = dcPrevY
         var x1 = hpX1, x2 = hpX2, y1 = hpY1, y2 = hpY2
         let b0 = hpB0, b1 = hpB1, b2 = hpB2, a1 = hpA1, a2 = hpA2
-        let limiterKnee: Float = otaCfg?.micLimiterKnee.map { Float(min(max($0, 0.70), 0.98)) } ?? 0.91
+        let limiterKnee: Float = otaCfg?.micLimiterKnee.map { Float(min(max($0, 0.70), 0.98)) } ?? 0.96
         let limiterHeadroom: Float = max(0.015, 0.992 - limiterKnee)
         let blkN = blockSamples
         let atk = alphaAtk

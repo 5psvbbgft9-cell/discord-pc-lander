@@ -1299,14 +1299,8 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
             return
         }
 
-        // Gentle optional AGC ONLY when autoGainControl is ON, Shakaz boost is unity, AND not already leveled by Swift CoreAudio!
-        if !item.alreadyProcessedBySwiftMic && vad.autoGainControl && baseG <= 1.05 && isActiveSpeech && postRmsLinear > 0.008 && postRmsLinear < 0.85 {
-            let desired = max(0.80 as Float, min(1.50 as Float, 0.158 / max(0.015 as Float, postRmsLinear)))
-            let agcCoeff: Float = desired < txAgcGain ? 0.16 : 0.04
-            txAgcGain += agcCoeff * (desired - txAgcGain)
-        } else {
-            txAgcGain = 1.0
-        }
+        // v12.39: Never apply extra artificial AGC in UDP TX (Discord & Safari already level voice naturally).
+        txAgcGain = 1.0
 
         let effGain = baseG * txAgcGain
         let pktLen: Int = item.pcm.withUnsafeBytes { rawBuf in
@@ -1461,7 +1455,7 @@ final class DiscordNativeVoiceEngine: NSObject, ObservableObject {
         let frame = TxQueuedFrame(
             pcm: pcmData,
             gain: 1.0,
-            bitrateBps: 128_000,
+            bitrateBps: 510_000,
             alreadyProcessedBySwiftMic: dspApplied
         )
         txQueue.async { [weak self] in

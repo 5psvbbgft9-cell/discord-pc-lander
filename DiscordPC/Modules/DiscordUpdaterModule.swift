@@ -483,9 +483,11 @@ final class DiscordUpdaterModule: ObservableObject {
         }
         """
 
+        // v12.39 FAST LAUNCH: Defer 728 KB engineOnly Hook JS to .atDocumentEnd so Discord's HTML/CSS/preload
+        // mounts without synchronous JS parse blocking (Hook still boots before any VC call!).
         return WKUserScript(
             source: guardedHook,
-            injectionTime: .atDocumentStart,
+            injectionTime: engineOnly ? .atDocumentEnd : .atDocumentStart,
             forMainFrameOnly: true
         )
     }

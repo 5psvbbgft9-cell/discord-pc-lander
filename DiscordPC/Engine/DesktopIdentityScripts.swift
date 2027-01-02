@@ -1136,6 +1136,21 @@ enum DesktopIdentityScripts {
                     } catch (_) {}
                 }
 
+                // 2b. Update unified clean Safari/PC TX bus input volume gain immediately
+                try {
+                    const cBus = window.__landerCleanSafariTxBus;
+                    if (cBus && cBus.gainNode && cBus.ctx && cBus.ctx.state !== "closed") {
+                        const nowC = cBus.ctx.currentTime || 0;
+                        try { cBus.gainNode.gain.cancelScheduledValues(nowC); } catch (_) {}
+                        if (gainVal === 0.0) {
+                            try { cBus.gainNode.gain.setValueAtTime(0.0, nowC); } catch (_) {}
+                            cBus.gainNode.gain.value = 0.0;
+                        } else {
+                            cBus.gainNode.gain.setTargetAtTime(gainVal, nowC, 0.010);
+                        }
+                    }
+                } catch (_) {}
+
                 // 3. Forward perceptual gain to Hook Fast-Bus bridge (engages 4-node Fast-Bus cleanly if != 1.0)
                 try {
                     if (window.__landerHookBridge && typeof window.__landerHookBridge.setDiscordInputVol === "function") {
@@ -1172,7 +1187,8 @@ enum DesktopIdentityScripts {
                 try {
                     if (!Number.isFinite(norm)) return;
                     const v = Math.max(0.0, Math.min(2.0, Number(norm)));
-                    const changed = window.__landerDiscordOutputVol !== v;
+                    const prev = window.__landerDiscordOutputVol;
+                    const changed = (typeof prev !== "number") || Math.abs(prev - v) > 0.003;
                     window.__landerDiscordOutputVol = v;
                     if (!changed) return;
                     if (window.__landerHookBridge && typeof window.__landerHookBridge.syncOutputVol === "function") {
@@ -1180,6 +1196,9 @@ enum DesktopIdentityScripts {
                     }
                     if (typeof window.__landerSyncNativeAudioState === "function") {
                         try { window.__landerSyncNativeAudioState(); } catch (_) {}
+                    }
+                    if (typeof window.__landerSyncWebKitOutputVol === "function") {
+                        try { window.__landerSyncWebKitOutputVol(); } catch (_) {}
                     }
                 } catch (_) {}
             };
@@ -1356,13 +1375,13 @@ enum DesktopIdentityScripts {
                     let lastRawInputDev = initialRawInputDev;
                     let lastRawOutputDev = initialRawOutputDev;
                     let lastSavedVol = currentDiscordInputVol * 100.0;
+                    let lastSavedOutVol = (typeof window.__landerDiscordOutputVol === "number" ? window.__landerDiscordOutputVol : 1.0) * 100.0;
                     Storage.prototype.setItem = function (key, value) {
                         const res = origSetItem.call(this, key, value);
                         try {
                             if (key === "MediaEngineStore" && typeof value === "string") {
                                 const info = parseDiscordMediaEngineVolume(value);
                                 if (info) {
-                                    window.__landerApplyMediaEngineSnapshot(info);
                                     let volChangedInWrite = false;
                                     if (typeof info.rawVol === "number" && info.rawVol >= 0 && info.rawVol <= 200) {
                                         if (Math.abs(info.rawVol - lastSavedVol) > 0.05) {
@@ -1371,6 +1390,14 @@ enum DesktopIdentityScripts {
                                         }
                                         window.__landerSetDiscordInputVol(info.rawVol / 100.0);
                                     }
+                                    if (typeof info.rawOutVol === "number" && info.rawOutVol >= 0 && info.rawOutVol <= 200) {
+                                        if (Math.abs(info.rawOutVol - lastSavedOutVol) > 0.05) {
+                                            volChangedInWrite = true;
+                                            lastSavedOutVol = info.rawOutVol;
+                                        }
+                                        window.__landerSetDiscordOutputVol(info.rawOutVol / 100.0);
+                                    }
+                                    window.__landerApplyMediaEngineSnapshot(info);
                                     const rawIn = typeof info.inputDev === "string" ? info.inputDev : "";
                                     const rawOut = typeof info.outputDev === "string" ? info.outputDev : "";
                                     const inputActuallyChanged = Boolean(lastRawInputDev && rawIn && rawIn !== lastRawInputDev);
@@ -1773,11 +1800,14 @@ enum DesktopIdentityScripts {
 
                 // v12.13 OUTPUT VOLUME SLIDER (Volumen de salida): live DOM tracking at 60 fps, mirrors the input slider.
                 const OUTPUT_VOL_MATCH_RE = /volumen de salida|output volume|volumen del altavoz|speaker volume/i;
+                const OUTPUT_VOL_REJECT_RE = /dB|sensib|sensit|entrada|input|mic|umbral|threshold|atenuaci|attenuat/i;
                 let activeOutputSlider = null;
                 let outRafPending = false;
                 let outMoveBound = false;
                 function isOutputVolumeSlider(el) {
                     if (!el || typeof el.getAttribute !== "function") return false;
+                    const minA = parseFloat(el.getAttribute("aria-valuemin") || el.min || "0");
+                    if (Number.isFinite(minA) && minA < 0) return false;
                     let t = (el.getAttribute("aria-label") || "") + " " + (el.getAttribute("aria-valuetext") || "");
                     const lb = el.getAttribute("aria-labelledby");
                     if (lb) {
@@ -1786,6 +1816,7 @@ enum DesktopIdentityScripts {
                             if (r) t += " " + (r.textContent || "");
                         }
                     }
+                    if (OUTPUT_VOL_REJECT_RE.test(t)) return false;
                     if (OUTPUT_VOL_MATCH_RE.test(t)) return true;
                     let parent = el.parentElement;
                     for (let d = 0; d < 5 && parent; d++) {
@@ -3063,10 +3094,24 @@ enum DesktopIdentityScripts {
                     el.__landerMutedByDualDC = false;
                     el.muted = false;
                 }
-                const scalar = Math.max(0.5, Math.min(3.0, remoteVoiceBoostPct / 100.0));
+                const outVolNorm = (typeof window.__landerDiscordOutputVol === "number" && Number.isFinite(window.__landerDiscordOutputVol))
+                    ? Math.max(0.0, Math.min(2.0, window.__landerDiscordOutputVol))
+                    : 1.0;
+                const scalar = Math.max(0.0, Math.min(3.0, (remoteVoiceBoostPct / 100.0) * outVolNorm));
+                if (scalar <= 0.005) {
+                    teardownBoostForAudioEl(el);
+                    el.__landerMutedByOutVol = true;
+                    el.muted = true;
+                    window.__landerRemoteRoutedToMasterBus = true;
+                    return;
+                } else if (el.__landerMutedByOutVol) {
+                    el.__landerMutedByOutVol = false;
+                    el.muted = false;
+                }
                 const liveCount = countLiveTrackedRemoteAudioEls();
-                // NEVER hijack remote <audio> into WebAudio unless user explicitly boosts > 103%!
-                const needRemoteBoost = (scalar > 1.03);
+                // On iOS WebKit, HTMLMediaElement.volume is hardware read-only (always 1.0), so engage our
+                // lightweight shared GainNode whenever Output Volume/Boost != 100% (< 0.98 or > 1.03)!
+                const needRemoteBoost = (scalar < 0.98 || scalar > 1.03);
 
                 if (!needRemoteBoost || liveCount > MAX_WEBAUDIO_REMOTE_BOOST_STREAMS) {
                     if (liveCount > MAX_WEBAUDIO_REMOTE_BOOST_STREAMS) {
@@ -3213,6 +3258,14 @@ enum DesktopIdentityScripts {
                 if (remoteVoiceBoostPct <= 103.0) {
                     bypassAllRemoteWebAudioBoost();
                 }
+            };
+
+            window.__landerSyncWebKitOutputVol = function () {
+                try {
+                    for (const el of Array.from(trackedRemoteAudioEls)) {
+                        if (el) syncRemoteAudioElement(el);
+                    }
+                } catch (_) {}
             };
 
             window.__landerSetRemoteVoiceBoost = function (percent) {
@@ -3644,10 +3697,11 @@ enum DesktopIdentityScripts {
                 // Default OFF (false) so normal calls use 100% real Discord WebRTC (real Krisp, real Echo Cancellation,
                 // real Input Sensitivity, 100% Safari-identical voice on speaker & headphones).
                 // User can switch live to SHAKAZ UDP (>0 dBFS) in one tap from Hook HUD or Control Center!
+                // v12.39 SINGLE UNIFIED UNLIMITED MODE: Always ON (>0 dBFS Float32 510k + DAVE),
+                // tapping post-Discord-processing (Krisp/NS/Sensitivity/InputVol) + Hook!
                 var STORAGE_KEY = "lander_native_voice_v1";
-                var initialNativeUdp = Boolean(VOICE_X10_CONFIG && VOICE_X10_CONFIG.nativeUdpEnabled === true);
-                window.__landerNativeVoiceEnabled = initialNativeUdp;
-                try { localStorage.setItem(STORAGE_KEY, initialNativeUdp ? "1" : "0"); } catch (_) {}
+                window.__landerNativeVoiceEnabled = true;
+                try { localStorage.setItem(STORAGE_KEY, "1"); } catch (_) {}
                 window.__landerNativeVoiceFallback = false;
                 window.__landerNativeVoiceFallbackAt = 0;
                 window.__landerVoiceChannelId = window.__landerVoiceChannelId || "";
@@ -4022,34 +4076,72 @@ enum DesktopIdentityScripts {
                 }
 
                 function resolveAuthoritativeTxBus() {
-                    // v12.20 SINGLE AUTHORITATIVE TX BUS (NEVER taps silent Discord internal worklets!):
-                    // Priority 1: Hook's exact active master.dest -> master.bus (always live, zero -inf dB stalls!)
-                    try {
-                        var bn = window.BienNodes;
-                        if (bn && bn.dest && txDestToBus) {
-                            var hookEntry = txDestToBus.get(bn.dest);
-                            if (hookEntry && hookEntry.ctx && hookEntry.bus && hookEntry.ctx.state !== "closed") {
-                                return hookEntry;
+                    // v12.39 UNIFIED TX BUS:
+                    // Only tap Hook's BienNodes.dest when Hook DSP or MP3 is actually engaged!
+                    // When Hook is idle (normal talking), tap Discord's real post-Krisp / clean Safari mic bus!
+                    var hookNeedsTx = Boolean(window.__landerHookDspEngaged === true || window.__landerHookMp3Playing === true);
+                    if (hookNeedsTx) {
+                        try {
+                            var bn = window.BienNodes;
+                            if (bn && bn.dest && txDestToBus) {
+                                var hookEntry = txDestToBus.get(bn.dest);
+                                if (hookEntry && hookEntry.ctx && hookEntry.bus && hookEntry.ctx.state !== "closed") {
+                                    return hookEntry;
+                                }
                             }
+                        } catch (_) {}
+                        var cur = window.__landerMasterTxBus;
+                        if (cur && cur.hookOwned === true && cur.ctx && cur.bus && cur.ctx.state !== "closed") {
+                            return cur;
                         }
-                    } catch (_) {}
-                    // Priority 2: Explicit hookOwned master bus (v12.8+ Hook)
-                    var cur = window.__landerMasterTxBus;
-                    if (cur && cur.hookOwned === true && cur.ctx && cur.bus && cur.ctx.state !== "closed") {
-                        return cur;
                     }
-                    // Priority 3: Latest non-X10, non-raw-mic destination (Hook master.dest before BienNodes assigned)
+                    // Priority 3: Latest non-X10, non-raw-mic destination (skip idle Hook dest when hookNeedsTx is false!)
                     if (latestHookOrGenericBus && latestHookOrGenericBus.ctx && latestHookOrGenericBus.bus && latestHookOrGenericBus.ctx.state !== "closed") {
-                        return latestHookOrGenericBus;
+                        var isStaleHookDest = Boolean(!hookNeedsTx && window.BienNodes && window.BienNodes.dest && latestHookOrGenericBus.dest === window.BienNodes.dest);
+                        if (!isStaleHookDest) {
+                            return latestHookOrGenericBus;
+                        }
                     }
                     // Priority 4: X10 bus (when Hook is disabled)
                     if (latestX10Bus && latestX10Bus.ctx && latestX10Bus.bus && latestX10Bus.ctx.state !== "closed") {
                         return latestX10Bus;
                     }
-                    // Priority 5: Raw native mic fallback ONLY if neither Hook nor X10 exists
-                    if (!window.__landerHookActive && latestRawNativeMicBus && latestRawNativeMicBus.ctx && latestRawNativeMicBus.bus && latestRawNativeMicBus.ctx.state !== "closed") {
+                    // Priority 5 (v12.39): Clean BT A2DP native mic bus OR pure Safari WebKit getUserMedia stream
+                    // through a single unity/Input-Volume GainNode so normal clean talking (Hook OFF/idle)
+                    // ALWAYS flows into our unclipped Float32 510k UDP sender with 100% Safari clarity!
+                    if (latestRawNativeMicBus && latestRawNativeMicBus.ctx && latestRawNativeMicBus.bus && latestRawNativeMicBus.ctx.state !== "closed") {
                         return latestRawNativeMicBus;
                     }
+                    try {
+                        var rawMs = window.__landerLiveWebKitMicStream;
+                        if (rawMs && typeof rawMs.getAudioTracks === "function") {
+                            var liveTr = rawMs.getAudioTracks().find(function (t) { return t && t.readyState === "live"; });
+                            if (liveTr) {
+                                var existingClean = window.__landerCleanSafariTxBus;
+                                if (existingClean && existingClean.stream === rawMs && existingClean.ctx && existingClean.ctx.state !== "closed") {
+                                    return existingClean;
+                                }
+                                var cCtx = typeof getOrCreateSharedAudioContext === "function" ? getOrCreateSharedAudioContext() : null;
+                                if (cCtx && cCtx.state !== "closed") {
+                                    if (cCtx.state === "suspended") { try { cCtx.resume().catch(function () {}); } catch (_) {} }
+                                    if (existingClean) {
+                                        try { if (existingClean.src) existingClean.src.disconnect(); } catch (_) {}
+                                        try { if (existingClean.gainNode) existingClean.gainNode.disconnect(); } catch (_) {}
+                                    }
+                                    var cSrc = cCtx.createMediaStreamSource(rawMs);
+                                    cSrc.__landerIsLocalMicNode = true;
+                                    var cGain = cCtx.createGain();
+                                    var initG = (typeof window.__landerDiscordInputGain === "number" && isFinite(window.__landerDiscordInputGain))
+                                        ? window.__landerDiscordInputGain : 1.0;
+                                    cGain.gain.value = initG;
+                                    cSrc.connect(cGain);
+                                    var cEntry = { ctx: cCtx, bus: cGain, gainNode: cGain, src: cSrc, stream: rawMs };
+                                    window.__landerCleanSafariTxBus = cEntry;
+                                    return cEntry;
+                                }
+                            }
+                        }
+                    } catch (_) {}
                     return null;
                 }
 
@@ -5659,10 +5751,14 @@ enum DesktopIdentityScripts {
                             window.__landerHookMp3Playing === true ||
                             (VOICE_X10_CONFIG && VOICE_X10_CONFIG.enabled && (VOICE_X10_CONFIG.bypassProcessing || VOICE_X10_CONFIG.overdrive || Number(VOICE_X10_CONFIG.gain || 1.0) > 1.05))
                         );
-                        const directSwiftTx = Boolean(window.__landerNativeVoiceEnabled === true && !hookBusy);
+                        // v12.39: NEVER force Swift AUSoundIsolation on top of loaded Discord Krisp WASM!
+                        // When Krisp WASM is loaded & selected, pass raw 48 kHz iPhone mic straight to Krisp.
+                        // When Standard NS is selected (or Krisp hasn't booted), use our clean open 55% studio blend.
                         const wantNs = Boolean(
-                            vp.noiseSuppression === true ||
-                            (vp.noiseCancellation === true && (directSwiftTx || !window.__landerDiscordKrispLoaded))
+                            !hookBusy && (
+                                vp.noiseSuppression === true ||
+                                (vp.noiseCancellation === true && !window.__landerDiscordKrispLoaded)
+                            )
                         );
                         const wantEc = Boolean(vp.echoCancellation !== false);
                         const wantAgc = Boolean(vp.autoGainControl !== false);
@@ -6075,7 +6171,11 @@ enum DesktopIdentityScripts {
                 function registerLiveWebKitRawMic(stream) {
                     if (!stream || stream.__landerIsNativeMicStream) return stream;
                     liveWebKitRawMicStream = stream;
+                    window.__landerLiveWebKitMicStream = stream;
                     liveWebKitMicAcquiredAt = Date.now();
+                    if (typeof window.__landerRefreshNativeTxTap === "function") {
+                        setTimeout(() => { try { window.__landerRefreshNativeTxTap(); } catch (_) {} }, 60);
+                    }
                     try {
                         const tracks = typeof stream.getAudioTracks === "function" ? stream.getAudioTracks() : [];
                         for (const tr of tracks) {

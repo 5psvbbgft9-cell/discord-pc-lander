@@ -1151,21 +1151,18 @@ final class DiscordPreferences: ObservableObject {
             defaults.set(true, forKey: Keys.migratedV1232SafariVoiceIsolation)
         }
 
+        // v12.39 SINGLE UNIFIED UNLIMITED MODE (100% PC architecture — NO Safari vs Shakaz 2-mode split!):
+        // Always runs unclipped Float32 510k + DAVE E2EE AFTER Discord's real Krisp / Sensitivity / Input Vol + Hook.
+        self.shakazNativeUDPEnabled = true
+        defaults.set(true, forKey: Keys.shakazNativeUDPEnabled)
         if needsV1231SafariWebRTCMigration {
-            // v12.31 SAFARI-REAL WEBRTC DEFAULT:
-            // Talk normally via real Discord WebRTC (real Krisp, real Echo Cancellation, real Input Sensitivity).
-            // Users can toggle Shakaz UDP (>0 dBFS) on-demand in one tap from Hook HUD or Control Center!
-            self.shakazNativeUDPEnabled = false
             self.voiceX10BypassProcessing = false
             self.voiceX10Overdrive = false
             self.voiceX10Gain = 1.0
-            defaults.set(false, forKey: Keys.shakazNativeUDPEnabled)
             defaults.set(false, forKey: Keys.voiceX10BypassProcessing)
             defaults.set(false, forKey: Keys.voiceX10Overdrive)
             defaults.set(1.0, forKey: Keys.voiceX10Gain)
             defaults.set(true, forKey: Keys.migratedV1231SafariWebRTCDefault)
-        } else {
-            self.shakazNativeUDPEnabled = defaults.object(forKey: Keys.shakazNativeUDPEnabled) as? Bool ?? false
         }
 
         self.krispEnabled = defaults.object(forKey: Keys.krispEnabled) as? Bool ?? false
@@ -1371,7 +1368,7 @@ final class DiscordPreferences: ObservableObject {
         callAudioMode = .voiceChat
         audioInputRoute = .builtInMic
         audioOutputRoute = .auto
-        shakazNativeUDPEnabled = false
+        shakazNativeUDPEnabled = true
         voiceX10Enabled = true
         voiceX10Gain = 1.0
         voiceX10Stereo = true
